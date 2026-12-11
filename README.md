@@ -100,8 +100,8 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
   questions accordingly.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
-- **Gate copies are fresh per run** (no warm copy): every attempt re-copies
-  the tree and re-runs the suite. The two repeated costs are cached away —
+- **Gate copies are fresh per run** (no warm copy, refused past 2GB): every
+  attempt re-copies the tree and re-runs the suite. The two repeated costs are cached away —
   an unchanged test set reuses its fail-before proof instead of rebuilding
   the base, and Rust builds share a per-repo `CARGO_TARGET_DIR` — but a cold
   compile still happens on the first gate of a large Rust/Maven change.

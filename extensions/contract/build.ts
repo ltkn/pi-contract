@@ -10,6 +10,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
+import { landingPath } from "./git.ts";
 import { runGate, type GateResult } from "./gate.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
@@ -66,7 +67,9 @@ export function registerBuild(pi: ExtensionAPI): void {
     const writableRoots = resolveRepos(ctx.cwd, siblings).map((r) => r.root);
     if (ev.toolName === "write" || ev.toolName === "edit") {
       const target = String(ev.input.path ?? "");
-      const absolute = path.resolve(ctx.cwd, target);
+      // Judge where the bytes land, links followed: a link inside the repo
+      // must not stand for a file in Contract's state or another repository.
+      const absolute = landingPath(ctx.cwd, target);
       if (absolute.startsWith(`${stateDir}${path.sep}`) || absolute === stateDir) {
         return { block: true, reason: "Contract's own state is not the builder's to edit. Build the contract; report problems in ct_done." };
       }

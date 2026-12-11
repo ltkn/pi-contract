@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Config } from "./config.ts";
-import { changedFiles, copyWorktree, linkInstalls, listedFiles, readAt, runShell } from "./git.ts";
+import { MAX_COPY_BYTES, changedFiles, copyWorktree, linkInstalls, listedFiles, readAt, runShell, worktreeBytes } from "./git.ts";
 import { sandboxCommand, shellQuote } from "./sandbox.ts";
 import { detectCommands } from "./stack.ts";
 import { changeDir, doneWhenItems, readContract, resolveRepos, shownRepoPath } from "./state.ts";
@@ -153,7 +153,7 @@ export async function runGate(
   cwd: string,
   name: string,
   config: Config,
-  options: { signal?: AbortSignal; reportedTests?: string[]; repos?: string[] } = {},
+  options: { signal?: AbortSignal; reportedTests?: string[]; repos?: string[]; maxCopyBytes?: number } = {},
 ): Promise<GateResult> {
   let state: StateFile = {};
   try {
@@ -230,9 +230,23 @@ export async function runGate(
       }
     }
 
+    const listed = await listedFiles(repo.root);
+    const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
+    const copyBytes = worktreeBytes(repo.root, listed, copyCap);
+    if (copyBytes > copyCap) {
+      failures.push(
+        `${label(repo.rel)}copy refused: listed worktree is ${copyBytes} bytes (cap ${copyCap}); narrow workspace or .gitignore the bulk`,
+      );
+      checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
+      checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
+      checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
+      checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
+      continue;
+    }
+
     const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
     try {
-      copyWorktree(repo.root, copyRoot, await listedFiles(repo.root));
+      copyWorktree(repo.root, copyRoot, listed);
       const runInCopy = async (check: CheckOutcome["check"], command: string | undefined) => {
         if (!command) {
           checks.push({ check, repo: repo.rel, status: "not configured" });

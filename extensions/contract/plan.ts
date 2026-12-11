@@ -15,7 +15,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { headSha } from "./git.ts";
+import { freezeBase } from "./git.ts";
 import {
   PLANNER_SECTION,
   PLANNER_SUMMARY_INSTRUCTIONS,
@@ -55,7 +55,24 @@ export function sessionKey(ctx: ExtensionContext): string {
   return key;
 }
 
+const PLANNING_ENTRY = "contract-planning";
+
 const planningSessions = new Set<string>();
+
+export function isPlanningSession(ctx: ExtensionContext): boolean {
+  return planningSessions.has(sessionKey(ctx));
+}
+
+function setPlanning(pi: ExtensionAPI, ctx: ExtensionContext, on: boolean): void {
+  const key = sessionKey(ctx);
+  if (on) planningSessions.add(key);
+  else planningSessions.delete(key);
+  try {
+    pi.appendEntry(PLANNING_ENTRY, { on });
+  } catch {
+    /* in-memory only this session */
+  }
+}
 const pendingFreeze = new Map<string, { direction?: string; here: boolean }>();
 let activePi: ExtensionAPI | undefined;
 const compactingSessions = new Set<string>();
@@ -128,6 +145,11 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
   if (options.here) {
     if (!markBuilding(ctx.cwd, sessionKey(ctx))) return false;
     planningSessions.delete(sessionKey(ctx));
+    try {
+      activePi?.appendEntry(PLANNING_ENTRY, { on: false });
+    } catch {
+      /* in-memory only */
+    }
     piSendUserMessage(ctx, prompt);
     return true;
   }
@@ -143,6 +165,11 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     return false;
   }
   planningSessions.delete(sessionKey(ctx));
+  try {
+    activePi?.appendEntry(PLANNING_ENTRY, { on: false });
+  } catch {
+    /* in-memory only */
+  }
   return true;
 }
 
@@ -152,6 +179,23 @@ function piSendUserMessage(_ctx: ExtensionContext, prompt: string): void {
 
 export function registerPlan(pi: ExtensionAPI): void {
   activePi = pi;
+
+  // A resumed session restores its planning mode from its own latest entry,
+  // so a restart never silently unblocks writes mid-plan.
+  pi.on("session_start", (_e, ctx) => {
+    try {
+      const entries = ctx.sessionManager.getEntries();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i] as { type?: string; customType?: string; data?: { on?: unknown } };
+        if (entry.type !== "custom" || entry.customType !== PLANNING_ENTRY) continue;
+        if (entry.data?.on === true) planningSessions.add(sessionKey(ctx));
+        else planningSessions.delete(sessionKey(ctx));
+        break;
+      }
+    } catch {
+      /* unreadable session history: planning simply starts off */
+    }
+  });
   pi.registerCommand("contract:plan", {
     description:
       "Plan a change in this conversation: the planner's role joins every turn, file writes are refused, and experiments go to ct_try. /contract:plan off leaves planning; /contract:build freezes the spec and starts the build.",
@@ -159,7 +203,7 @@ export function registerPlan(pi: ExtensionAPI): void {
       const key = sessionKey(ctx);
       const words = args.trim();
       if (words === "off") {
-        planningSessions.delete(key);
+        setPlanning(pi, ctx, false);
         pendingFreeze.delete(key);
         ctx.ui.notify("Contract: planning off in this conversation. Plain Pi again.", "info");
         return;
@@ -168,7 +212,7 @@ export function registerPlan(pi: ExtensionAPI): void {
         ctx.ui.notify("Contract: already planning in this conversation. /contract:build freezes the spec when you're happy.", "info");
         return;
       }
-      planningSessions.add(key);
+      setPlanning(pi, ctx, true);
       if (words) pi.sendUserMessage(planPrompt(words));
       else ctx.ui.notify("Contract: planning in this conversation. The project's files stay untouched until the contract is frozen. Say what's next.", "info");
     },
@@ -350,8 +394,15 @@ export function registerPlan(pi: ExtensionAPI): void {
         }
       }
       const baseShas: Record<string, string | null> = {};
+      const dirtyNotes: string[] = [];
       for (const repo of resolveRepos(ctx.cwd, siblings)) {
-        baseShas[repo.rel] = await headSha(repo.root);
+        const base = await freezeBase(repo.root);
+        baseShas[repo.rel] = base.sha;
+        if (base.dirtyFiles.length > 0) {
+          dirtyNotes.push(
+            `${repo.rel}: ${base.dirtyFiles.slice(0, 10).join(", ")}${base.dirtyFiles.length > 10 ? ` and ${base.dirtyFiles.length - 10} more` : ""}`,
+          );
+        }
       }
       const baseSha = baseShas["."] ?? null;
       const previous = readChange(ctx.cwd, name);
@@ -375,6 +426,10 @@ export function registerPlan(pi: ExtensionAPI): void {
         wasPending
           ? "The human already gave the go signal; the build starts when this turn settles."
           : "The human ends planning by typing /contract:build; say so in one line."
+      }${
+        dirtyNotes.length > 0
+          ? `\n\nUncommitted changes already in the tree were snapshotted into the base (they are not part of this contract's changes): ${dirtyNotes.join("; ")}. Name them to the human.`
+          : ""
       }`;
       return { content: [{ type: "text", text }], details: { name } };
     },

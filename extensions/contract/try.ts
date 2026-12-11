@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { copyWorktree, listedFiles, runShell } from "./git.ts";
+import { MAX_COPY_BYTES, copyWorktree, landingPath, listedFiles, runShell, worktreeBytes } from "./git.ts";
 import { TRIer_SYSTEM, tryBrief } from "./prompts.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, workingSandbox } from "./sandbox.ts";
@@ -47,10 +47,18 @@ export async function loadSdk(): Promise<TrySdk> {
   return (await import(url)) as TrySdk;
 }
 
+function realOrSelf(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 /** The guard loaded into every ct_try session: refuse risky shells, keep writes in the scratch. */
 export function tryGuardFactory(scratch: string | readonly string[]) {
-  const roots = (Array.isArray(scratch) ? scratch : [scratch]) as readonly string[];
-  const home = roots[0] ?? scratch;
+  const roots = ((Array.isArray(scratch) ? scratch : [scratch]) as readonly string[]).map(realOrSelf);
+  const home = roots[0] ?? realOrSelf(scratch as string);
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
@@ -72,7 +80,7 @@ export function tryGuardFactory(scratch: string | readonly string[]) {
       }
       if (tool === "write" || tool === "edit") {
         const target = String(input.path ?? "");
-        const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(home, target);
+        const absolute = landingPath(home, target);
         const inScratch = roots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
         const inTemp = absolute.startsWith(`${fs.realpathSync(os.tmpdir())}${path.sep}`);
         if (!inScratch && !inTemp) {
@@ -92,6 +100,7 @@ export async function runTry(options: {
   signal?: AbortSignal;
   modelRef?: string;
   siblings?: { rel: string; root: string }[];
+  maxCopyBytes?: number;
   onActivity?: (text: string) => void;
 }): Promise<TryResult> {
   const started = Date.now();
@@ -109,10 +118,19 @@ export async function runTry(options: {
   let toolCalls = 0;
   let steered = false;
   try {
-    copyWorktree(options.cwd, scratch, await listedFiles(options.cwd));
-    for (const sib of siblingScratches) {
-      copyWorktree(sib.root, sib.dest, await listedFiles(sib.root));
+    const mainFiles = await listedFiles(options.cwd);
+    const siblingFiles = await Promise.all(siblingScratches.map((s) => listedFiles(s.root)));
+    const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
+    const copyBytes =
+      worktreeBytes(options.cwd, mainFiles, copyCap) +
+      siblingScratches.reduce((sum, s, i) => sum + worktreeBytes(s.root, siblingFiles[i], copyCap), 0);
+    if (copyBytes > copyCap) {
+      result.answer = `ct_try refused: the workspace copy would be ${copyBytes} bytes (cap ${copyCap}). Narrow workspace or .gitignore the bulk, then try again.`;
+      result.ms = Date.now() - started;
+      return result;
     }
+    copyWorktree(options.cwd, scratch, mainFiles);
+    siblingScratches.forEach((sib, i) => copyWorktree(sib.root, sib.dest, siblingFiles[i]));
     for (const dir of scratchRoots) {
       await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60 });
       await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m scratch --allow-empty", dir, { timeoutSec: 120 });

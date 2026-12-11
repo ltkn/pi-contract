@@ -18,6 +18,13 @@
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.
+- Freeze snapshots a dirty tree as the contract's base (temporary-index
+  snapshot commit), so pre-existing uncommitted work is never counted as the
+  contract's changes or swept into its commit; the freeze names those files.
+  Write/read guards judge symlink-resolved landing paths, gate and `ct_try`
+  copies are refused past 2GB, planning mode shows in the footer and is
+  restored on session resume, and sandboxed builds may use canonical cache
+  folders even before they exist.
 - PASS now requires proof: `ct_spec` refuses a contract with no Done-when
   lines, the gate floors reported test cases at the behaviour count, and a
   fail-before proof that cannot run (no test command, no base) fails the

@@ -5,7 +5,9 @@
  * keeping its reads inside the contract's repositories. Bounded by a tool
  * budget; at the budget it is steered once to answer from what it has.
  */
+import fs from "node:fs";
 import path from "node:path";
+import { landingPath } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
 import { tempRoots } from "./sandbox.ts";
 import { loadSdk } from "./try.ts";
@@ -23,9 +25,18 @@ export interface ExploreResult {
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
+function realOrSelf(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 /** Keep an explore session's reads inside the given roots (plus the temp dir). */
 export function exploreGuardFactory(roots: readonly string[]) {
   const home = roots[0] ?? "";
+  const allowedRoots = [...roots, ...tempRoots()].map(realOrSelf);
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
@@ -33,9 +44,8 @@ export function exploreGuardFactory(roots: readonly string[]) {
       if (!READ_TOOLS.has(String(e.toolName ?? ""))) return { block: true, reason: "ct_explore is read-only." };
       const target = String((e.input as Record<string, unknown> | undefined)?.path ?? "");
       if (!target) return undefined;
-      const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(home, target);
-      const allowed = [...roots, ...tempRoots()];
-      const inside = allowed.some((root) => absolute === root || absolute.startsWith(`${path.resolve(root)}${path.sep}`));
+      const absolute = landingPath(home, target);
+      const inside = allowedRoots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
       if (!inside) {
         return { block: true, reason: `Refused in ct_explore: ${target} is outside this project's repositories.` };
       }

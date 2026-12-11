@@ -71,14 +71,15 @@ function protectedPaths(writableRoots: readonly string[]): string[] {
 }
 
 /**
- * Build-tool cache folders that already exist on this machine. Sandboxed
- * shells may write them (and only them) outside the writable roots, or
- * Maven/Gradle/Go builds fail for want of a writable cache. A catch-all
- * cache folder is never included.
+ * Canonical build-tool cache folders. Sandboxed shells may write them (and
+ * only them) outside the writable roots, or Maven/Gradle/Go builds fail for
+ * want of a writable cache — including on a fresh machine where the folder
+ * does not exist yet, so the list is unconditional (bwrap creates them
+ * before binding). A catch-all cache folder is never included.
  */
 export function cacheRoots(): string[] {
   const home = os.homedir();
-  const candidates = [
+  return [
     path.join(home, ".m2", "repository"),
     path.join(home, ".gradle", "caches"),
     path.join(home, ".cargo", "registry"),
@@ -86,13 +87,6 @@ export function cacheRoots(): string[] {
     path.join(home, "Library", "Caches", "go-build"),
     path.join(home, ".cache", "go-build"),
   ];
-  return candidates.filter((candidate) => {
-    try {
-      return fs.statSync(candidate).isDirectory();
-    } catch {
-      return false;
-    }
-  });
 }
 
 /**
@@ -127,6 +121,14 @@ export function sandboxCommand(
   const roots = [...new Set([...writableRoots, ...tempRoots(), ...cacheRoots()])];
   if (kind === "seatbelt") {
     return `/usr/bin/sandbox-exec -p ${shellQuote(seatbeltProfile(roots))} bash -c ${shellQuote(command)}`;
+  }
+  // bwrap can only bind paths that exist; create the cache folders first.
+  for (const cache of cacheRoots()) {
+    try {
+      fs.mkdirSync(cache, { recursive: true });
+    } catch {
+      /* unwritable home: the bind below will fail and the command with it */
+    }
   }
   const args = [
     "bwrap",

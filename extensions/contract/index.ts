@@ -19,14 +19,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerBuild, forgetBuildSession } from "./build.ts";
 import { registerCommit } from "./commit.ts";
-import { forgetPlanningSession, registerPlan } from "./plan.ts";
+import { forgetPlanningSession, isPlanningSession, registerPlan } from "./plan.ts";
 import { registerTry } from "./research.ts";
 import { readActive } from "./state.ts";
 
 function refreshStatus(ctx: ExtensionContext): void {
   try {
     const active = readActive(ctx.cwd);
-    ctx.ui.setStatus("contract", active ? `contract · ${active.name} · ${active.phase}` : "contract · idle");
+    const status = active
+      ? `contract · ${active.name} · ${active.phase}`
+      : isPlanningSession(ctx)
+        ? "contract · planning"
+        : "contract · idle";
+    ctx.ui.setStatus("contract", status);
   } catch {
     /* a replaced session must never throw */
   }

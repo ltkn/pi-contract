@@ -7,9 +7,9 @@ import { test } from "node:test";
 import { DEFAULT_CONFIG, readConfig } from "../extensions/contract/config.ts";
 import { runGate, hygieneIssues, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
-import { sandboxCommand } from "../extensions/contract/sandbox.ts";
+import { cacheRoots, sandboxCommand } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
-import { changedFiles } from "../extensions/contract/git.ts";
+import { changedFiles, freezeBase, landingPath, readAt } from "../extensions/contract/git.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
 
@@ -413,6 +413,80 @@ test("gate refuses PASS without proof: coverage floor, skipped proof, empty chec
   const empty = await scenario({ contract: "# C\n\n## Goal\nNothing checkable.\n", testCases: 1, withTestCommand: true });
   assert.equal(empty.ok, false);
   assert.ok(empty.failures.some((f) => f.includes("no Done-when lines")), empty.failures.join("\n"));
+});
+
+test("freezeBase snapshots a dirty tree so pre-existing work is base, not contract change", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "tracked.txt"), "v1\n");
+  fs.writeFileSync(path.join(dir, "keep.txt"), "keep\n");
+  const head = commitAll(dir, "base");
+
+  const clean = await freezeBase(dir);
+  assert.equal(clean.sha, head);
+  assert.deepEqual(clean.dirtyFiles, []);
+
+  fs.writeFileSync(path.join(dir, "tracked.txt"), "v2 dirty\n");
+  fs.writeFileSync(path.join(dir, "new-untracked.txt"), "uncommitted new\n");
+  const frozen = await freezeBase(dir);
+  assert.ok(frozen.sha && frozen.sha !== head);
+  assert.deepEqual(new Set(frozen.dirtyFiles), new Set(["tracked.txt", "new-untracked.txt"]));
+  // The snapshot holds the dirty contents, untracked included…
+  assert.equal(await readAt(dir, frozen.sha as string, "tracked.txt"), "v2 dirty\n");
+  assert.equal(await readAt(dir, frozen.sha as string, "new-untracked.txt"), "uncommitted new\n");
+  // …and the real index/worktree are untouched (still dirty against HEAD).
+  const changedVsHead = await changedFiles(dir, head);
+  assert.ok(changedVsHead.includes("tracked.txt"));
+
+  // A later builder change is the only change against the snapshot base.
+  fs.writeFileSync(path.join(dir, "tracked.txt"), "v3 builder\n");
+  const changedVsBase = await changedFiles(dir, frozen.sha);
+  assert.deepEqual(changedVsBase, ["tracked.txt"]);
+});
+
+test("landingPath resolves symlinks to where bytes actually land", () => {
+  const dir = tempRepo();
+  const outsideDir = tempRepo();
+  const outside = path.join(outsideDir, "secret.txt");
+  fs.writeFileSync(outside, "secret\n");
+  fs.symlinkSync(outside, path.join(dir, "link.txt"));
+  assert.equal(landingPath(dir, "link.txt"), fs.realpathSync(outside));
+  // Broken link: resolves to the link's target path.
+  fs.symlinkSync(path.join(dir, "missing-target.txt"), path.join(dir, "broken.txt"));
+  assert.equal(landingPath(dir, "broken.txt"), path.join(fs.realpathSync(dir), "missing-target.txt"));
+  // Plain nested path: parent resolved, basename kept.
+  fs.mkdirSync(path.join(dir, "sub"));
+  assert.equal(landingPath(dir, "sub/new.txt"), path.join(fs.realpathSync(dir), "sub", "new.txt"));
+});
+
+test("gate refuses an oversized copy instead of copying it", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "big.txt"), "x".repeat(4096));
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { maxCopyBytes: 16 });
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("copy refused")), gate.failures.join("\n"));
+  assert.ok(gate.checks.some((c) => c.check === "build" && c.status === "skipped"));
+});
+
+test("cacheRoots are canonical even before they exist; bwrap creates them", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "contract-home-"));
+  const previous = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const roots = cacheRoots();
+    const m2 = path.join(home, ".m2", "repository");
+    assert.ok(roots.includes(m2), roots.join(","));
+    assert.equal(fs.existsSync(m2), false);
+    const wrapped = sandboxCommand("true", home, [home], "bwrap");
+    assert.match(wrapped, /\.m2/);
+    assert.equal(fs.existsSync(m2), true);
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+  }
 });
 
 test("config workspace keeps only plain sibling paths", () => {

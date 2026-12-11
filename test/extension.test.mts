@@ -5,6 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import contract from "../extensions/contract/index.ts";
+import { isPlanningSession } from "../extensions/contract/plan.ts";
+import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { runTry, tryGuardFactory } from "../extensions/contract/try.ts";
 
@@ -134,6 +136,52 @@ test("ct_spec refuses a contract with no Done-when lines, then freezes a real on
     ctx,
   );
   assert.match(frozen.content[0].text, /frozen \(1 done-when/);
+});
+
+test("a resumed session restores planning mode from its own entries", async () => {
+  const { pi, handlers } = fakePi();
+  contract(pi);
+  const ctx = {
+    cwd: "/tmp",
+    hasUI: true,
+    sessionManager: {
+      getSessionFile: () => "/tmp/restored-session.jsonl",
+      getEntries: () => [{ type: "custom", customType: "contract-planning", data: { on: true } }],
+    },
+    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (const handler of handlers.get("session_start") ?? []) {
+    await (handler as (e: unknown, c: unknown) => Promise<void>)({}, ctx);
+  }
+  assert.equal(isPlanningSession(ctx as never), true);
+  const sections: Record<string, string> = {};
+  for (const handler of handlers.get("before_agent_start") ?? []) {
+    await (handler as (e: unknown, c: unknown) => Promise<void>)({ systemPromptOptions: { sections } }, ctx);
+  }
+  assert.match(sections[PLANNER_SECTION] ?? "", /ct_try/);
+});
+
+test("the explore guard blocks reads through a symlink out of the project", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "contract-explore-link-"));
+  fs.symlinkSync("/etc/passwd", path.join(root, "escape.txt"));
+  let handler: (e: unknown) => unknown = () => undefined;
+  const pi = { on: (_event: string, fn: never) => (handler = fn as never) };
+  exploreGuardFactory([root])(pi as never);
+  const viaLink = handler({ toolName: "read", input: { path: "escape.txt" } }) as { block?: boolean };
+  assert.equal(viaLink.block, true);
+});
+
+test("ct_try refuses an oversized copy before running anything", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-cap-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  fs.writeFileSync(path.join(dir, "big.txt"), "x".repeat(4096));
+  git("add", "-A");
+  const result = await runTry({ cwd: dir, question: "anything at all?", maxSteps: 5, maxCopyBytes: 16 });
+  assert.match(result.answer, /ct_try refused/);
 });
 
 test("ct_explore runs a read-only SDK session and returns its answer", async () => {

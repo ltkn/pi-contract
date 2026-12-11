@@ -4,7 +4,9 @@
  * command. No state lives here; callers keep their own.
  */
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export interface ShellResult {
@@ -105,12 +107,22 @@ export async function listedFiles(cwd: string): Promise<string[]> {
   return stdout.split("\0").filter(Boolean);
 }
 
+/** The git blob id of `content` (sha1 of the blob header plus the bytes). */
+function blobId(content: Buffer): string {
+  return createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
+}
+
 /**
  * Paths changed against `baseSha` (or the whole tree when it is null),
  * contract state excluded: tracked changes from the diff against the base,
- * plus every untracked-and-not-ignored file. (A per-file `git diff --quiet
- * base -- <path>` reports untracked files as clean, which once made every
- * newly created file invisible to the gate and to commit.)
+ * plus every untracked-and-not-ignored file — minus anything whose on-disk
+ * content is byte-identical to the base blob. That last step matters when
+ * the base is a freeze snapshot of a dirty tree: files the snapshot holds
+ * but the real index never did show up in both the diff (as apparent
+ * deletions) and the untracked list, yet are unchanged. (A per-file
+ * `git diff --quiet base -- <path>` reports untracked files as clean,
+ * which once made every newly created file invisible to the gate and to
+ * commit.)
  */
 export async function changedFiles(cwd: string, baseSha: string | null): Promise<string[]> {
   if (!baseSha) {
@@ -121,7 +133,140 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
   for (const file of stdout.split("\0").filter(Boolean)) changed.add(file);
   const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], { allowFail: true });
   for (const file of untracked.stdout.split("\0").filter(Boolean)) changed.add(file);
+
+  const tree = await git(cwd, ["ls-tree", "-r", "-z", baseSha], { allowFail: true });
+  const baseBlobs = new Map<string, string>();
+  for (const entry of tree.stdout.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const meta = entry.slice(0, tab).split(" ");
+    if (meta[1] === "blob" && meta[2]) baseBlobs.set(entry.slice(tab + 1), meta[2]);
+  }
+  for (const file of [...changed]) {
+    const baseBlob = baseBlobs.get(file);
+    if (!baseBlob) continue;
+    try {
+      if (blobId(fs.readFileSync(path.join(cwd, file))) === baseBlob) changed.delete(file);
+    } catch {
+      /* absent on disk: a real deletion, stays changed */
+    }
+  }
   return [...changed].filter((f) => !f.startsWith(".pi/contract/"));
+}
+
+function gitEnv(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("git", args, { cwd, env, timeout: 120_000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" }, (error, stdout) => {
+      if (error) reject(new Error(`git ${args[0] ?? ""} failed: ${String(error.message).slice(0, 200)}`));
+      else resolve(String(stdout ?? ""));
+    });
+  });
+}
+
+/**
+ * The base a contract freezes at: HEAD when the tree is clean. When the user
+ * already has uncommitted work, a snapshot commit of the current tree
+ * (built through a temporary index, working tree and real index untouched),
+ * so pre-existing changes are part of the base — never counted as the
+ * contract's changes or swept into its commit. The dirty paths are returned
+ * so the freeze can name them.
+ */
+export async function freezeBase(cwd: string): Promise<{ sha: string | null; dirtyFiles: string[] }> {
+  const head = await headSha(cwd);
+  const { stdout } = await git(cwd, ["status", "--porcelain", "-z"], { allowFail: true });
+  const dirtyFiles: string[] = [];
+  const tokens = stdout.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!/^[ MARCU?!]{2} /.test(token)) {
+      // A rename/copy entry's source path follows as its own token.
+      continue;
+    }
+    const rel = token.slice(3);
+    if (/[RC]/.test(token.slice(0, 2))) i++;
+    if (rel && !rel.startsWith(".pi/contract/")) dirtyFiles.push(rel);
+  }
+  if (dirtyFiles.length === 0) return { sha: head, dirtyFiles };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-idx-"));
+  const tmpIndex = path.join(tmpDir, "index");
+  try {
+    const gitDirOut = await git(cwd, ["rev-parse", "--git-dir"], { allowFail: true });
+    const gitDir = path.resolve(cwd, gitDirOut.stdout.trim());
+    const realIndex = path.join(gitDir, "index");
+    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_INDEX_FILE: tmpIndex,
+      GIT_AUTHOR_NAME: "Contract",
+      GIT_AUTHOR_EMAIL: "contract@local",
+      GIT_COMMITTER_NAME: "Contract",
+      GIT_COMMITTER_EMAIL: "contract@local",
+    };
+    await gitEnv(cwd, ["add", "-A"], env);
+    const tree = (await gitEnv(cwd, ["write-tree"], env)).trim();
+    const commit = (await gitEnv(cwd, ["commit-tree", tree, "-m", "Contract base snapshot at freeze"], env)).trim();
+    return { sha: /^[0-9a-f]{40}$/.test(commit) ? commit : head, dirtyFiles };
+  } catch {
+    return { sha: head, dirtyFiles };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Where a write to `target` actually lands: the absolute path with the
+ * parent directory (and a symlink target itself) resolved through links.
+ * Guards judge this, never the spelled path — a link inside the project
+ * must not stand for a file outside it.
+ */
+export function landingPath(cwd: string, target: string, depth = 0): string {
+  const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(cwd, target);
+  try {
+    return fs.realpathSync(absolute);
+  } catch {
+    /* missing, or a broken link: resolve what can be resolved */
+  }
+  try {
+    const stat = fs.lstatSync(absolute);
+    if (stat.isSymbolicLink() && depth < 5) {
+      const linkTarget = fs.readlinkSync(absolute);
+      return landingPath(cwd, path.isAbsolute(linkTarget) ? linkTarget : path.resolve(path.dirname(absolute), linkTarget), depth + 1);
+    }
+  } catch {
+    /* no file there yet */
+  }
+  // Resolve the deepest existing ancestor (following links), then rejoin
+  // the not-yet-existing remainder below it.
+  const remainder: string[] = [];
+  let existing = path.dirname(absolute);
+  remainder.push(path.basename(absolute));
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(existing), ...remainder.reverse());
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return absolute;
+      remainder.push(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
+/** Refuse copies past this size: a gate or scratch copy of gigabytes helps nobody. */
+export const MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Total bytes of `files` under `root`, stopping early past `cap`. */
+export function worktreeBytes(root: string, files: readonly string[], cap: number = MAX_COPY_BYTES): number {
+  let total = 0;
+  for (const rel of files) {
+    try {
+      const stat = fs.statSync(path.join(root, rel));
+      if (stat.isFile()) total += stat.size;
+    } catch {
+      /* vanished: counts as nothing */
+    }
+    if (total > cap) return total;
+  }
+  return total;
 }
 
 /** File content at a revision, or null when the path did not exist there. */
