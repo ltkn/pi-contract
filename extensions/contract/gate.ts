@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import { changedFiles, copyWorktree, linkInstalls, listedFiles, readAt, runShell } from "./git.ts";
-import { sandboxCommand } from "./sandbox.ts";
+import { sandboxCommand, shellQuote } from "./sandbox.ts";
 import { detectCommands } from "./stack.ts";
 import { changeDir, resolveRepos, shownRepoPath } from "./state.ts";
 
@@ -185,7 +185,14 @@ export async function runGate(
   }
 
   for (const repo of repos) {
-    const baseSha = baseFor(repo.rel);
+    const recordedBase = baseFor(repo.rel);
+    // The recorded base goes into a shell string below (git archive); anything
+    // but a plain hex object id is a forged state file, never executed.
+    const baseSha =
+      recordedBase !== null && /^[0-9a-f]{7,40}$/.test(recordedBase) ? recordedBase : null;
+    if (recordedBase !== null && baseSha === null) {
+      failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
+    }
     const commands = detectCommands(repo.root, config.commands);
     const env = repoEnv(repo.root);
     const changed = await changedFiles(repo.root, baseSha);
@@ -263,7 +270,7 @@ export async function runGate(
         } else {
           const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
           try {
-            const extract = await runShell(`git archive ${baseSha} | tar -x -C ${JSON.stringify(baseRoot)}`, repo.root, { timeoutSec: 120, signal });
+            const extract = await runShell(`git archive ${shellQuote(baseSha)} | tar -x -C ${shellQuote(baseRoot)}`, repo.root, { timeoutSec: 120, signal });
             if (extract.exitCode !== 0) {
               failBefore.push({ test: shownRepoPath(repo.rel, toProve[0]), proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
             } else {

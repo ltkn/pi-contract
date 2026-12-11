@@ -192,6 +192,50 @@ test("prompts match what ct_try and ct_explore actually do", () => {
   assert.match(built, /ct_explore/);
 });
 
+test("sandbox wrapping does not let the outer shell expand substitutions", () => {
+  const dir = tempRepo();
+  // Outside every writable root (the temp dir itself is an allowed root).
+  const outside = path.join(os.homedir(), `.contract-sbx-escape-${process.pid}.txt`);
+  try {
+    fs.unlinkSync(outside);
+  } catch {
+    /* not there yet */
+  }
+  const inner = `echo $(touch ${outside}) > marker.txt`;
+  const wrapped = sandboxCommand(inner, dir, [dir]);
+  if (wrapped !== inner) {
+    execFileSync("bash", ["-c", wrapped], { cwd: dir, stdio: "pipe" });
+    assert.equal(fs.existsSync(outside), false, "outer shell executed the $() substitution");
+    assert.equal(fs.existsSync(path.join(dir, "marker.txt")), true, "inner shell should still run");
+  }
+  try {
+    fs.unlinkSync(outside);
+  } catch {
+    /* cleaned */
+  }
+});
+
+test("a forged base revision in state is never interpolated into a shell command", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  commitAll(dir, "base");
+  const marker = path.join(os.tmpdir(), `contract-forged-base-${process.pid}.txt`);
+  try {
+    fs.unlinkSync(marker);
+  } catch {
+    /* not there yet */
+  }
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".pi", "contract", "changes", "x", "state.json"),
+    JSON.stringify({ baseSha: `$(touch ${marker})` }),
+  );
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("invalid base revision")), gate.failures.join("\n"));
+});
+
 test("sandbox profile protects .git and .pi inside writable roots", () => {
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, ".git"), { recursive: true });

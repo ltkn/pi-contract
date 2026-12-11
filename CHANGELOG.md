@@ -18,6 +18,11 @@
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.
+- Sandbox wrapping now single-quotes the profile, command, and every
+  `bwrap` argument, so the outer shell cannot expand `$(…)`, backticks, or
+  `$VAR` before the sandbox starts (previously a substitution escaped
+  confinement entirely). Recorded base revisions are validated as plain hex
+  before reaching any shell string.
 - `ct_explore`: broad code questions answered from a fresh read-only SDK
   session in the project (no shell, reads kept inside the contract's repos,
   usage recorded via `pi.appendUsage`).

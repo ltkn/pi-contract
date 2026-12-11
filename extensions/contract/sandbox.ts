@@ -95,6 +95,14 @@ export function cacheRoots(): string[] {
   });
 }
 
+/**
+ * POSIX single-quoting: the value reaches the next shell literally, with no
+ * expansion of `$(…)`, backticks, or `$VAR` by the outer shell. (Double
+ * quotes would let the outer, unsandboxed shell expand substitutions
+ * before `sandbox-exec`/`bwrap` starts — the sandbox escape this prevents.)
+ */
+export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
 function seatbeltProfile(writableRoots: readonly string[]): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];
   for (const root of writableRoots) {
@@ -118,11 +126,18 @@ export function sandboxCommand(
   if (!kind) return command;
   const roots = [...new Set([...writableRoots, ...tempRoots(), ...cacheRoots()])];
   if (kind === "seatbelt") {
-    return `/usr/bin/sandbox-exec -p ${JSON.stringify(seatbeltProfile(roots))} bash -c ${JSON.stringify(command)}`;
+    return `/usr/bin/sandbox-exec -p ${shellQuote(seatbeltProfile(roots))} bash -c ${shellQuote(command)}`;
   }
-  const binds = roots.map((root) => `--bind ${JSON.stringify(root)} ${JSON.stringify(root)}`).join(" ");
-  const protects = protectedPaths(roots)
-    .map((p) => `--ro-bind ${JSON.stringify(p)} ${JSON.stringify(p)}`)
-    .join(" ");
-  return `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp ${binds} ${protects} --chdir ${JSON.stringify(cwd)} bash -c ${JSON.stringify(command)}`;
+  const args = [
+    "bwrap",
+    "--ro-bind", "/", "/",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--tmpfs", "/tmp",
+    ...roots.flatMap((root) => ["--bind", root, root]),
+    ...protectedPaths(roots).flatMap((p) => ["--ro-bind", p, p]),
+    "--chdir", cwd,
+    "bash", "-c", command,
+  ];
+  return args.map(shellQuote).join(" ");
 }
