@@ -208,6 +208,9 @@ export async function runTry(options: {
     const texts: string[] = [];
     const unsubscribe = session.subscribe((ev: any) => {
       if (ev.type === "tool_execution_start") {
+        // Text before a tool call is narration ("let me check…"), not the
+        // answer: only what follows the last tool call goes back.
+        texts.length = 0;
         toolCalls++;
         options.onActivity?.(`${toolCalls}/${options.maxSteps} tool calls`);
         if (toolCalls >= options.maxSteps && !steered) {

@@ -37,6 +37,8 @@ export interface ChangeState {
   bestFailures: number | null;
   tests: string[];
   assumptions: string[];
+  /** Shown paths already uncommitted at freeze (snapshot base), for the builder's prompt. */
+  dirtyAtFreeze?: string[];
   createdAt: number;
 }
 

@@ -120,6 +120,12 @@ export function builderPrompt(o: {
   repos?: string[];
   testsFromPreviousAttempt?: string[];
   direction?: string;
+  /** Last gate's summary when this pass resumes a stopped build. */
+  previousGate?: string;
+  assumptions?: string[];
+  /** Files already in the tree at freeze (snapshot base), shown repo-relative. */
+  dirtyAtFreeze?: string[];
+  extra?: string;
 }): string {
   return `You are building one frozen contract, in a fresh session. The contract below is the whole agreement: build to it, and to nothing you infer beyond it. When the contract is ambiguous, take the reading the code's existing patterns support, and record the choice in ct_done's assumptions instead of silently picking one.
 
@@ -133,8 +139,8 @@ ${o.repos && o.repos.length > 1 ? `- Repositories in this contract: ${o.repos.ma
 - Keep tests honest: never weaken, skip, focus or delete an existing test to go green. If a behaviour in the contract looks wrong, say so in ct_done's assumptions; do not redefine it in a test.
 - Prefer editing existing files over rewriting whole; keep the change inside the contract's scope. Out-of-scope work is a finding to report, not a pull request to sneak in.
 - Run the project's own checks as you go (its test command, typecheck, lint). You may run experiments with ct_try in a scratch copy when a decision needs running code, and ct_explore for a broad read-only look when the answer is all you need back.
-${o.testsFromPreviousAttempt?.length ? `- Previous attempt's tests (check them before rewriting): ${o.testsFromPreviousAttempt.map(safeLine).join(", ")}\n` : ""}${o.direction ? `- Direction from the human: ${safeLine(o.direction)}\n` : ""}
-When every "Done when" line has a passing test and the suite is green, call ct_done with: tests (the paths of the new tests you wrote, one per behaviour), assumptions (every judgement call you made where the contract was silent), and notes (anything the human should look at). The gate runs after ct_done and its failures come back to you here; a red gate is an ordinary step, not a verdict on you. Do not run the contract's whole gate yourself first — the gate is how Contract checks, and running it twice the same way wastes your budget.`;
+${o.testsFromPreviousAttempt?.length ? `- Previous attempt's tests (check them before rewriting): ${o.testsFromPreviousAttempt.map(safeLine).join(", ")}\n` : ""}${o.direction ? `- Direction from the human: ${safeLine(o.direction)}\n` : ""}${o.dirtyAtFreeze?.length ? `- Already in the tree when this contract froze (in the snapshot base — not this contract's changes; leave them): ${o.dirtyAtFreeze.map(safeLine).join(", ")}\n` : ""}${o.previousGate ? `- Previous pass's gate — this is what stopped it:\n${safeBlock(o.previousGate).trim()}\n` : ""}${o.assumptions?.length ? `- Previous pass's assumptions — recheck them against the contract: ${o.assumptions.map(safeLine).join("; ")}\n` : ""}
+When every "Done when" line has a passing test and the suite is green, call ct_done with: tests (the paths of the new tests you wrote, one per behaviour), assumptions (every judgement call you made where the contract was silent), and notes (anything the human should look at). The gate runs after ct_done and its failures come back to you here; a red gate is an ordinary step, not a verdict on you. Do not run the contract's whole gate yourself first — the gate is how Contract checks, and running it twice the same way wastes your budget.${extraBlock(o.extra)}`;
 }
 
 /* ================================== ct_try ================================== */

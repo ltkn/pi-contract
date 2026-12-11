@@ -15,6 +15,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
+import { gateSummary, readGate } from "./gate.ts";
 import { freezeBase } from "./git.ts";
 import {
   PLANNER_SECTION,
@@ -34,6 +35,7 @@ import {
   readChange,
   readContract,
   resolveRepos,
+  shownRepoPath,
   writeActive,
   writeChange,
   writeContract,
@@ -130,6 +132,23 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     ctx.ui.notify("Contract: the spec is not frozen yet. The planner freezes it with ct_spec after /contract:build.", "warning");
     return false;
   }
+  // One builder at a time: starting over a build owned by another session is
+  // the human's explicit choice (the displaced builder loses its guards and
+  // ct_done), never a silent side effect of typing the command again. The
+  // owning session restarting itself needs no confirmation.
+  if (active.phase === "building" && active.builderSession && active.builderSession !== sessionKey(ctx)) {
+    if (!ctx.hasUI) {
+      ctx.ui.notify(`Contract: "${active.name}" is already building in another session; refusing to start a second builder without anyone to ask.`, "warning");
+      return false;
+    }
+    const choice = await ctx.ui.select(
+      `Contract "${active.name}" is already building in another session. Start another builder anyway? The current builder will lose ct_done and its guards.`,
+      ["Start another builder anyway", "Leave it running"],
+    );
+    if (choice !== "Start another builder anyway") return false;
+  }
+  const resuming = active.phase === "paused" || active.phase === "building";
+  const lastGate = resuming ? readGate(ctx.cwd, active.name) : undefined;
   const prompt = builderPrompt({
     title: change.title,
     contract,
@@ -137,11 +156,19 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     repos: resolveRepos(ctx.cwd, change.repos ?? []).map((r) => r.rel),
     testsFromPreviousAttempt: change.attempts > 0 ? change.tests : undefined,
     direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
+    previousGate: lastGate ? gateSummary(lastGate, { maxFailures: 6, maxChars: 4_000 }) : undefined,
+    assumptions: resuming && change.assumptions.length > 0 ? change.assumptions : undefined,
+    dirtyAtFreeze: change.dirtyAtFreeze && change.dirtyAtFreeze.length > 0 ? change.dirtyAtFreeze : undefined,
+    extra: readConfig(ctx.cwd).config.extra.build,
   });
   const markBuilding = (cwd: string, builderSession: string) => {
     const current = readActive(cwd);
     if (!current || current.name !== active.name) return false;
     writeActive(cwd, { ...current, phase: "building", builderSession });
+    // A human-started pass gets a fresh stall budget; the prompt above was
+    // built from the pre-reset state, so the handoff still names prior tests.
+    const fresh = readChange(cwd, active.name);
+    if (fresh) writeChange(cwd, { ...fresh, attempts: 0, bestFailures: null });
     return true;
   };
   if (options.here) {
@@ -175,7 +202,7 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
   return true;
 }
 
-export function registerPlan(pi: ExtensionAPI): void {
+export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: ExtensionContext) => void): void {
 
   // A resumed session restores its planning mode from its own latest entry,
   // so a restart never silently unblocks writes mid-plan.
@@ -203,6 +230,7 @@ export function registerPlan(pi: ExtensionAPI): void {
         setPlanning(pi, ctx, false);
         pendingFreeze.delete(key);
         armedDispatch.delete(key);
+        onPlanningChange?.(ctx);
         ctx.ui.notify("Contract: planning off in this conversation. Plain Pi again.", "info");
         return;
       }
@@ -211,6 +239,7 @@ export function registerPlan(pi: ExtensionAPI): void {
         return;
       }
       setPlanning(pi, ctx, true);
+      onPlanningChange?.(ctx);
       if (words) pi.sendUserMessage(planPrompt(words));
       else ctx.ui.notify("Contract: planning in this conversation. The project's files stay untouched until the contract is frozen. Say what's next.", "info");
     },
@@ -388,6 +417,16 @@ export function registerPlan(pi: ExtensionAPI): void {
           details: {},
         };
       }
+      // Freezing over a running build would orphan its builder (ownership,
+      // bases and guards all follow the active pointer). The build must
+      // finish, be committed, or be abandoned by the human first.
+      const running = readActive(ctx.cwd);
+      if (running?.phase === "building") {
+        return {
+          content: [{ type: "text", text: `A build is already running for "${running.name}". Freezing over it would orphan that builder, so nothing was frozen. The build must finish (ct_done), be committed, or be abandoned (/contract:abandon) first.` }],
+          details: {},
+        };
+      }
       const name = params.name.trim();
       const title = params.title.trim().slice(0, 200);
       const contract = params.contract;
@@ -420,6 +459,7 @@ export function registerPlan(pi: ExtensionAPI): void {
       }
       const baseShas: Record<string, string | null> = {};
       const dirtyNotes: string[] = [];
+      const dirtyAtFreeze: string[] = [];
       for (const repo of resolveRepos(ctx.cwd, siblings)) {
         const base = await freezeBase(repo.root);
         baseShas[repo.rel] = base.sha;
@@ -427,6 +467,7 @@ export function registerPlan(pi: ExtensionAPI): void {
           dirtyNotes.push(
             `${repo.rel}: ${base.dirtyFiles.slice(0, 10).join(", ")}${base.dirtyFiles.length > 10 ? ` and ${base.dirtyFiles.length - 10} more` : ""}`,
           );
+          for (const file of base.dirtyFiles) dirtyAtFreeze.push(shownRepoPath(repo.rel, file));
         }
       }
       const baseSha = baseShas["."] ?? null;
@@ -444,6 +485,7 @@ export function registerPlan(pi: ExtensionAPI): void {
         bestFailures: previous?.bestFailures ?? null,
         tests: previous?.tests ?? [],
         assumptions: previous?.assumptions ?? [],
+        dirtyAtFreeze: dirtyAtFreeze.slice(0, 50),
         createdAt: previous?.createdAt ?? Date.now(),
       });
       writeActive(ctx.cwd, { name, phase: "planning", baseSha, baseShas, repos: siblings, createdAt: previous?.createdAt ?? Date.now() });

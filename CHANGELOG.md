@@ -60,3 +60,18 @@
   sandbox now actually engages (probe accepted `/bin/true`, absent on macOS,
   and its result cache was uninitialised), denies writes to `.git`/`.pi`
   inside writable roots, and allows existing build-tool caches.
+- A resumed pass starts with a fresh stall budget and a handoff: the builder
+  prompt carries the last gate's failures, the previous pass's assumptions,
+  and the files that were already dirty at freeze. Starting a builder over a
+  running build asks first, `ct_spec` refuses to freeze over one, and
+  `ct_done` re-proves its ownership after the gate before writing anything.
+  `/contract:abandon` ends a contract without committing (files untouched).
+- `/contract:check` PASS marks the contract done, and `/contract:commit`
+  shows the last gate verdict in its confirmation (red or never-run needs an
+  explicit commit-anyway). A fail-before run that times out or is aborted
+  proves nothing. `ct_try`/`ct_explore` return only post-tool text.
+- The shell guard judges write targets where they land (symlinks followed)
+  and asks about relative targets after a `cd`; the footer next-step knows
+  whether *this* session is planning or building and refreshes on toggle;
+  `extra.build` reaches the builder prompt and config problems are named
+  once per session.

@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { landingPath } from "./git.ts";
 
 export interface Risk {
   reason: string;
@@ -191,11 +192,19 @@ export function envLeakReason(command: string): string | undefined {
   return undefined;
 }
 
+function realOr(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/** Judge a write target where its bytes land: symlinks followed, roots resolved alike. */
 function isWritable(target: string, cwd: string, roots: readonly string[]): boolean {
-  const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(cwd, target);
-  const temp = fsRealTmp();
+  const absolute = landingPath(cwd, target);
   const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
-  return roots.some(under) || under(temp) || absolute === "/dev/null";
+  return roots.some((root) => under(realOr(root))) || under(fsRealTmp()) || absolute === "/dev/null";
 }
 
 let cachedTmp: string | undefined;
@@ -220,10 +229,24 @@ export function commandRisk(command: string, options: RiskOptions): Risk | undef
   if (envLeak) return { reason: envLeak };
   if (REMOTE_WRITE.test(command)) return { reason: "writes somewhere remote (not this machine)" };
   if (options.sandboxed) return undefined;
+  // After a cd/pushd/popd segment the command's directory is unknown (each
+  // segment is judged from its text alone), so a later relative target
+  // cannot be judged where it lands — ask, like an unreadable spelling.
+  let directoryKnown = true;
   for (const segment of segments(command)) {
-    for (const target of writeTargets(words(segment))) {
+    const ws = words(segment);
+    const verbIndex = ws.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+    const verb = (verbIndex >= 0 ? ws[verbIndex] : "").replace(/^\(+/, "");
+    if (["cd", "pushd", "popd"].includes(verb) || (verb === "builtin" && ws[verbIndex + 1] === "cd")) {
+      directoryKnown = false;
+      continue;
+    }
+    for (const target of writeTargets(ws)) {
       if (UNREADABLE_TARGET.test(target)) {
         return { reason: `writes to a path spelled with a variable or glob (${target})` };
+      }
+      if (!directoryKnown && !path.isAbsolute(target)) {
+        return { reason: `writes to a relative path after cd, whose directory is unknown (${target})` };
       }
       if (!isWritable(target, options.cwd, options.writableRoots)) {
         return { reason: `writes outside the allowed folders (${target})` };

@@ -7,6 +7,7 @@
  * in, it refuses — a commit is the human's act.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readGate } from "./gate.ts";
 import { changedFiles, git, headSha, listedFiles } from "./git.ts";
 import { readActive, readChange, resolveRepos, shownRepoPath, writeActive } from "./state.ts";
 
@@ -56,11 +57,20 @@ export function registerCommit(pi: ExtensionAPI): void {
       }
       const message = `${change?.title ?? active.name}\n\nContract: ${active.name}`;
       const listing = perRepo.flatMap((r) => r.files.map((f) => shownRepoPath(r.rel, f)));
+      // The verdict rides along with the one confirmation: a red (or never
+      // run) gate needs an explicit commit-anyway, never a plain commit.
+      const gate = readGate(ctx.cwd, active.name);
+      const verdict = !gate
+        ? "Last gate: no gate run yet for this contract."
+        : gate.ok
+          ? `Last gate: PASS (${new Date(gate.at).toLocaleString()})`
+          : `Last gate: FAIL (${new Date(gate.at).toLocaleString()}) — committing lands a red build.`;
+      const choices = gate?.ok ? ["Commit them", "Not yet"] : ["Commit anyway", "Not yet"];
       const choice = await ctx.ui.select(
-        `Commit ${total} file(s)${perRepo.length > 1 ? ` across ${perRepo.length} repositories` : ""}?\n${listing.slice(0, 20).join("\n")}${listing.length > 20 ? `\n… and ${listing.length - 20} more` : ""}\n\nMessage:\n${message}`,
-        ["Commit them", "Not yet"],
+        `Commit ${total} file(s)${perRepo.length > 1 ? ` across ${perRepo.length} repositories` : ""}?\n${verdict}\n${listing.slice(0, 20).join("\n")}${listing.length > 20 ? `\n… and ${listing.length - 20} more` : ""}\n\nMessage:\n${message}`,
+        choices,
       );
-      if (choice !== "Commit them") return;
+      if (!choice || !choices.includes(choice) || choice === "Not yet") return;
       for (const repo of perRepo) {
         const added = await git(repo.root, ["add", "--", ...repo.files], { allowFail: true });
         if (added.exitCode !== 0) {
@@ -79,6 +89,32 @@ export function registerCommit(pi: ExtensionAPI): void {
       }
       writeActive(ctx.cwd, undefined);
       ctx.ui.notify(`Contract: committed ${total} file(s)${perRepo.length > 1 ? ` across ${perRepo.length} repositories` : ""}: ${change?.title ?? active.name}. The contract is closed — /contract:plan starts the next one.`, "info");
+    },
+  });
+
+  // The explicit end for a contract that will not be committed: tracking
+  // stops, the tree stays exactly as it is. A running builder loses its
+  // ownership (ct_done and its guards follow the active pointer) — that is
+  // the point, and the confirmation says so.
+  pi.registerCommand("contract:abandon", {
+    description: "Abandon the active contract: Contract stops tracking it (files stay as they are).",
+    handler: async (_args, ctx) => {
+      const active = readActive(ctx.cwd);
+      if (!active) {
+        ctx.ui.notify("Contract: no active contract to abandon.", "warning");
+        return;
+      }
+      if (!ctx.hasUI) {
+        ctx.ui.notify("Contract: refusing to abandon without a human to confirm.", "error");
+        return;
+      }
+      const choice = await ctx.ui.select(
+        `Abandon contract "${active.name}" (${active.phase})? Its files stay exactly as they are; Contract stops tracking it, and a running builder loses ct_done and its guards.`,
+        ["Abandon it", "Keep it"],
+      );
+      if (choice !== "Abandon it") return;
+      writeActive(ctx.cwd, undefined);
+      ctx.ui.notify(`Contract: "${active.name}" abandoned. Its files are untouched; /contract:plan starts the next one.`, "info");
     },
   });
 }

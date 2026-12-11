@@ -50,8 +50,9 @@ Add `.pi/` to your `.gitignore`; Contract keeps its state in `.pi/contract/`.
 |---|---|
 | `/contract:plan [what]` | planning mode in this conversation (files stay untouched); `/contract:plan off` leaves it |
 | `/contract:build [--here] [direction]` | freeze the contract and build it in a fresh session (`--here`: this session); on a paused build, one more pass with your direction |
-| `/contract:check` | run the gate now on the active change |
-| `/contract:commit` | commit the contract's files after you confirm |
+| `/contract:check` | run the gate now on the active change (a pass marks it done) |
+| `/contract:commit` | commit the contract's files after you confirm (the last gate verdict is shown) |
+| `/contract:abandon` | stop tracking the active contract; its files stay as they are |
 | `/contract:status` | where the active contract stands |
 
 Tools: **`ct_explore`** — answer a broad question about the code from a fresh

@@ -26,15 +26,22 @@ export async function createAgentSession(options) {
   globalThis.__contractSessionOptions = options;
   const listeners = new Set();
   const session = {
-    async prompt() {
-      const event = {
-        type: "message_end",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "## Conclusion\nIt works." }],
-        },
+    async prompt(text = "") {
+      const emit = (event) => {
+        for (const fn of listeners) fn(event);
       };
-      for (const fn of listeners) fn(event);
+      const message = (body) => ({
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: body }] },
+      });
+      if (String(text).includes("chatty")) {
+        // Narration before a tool call, then the real answer after it.
+        emit(message("Let me check that for you — running a quick probe now."));
+        emit({ type: "tool_execution_start", toolName: "bash", toolCallId: "chatty-call" });
+        emit(message("## Conclusion\nIt works."));
+        return;
+      }
+      emit(message("## Conclusion\nIt works."));
     },
     subscribe(fn) {
       listeners.add(fn);

@@ -12,6 +12,10 @@ import path from "node:path";
 export interface ShellResult {
   exitCode: number;
   output: string;
+  /** The command was killed by the timeout, not by failing. */
+  timedOut?: boolean;
+  /** The command was killed by the caller's abort signal. */
+  aborted?: boolean;
 }
 
 /** Output cap for one command's captured text; the tail is kept, the middle cut. */
@@ -42,21 +46,39 @@ export function runShell(
     });
     let output = "";
     let settled = false;
+    let timedOut = false;
+    let aborted = false;
     const finish = (exitCode: number) => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
-      resolve({ exitCode, output: capOutput(output) });
+      resolve({
+        exitCode,
+        output: capOutput(output),
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(aborted ? { aborted: true } : {}),
+      });
     };
-    const onAbort = () => {
+    const kill = () => {
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+    };
+    // Timeout and abort are interruptions, not failures: exit 130 alone must
+    // never be read as "the command failed" (a proof by interruption).
+    const onAbort = () => {
+      aborted = true;
+      kill();
+      finish(130);
+    };
+    const onTimeout = () => {
+      timedOut = true;
+      kill();
       finish(130);
     };
     const timer =
       options.timeoutSec && options.timeoutSec > 0
-        ? setTimeout(onAbort, options.timeoutSec * 1_000)
+        ? setTimeout(onTimeout, options.timeoutSec * 1_000)
         : undefined;
     if (options.signal) {
       if (options.signal.aborted) onAbort();

@@ -10,7 +10,7 @@ import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "..
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
-import { changedFiles, freezeBase, landingPath, readAt } from "../extensions/contract/git.ts";
+import { changedFiles, freezeBase, landingPath, readAt, runShell } from "../extensions/contract/git.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
 
@@ -559,20 +559,93 @@ test("an ephemeral gate run proves changed tests against HEAD and writes no stat
 });
 
 test("nextStepFor gives footer and status the same next step, with examples", () => {
-  assert.deepEqual(nextStepFor(undefined, false), {
+  const role = (planning: boolean, builder = false) => ({ planning, builder });
+  assert.deepEqual(nextStepFor(undefined, role(false)), {
     footer: "next: /contract:plan <what>",
     status: "`/contract:plan let admins cancel a pending order` starts planning in this conversation",
   });
-  assert.equal(nextStepFor(undefined, true).footer, "next: /contract:build");
-  assert.match(nextStepFor(undefined, true).status, /--here/);
-  assert.equal(nextStepFor({ phase: "planning" }, true).footer, "next: /contract:build");
-  assert.match(nextStepFor({ phase: "planning" }, true).status, /keep the public API/);
-  assert.equal(nextStepFor({ phase: "building" }, false).footer, "next: gate at ct_done");
-  assert.match(nextStepFor({ phase: "building" }, false).status, /nothing to type/);
-  assert.equal(nextStepFor({ phase: "paused" }, false).footer, "next: /contract:build <direction>");
-  assert.match(nextStepFor({ phase: "paused" }, false).status, /\/contract:build keep the public API/);
-  assert.equal(nextStepFor({ phase: "done" }, false).footer, "next: /contract:commit");
-  assert.match(nextStepFor({ phase: "done" }, false).status, /commits the proven files/);
+  assert.equal(nextStepFor(undefined, role(true)).footer, "next: /contract:build");
+  assert.match(nextStepFor(undefined, role(true)).status, /--here/);
+  assert.equal(nextStepFor({ phase: "planning" }, role(true)).footer, "next: /contract:build");
+  assert.match(nextStepFor({ phase: "planning" }, role(true)).status, /keep the public API/);
+  // A frozen spec seen from a session that is not planning: plan here first.
+  assert.equal(nextStepFor({ phase: "planning" }, role(false)).footer, "next: /contract:plan, then /contract:build");
+  assert.match(nextStepFor({ phase: "planning" }, role(false)).status, /in this conversation/);
+  assert.equal(nextStepFor({ phase: "building" }, role(false, true)).footer, "next: gate at ct_done");
+  assert.match(nextStepFor({ phase: "building" }, role(false, true)).status, /nothing to type/);
+  // Building seen from the wrong session: say so, and that starting a build here asks first.
+  assert.equal(nextStepFor({ phase: "building" }, role(false, false)).footer, "next: builder in another session");
+  assert.match(nextStepFor({ phase: "building" }, role(false, false)).status, /another session/);
+  assert.equal(nextStepFor({ phase: "paused" }, role(false)).footer, "next: /contract:build <direction>");
+  assert.match(nextStepFor({ phase: "paused" }, role(false)).status, /\/contract:build keep the public API/);
+  assert.equal(nextStepFor({ phase: "done" }, role(false)).footer, "next: /contract:commit");
+  assert.match(nextStepFor({ phase: "done" }, role(false)).status, /commits the proven files/);
+});
+
+test("builderPrompt carries the handoff a fresh pass needs", () => {
+  const prompt = builderPrompt({
+    title: "T",
+    contract: "## Done when\n- x\n",
+    doneWhen: ["x"],
+    previousGate: "Gate FAIL (tests: failed)\n- tests failed: MARKER_FAILURE",
+    assumptions: ["Assumed the old webhook is dead"],
+    dirtyAtFreeze: ["legacy.txt", "../sibling/wip.ts"],
+    extra: "EXTRA_BUILD_MARKER",
+  });
+  assert.match(prompt, /MARKER_FAILURE/);
+  assert.match(prompt, /old webhook is dead/);
+  assert.match(prompt, /legacy\.txt/);
+  assert.match(prompt, /EXTRA_BUILD_MARKER/);
+});
+
+test("runShell distinguishes timeout and abort from a plain exit", async () => {
+  const dir = tempRepo();
+  const timed = await runShell("sleep 5", dir, { timeoutSec: 1 });
+  assert.equal(timed.timedOut, true);
+  assert.equal(timed.exitCode, 130);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 50);
+  const aborted = await runShell("sleep 5", dir, { signal: controller.signal });
+  clearTimeout(timer);
+  assert.equal(aborted.aborted, true);
+  assert.equal(aborted.exitCode, 130);
+});
+
+test("a fail-before run that times out proves nothing", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  // Passes at once on the fix; hangs on the base code (shorter than any real hang, longer than the gate cap).
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', async () => { const v = add(1, 2); if (v !== 3) await new Promise((r) => setTimeout(r, 10000)); assert.equal(v, 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", { ...DEFAULT_CONFIG, gateTimeoutSec: 2 }, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, false);
+  assert.equal(gate.failBefore[0]?.proved, false);
+  assert.ok(gate.failures.some((f) => f.includes("timed out")), gate.failures.join("\n"));
+});
+
+test("commandRisk judges writes where they land: symlinked dirs and cd", () => {
+  const root = tempRepo();
+  // Outside the workspace and outside the temp roots (temp itself is writable).
+  const outside = fs.mkdtempSync(path.join(os.homedir(), ".contract-risk-out-"));
+  fs.symlinkSync(outside, path.join(root, "linkdir"));
+  const opts = { cwd: root, writableRoots: [root] };
+  assert.match(commandRisk("touch linkdir/notes.txt", opts)?.reason ?? "", /outside/);
+  assert.match(commandRisk(`cd ${outside} && touch notes.txt`, opts)?.reason ?? "", /directory is unknown/);
+  // An absolute target after cd is still judged where it lands.
+  assert.equal(commandRisk(`cd /tmp && touch ${root}/notes.txt`, opts), undefined);
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(outside, { recursive: true, force: true });
 });
 
 test("config workspace keeps only plain sibling paths", () => {

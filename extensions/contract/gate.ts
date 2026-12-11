@@ -53,6 +53,16 @@ export function readGate(cwd: string, name: string): GateResult | undefined {
   }
 }
 
+/** One-block human/builder summary of a gate result; bounds keep prompts lean. */
+export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxChars?: number } = {}): string {
+  const checks = gate.checks.map((c) => `${c.check}: ${c.status}`).join(" · ");
+  const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
+  if (gate.failures.length > 0) {
+    lines.push("", ...gate.failures.slice(0, opts.maxFailures ?? 12).map((f) => `- ${f}`));
+  }
+  return lines.join("\n").slice(0, opts.maxChars ?? 12_000);
+}
+
 export function writeGate(cwd: string, name: string, gate: GateResult): void {
   fs.mkdirSync(path.dirname(gatePath(cwd, name)), { recursive: true });
   const tmp = `${gatePath(cwd, name)}.${process.pid}.tmp`;
@@ -365,11 +375,21 @@ export async function runGate(
               }
               linkInstalls(repo.root, baseRoot);
               const r = await runShell(sandboxCommand(commands.test, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
-              const proved = r.exitCode !== 0;
+              // Only a real test failure proves sensitivity: a timeout or an
+              // abort on the base code is an interruption, not a failure.
+              const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted;
               failBefore.push({
                 test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "),
                 proved,
-                ...(proved ? {} : { detail: "the new tests pass on the code as it was before this change; they prove nothing about it" }),
+                ...(proved
+                  ? {}
+                  : {
+                      detail: r.timedOut
+                        ? "the fail-before run timed out on the base code; a timeout is not proof"
+                        : r.aborted
+                          ? "the fail-before run was aborted; an interruption is not proof"
+                          : "the new tests pass on the code as it was before this change; they prove nothing about it",
+                    }),
               });
               if (proved) proofKeys[repo.rel] = proofKey;
             }

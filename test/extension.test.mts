@@ -32,7 +32,7 @@ function fakePi() {
 test("the extension registers the Contract commands and tools, with no pb names", () => {
   const { pi, commands, tools } = fakePi();
   contract(pi);
-  for (const name of ["contract:plan", "contract:build", "contract:check", "contract:commit", "contract:status"]) {
+  for (const name of ["contract:plan", "contract:build", "contract:check", "contract:commit", "contract:status", "contract:abandon"]) {
     assert.ok(commands.has(name), `missing command ${name}`);
   }
   for (const name of ["ct_try", "ct_explore", "ct_spec", "ct_done"]) {
@@ -361,15 +361,16 @@ test("/contract:commit offers only uncommitted files and ends the contract", asy
     sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
     ui: {
       notify: () => {},
-      select: async (message: string) => {
+      select: async (message: string, choices: string[]) => {
         shown.push(message);
-        return "Commit them";
+        return choices[0];
       },
       setStatus: () => {},
     },
     model: undefined,
   };
   await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(shown[0]?.includes("no gate run yet"), shown[0]);
   assert.ok(shown[0]?.includes("b.txt"), shown[0]);
   assert.ok(!(shown[0]?.includes("a.txt") ?? true), `already-committed a.txt must not be offered again:\n${shown[0]}`);
   const committed = git("show", "--name-only", "--pretty=format:", "HEAD");
@@ -398,6 +399,309 @@ test("fresh-session loaders discover no project extensions, only the inline guar
   const loaded = (loader.extensionsResult?.extensions ?? []).map((e) => e.path ?? e.name);
   assert.deepEqual(loaded, ["<inline:guard>"]);
   fs.rmSync(base, { recursive: true, force: true });
+});
+
+/** A repo mid-build: broken base, fix + new test in the tree, builder session owns it. */
+function builderRepo(o: { sleepSec?: number } = {}): { dir: string; builderFile: string; head: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-builder-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: o.sleepSec ? `sleep ${o.sleepSec} && node --test` : "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const head = git("rev-parse", "HEAD").trim();
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test/add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => assert.equal(add(1, 2), 3));\n",
+  );
+  const builderFile = path.join(dir, "builder.jsonl");
+  const chDir = path.join(dir, ".pi/contract/changes/b-change");
+  fs.mkdirSync(chDir, { recursive: true });
+  fs.writeFileSync(path.join(chDir, "contract.md"), "# B\n\n## Done when\n- add(1, 2) is 3\n");
+  fs.writeFileSync(
+    path.join(chDir, "state.json"),
+    JSON.stringify({ name: "b-change", title: "Builder change", specReady: true, specGeneration: 1, baseSha: head, repos: [], attempts: 0, bestFailures: null, tests: ["test/add.test.mjs"], assumptions: [], createdAt: 1 }),
+  );
+  fs.writeFileSync(path.join(dir, ".pi/contract/active.json"), JSON.stringify({ name: "b-change", phase: "building", builderSession: builderFile, baseSha: head, repos: [], createdAt: 1 }));
+  return { dir, builderFile, head };
+}
+
+function builderCtx(dir: string, sessionFile: string) {
+  return {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => sessionFile, getEntries: () => [] },
+    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+}
+
+type ToolExecute = (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<{ content: { text: string }[] }>;
+
+test("ct_done passes the gate and closes the build as done", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, tools } = fakePi();
+  contract(pi);
+  const done = tools.get("ct_done") as unknown as { execute: ToolExecute };
+  const result = await done.execute("1", { tests: ["test/add.test.mjs"] }, undefined, undefined, builderCtx(dir, builderFile));
+  assert.match(result.content[0].text, /CONTRACT PASS/);
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { phase: string };
+  assert.equal(active.phase, "done");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_done writes nothing when the build moved to another session while its gate ran", async () => {
+  const { dir, builderFile } = builderRepo({ sleepSec: 2 });
+  const { pi, tools } = fakePi();
+  contract(pi);
+  const done = tools.get("ct_done") as unknown as { execute: ToolExecute };
+  const running = done.execute("1", { tests: ["test/add.test.mjs"] }, undefined, undefined, builderCtx(dir, builderFile));
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const moved = { ...(JSON.parse(fs.readFileSync(activePath, "utf8")) as object), builderSession: "someone-else.jsonl" };
+  fs.writeFileSync(activePath, JSON.stringify(moved));
+  const result = await running;
+  assert.match(result.content[0].text, /changed while the gate/);
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string; builderSession: string };
+  assert.equal(active.builderSession, "someone-else.jsonl", "the stale ct_done must not clobber the new owner");
+  assert.equal(active.phase, "building");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a resumed pass resets the stall budget and hands the new builder the last gate, assumptions and freeze-dirty files", async () => {
+  const { dir, head } = repoWithDoneContract();
+  const chDir = path.join(dir, ".pi/contract/changes/old-change");
+  const state = JSON.parse(fs.readFileSync(path.join(chDir, "state.json"), "utf8")) as Record<string, unknown>;
+  Object.assign(state, { attempts: 3, bestFailures: 4, tests: ["test/old.test.mjs"], assumptions: ["Assumed the old webhook is dead"], dirtyAtFreeze: ["legacy.txt"] });
+  fs.writeFileSync(path.join(chDir, "state.json"), JSON.stringify(state));
+  fs.writeFileSync(path.join(chDir, "gate.json"), JSON.stringify({ at: 1, ok: false, checks: [{ check: "tests", repo: ".", status: "failed" }], failures: ["tests (npm run test) failed: MARKER_FAILURE"], changedFiles: [], hygiene: [], weakening: [], failBefore: [] }));
+  fs.writeFileSync(path.join(dir, ".pi/contract/active.json"), JSON.stringify({ name: "old-change", phase: "paused", baseSha: head, repos: [], createdAt: 1 }));
+  fs.mkdirSync(path.join(dir, ".pi/contract"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/config.json"), JSON.stringify({ extra: { build: "EXTRA_BUILD_MARKER" } }));
+
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("keep going", ctx);
+  assert.equal(counters.newSessions, 1);
+  const prompt = counters.builderSent.join("\n");
+  assert.match(prompt, /MARKER_FAILURE/);
+  assert.match(prompt, /old webhook is dead/);
+  assert.match(prompt, /legacy\.txt/);
+  assert.match(prompt, /EXTRA_BUILD_MARKER/);
+  assert.match(prompt, /test\/old\.test\.mjs/);
+  const after = JSON.parse(fs.readFileSync(path.join(chDir, "state.json"), "utf8")) as { attempts: number; bestFailures: number | null };
+  assert.equal(after.attempts, 0, "a human-started pass gets a fresh stall budget");
+  assert.equal(after.bestFailures, null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("starting a builder over a running build asks first; the owning session never asks", async () => {
+  const { dir, head } = repoWithDoneContract();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const sessionFile = path.join(dir, "other-plan.jsonl");
+  fs.writeFileSync(activePath, JSON.stringify({ name: "old-change", phase: "building", builderSession: "/elsewhere/builder.jsonl", baseSha: head, repos: [], createdAt: 1 }));
+
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, sessionFile, counters) as { ui: { select: (m: string, c: string[]) => Promise<string> } };
+  let selectCalls = 0;
+  ctx.ui.select = async () => {
+    selectCalls++;
+    return "Leave it running";
+  };
+  const build = (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  await build("", ctx);
+  assert.equal(counters.newSessions, 0, "declining must not start a second builder");
+  assert.equal(selectCalls, 1);
+
+  ctx.ui.select = async () => {
+    selectCalls++;
+    return "Start another builder anyway";
+  };
+  await build("", ctx);
+  assert.equal(counters.newSessions, 1, "confirming starts the replacement builder");
+
+  // The owning session restarting its own build needs no confirmation.
+  fs.writeFileSync(activePath, JSON.stringify({ name: "old-change", phase: "building", builderSession: sessionFile, baseSha: head, repos: [], createdAt: 1 }));
+  selectCalls = 0;
+  ctx.ui.select = async () => {
+    selectCalls++;
+    return "Leave it running";
+  };
+  await build("", ctx);
+  assert.equal(counters.newSessions, 2);
+  assert.equal(selectCalls, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_spec refuses to freeze over a running build", async () => {
+  const { dir, head } = repoWithDoneContract();
+  fs.writeFileSync(path.join(dir, ".pi/contract/active.json"), JSON.stringify({ name: "old-change", phase: "building", builderSession: "/elsewhere/builder.jsonl", baseSha: head, repos: [], createdAt: 1 }));
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
+  const result = await spec.execute(
+    "1",
+    { name: "new-change", title: "New", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(result.content[0].text, /already running/);
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { name: string; phase: string };
+  assert.equal(active.name, "old-change");
+  assert.equal(active.phase, "building");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:abandon ends tracking after confirmation and leaves the files alone", async () => {
+  const { dir } = repoWithDoneContract();
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const abandon = (commands.get("contract:abandon") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const mkCtx = (choice: string) => ({
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: { notify: () => {}, select: async () => choice, setStatus: () => {} },
+    model: undefined,
+  });
+  await abandon("", mkCtx("Keep it"));
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), true);
+  fs.writeFileSync(path.join(dir, "a.txt"), "builder work\n");
+  await abandon("", mkCtx("Abandon it"));
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false);
+  assert.equal(fs.readFileSync(path.join(dir, "a.txt"), "utf8"), "builder work\n", "abandon never touches the tree");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:check PASS moves a paused contract to done", async () => {
+  const { dir, builderFile } = builderRepo();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "paused" }));
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = builderCtx(dir, path.join(dir, "check.jsonl"));
+  (ctx.ui as { notify: (t: string) => void }).notify = (t) => notes.push(t);
+  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(notes.some((n) => n.includes("Contract gate PASS")), notes.join("\n"));
+  assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "done");
+  assert.equal(builderFile.endsWith("builder.jsonl"), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:commit shows the last gate verdict and needs an explicit commit-anyway on red", async () => {
+  const { dir } = repoWithDoneContract();
+  fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
+  fs.writeFileSync(
+    path.join(dir, ".pi/contract/changes/old-change/gate.json"),
+    JSON.stringify({ at: Date.now(), ok: false, checks: [], failures: ["boom"], changedFiles: [], hygiene: [], weakening: [], failBefore: [] }),
+  );
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const shown: { message: string; choices: string[] }[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      select: async (message: string, choices: string[]) => {
+        shown.push({ message, choices });
+        return "Not yet";
+      },
+      setStatus: () => {},
+    },
+    model: undefined,
+  };
+  const headBefore = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.match(shown[0]?.message ?? "", /Last gate: FAIL/);
+  assert.equal(shown[0]?.choices[0], "Commit anyway");
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim(), headBefore, "declining commits nothing");
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the footer follows /contract:plan toggles immediately", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-toggle-"));
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const statuses: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: (_k: string, v: string) => statuses.push(v) },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  const plan = (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  await plan("", ctx);
+  assert.ok(statuses.includes("contract · planning · next: /contract:build"), statuses.join("\n"));
+  await plan("off", ctx);
+  assert.equal(statuses[statuses.length - 1], "contract · idle · next: /contract:plan <what>");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("config problems are named once per session, not silently ignored", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-confignotes-"));
+  fs.mkdirSync(path.join(dir, ".pi/contract"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/config.json"), JSON.stringify({ bogusKey: 1, workspace: ["/etc/passwd"] }));
+  const { pi, handlers } = fakePi();
+  contract(pi);
+  const warnings: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: { notify: (t: string, level?: string) => { if (level === "warning") warnings.push(t); }, select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (let round = 0; round < 2; round++) {
+    for (const handler of handlers.get("session_start") ?? []) {
+      await (handler as (e: unknown, c: unknown) => Promise<void>)({}, ctx);
+    }
+  }
+  assert.equal(warnings.length, 1, warnings.join("\n"));
+  assert.match(warnings[0], /bogusKey/);
+  assert.match(warnings[0], /workspace/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_try and ct_explore return only the post-tool answer, not the narration before it", async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  process.env.CONTRACT_SDK_MODULE = path.join(here, "fake-sdk.mjs");
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-chatty-"));
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src/a.ts"), "export const x = 1;\n");
+    const tried = await runTry({ cwd: dir, question: "chatty: does it work?", maxSteps: 5, timeoutSec: 30 });
+    assert.match(tried.answer, /Conclusion/);
+    assert.doesNotMatch(tried.answer, /Let me check/);
+    const explored = await runExplore({ cwd: dir, question: "chatty: where is x?", maxSteps: 10, roots: [dir], timeoutSec: 30 });
+    assert.match(explored.answer, /Conclusion/);
+    assert.doesNotMatch(explored.answer, /Let me check/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  } finally {
+    delete process.env.CONTRACT_SDK_MODULE;
+  }
 });
 
 test("ct_explore runs a read-only SDK session and returns its answer", async () => {

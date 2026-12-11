@@ -11,6 +11,7 @@
  *                           tests, fail-before proof — and returns failures
  *   /contract:check         run the gate now
  *   /contract:commit        commit the contract's files, after you confirm
+ *   /contract:abandon       stop tracking the active contract (files stay)
  *   ct_try                  settle a question by running code in a scratch
  *                           copy; only the answer comes back
  *   ct_explore              answer a broad question about the code from a
@@ -21,7 +22,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerBuild, forgetBuildSession } from "./build.ts";
 import { registerCommit } from "./commit.ts";
-import { forgetPlanningSession, isPlanningSession, registerPlan } from "./plan.ts";
+import { readConfig } from "./config.ts";
+import { forgetPlanningSession, isPlanningSession, registerPlan, sessionKey } from "./plan.ts";
 import { registerTry } from "./research.ts";
 import { readActive } from "./state.ts";
 
@@ -31,9 +33,23 @@ import { readActive } from "./state.ts";
  * the short token for the status line; `status` is the full sentence with a
  * concrete example for the command.
  */
-export function nextStepFor(active: { phase: string } | undefined, planning: boolean): { footer: string; status: string } {
+export interface NextStepSession {
+  /** This session is in planning mode. */
+  planning: boolean;
+  /** This session is the build's owning session. */
+  builder: boolean;
+}
+
+export function roleOf(ctx: ExtensionContext, active: { builderSession?: string } | undefined): NextStepSession {
+  return {
+    planning: isPlanningSession(ctx),
+    builder: Boolean(active?.builderSession && active.builderSession === sessionKey(ctx)),
+  };
+}
+
+export function nextStepFor(active: { phase: string } | undefined, session: NextStepSession): { footer: string; status: string } {
   if (!active) {
-    return planning
+    return session.planning
       ? {
           footer: "next: /contract:build",
           status: "keep planning, then `/contract:build` freezes the spec — e.g. `/contract:build --here` builds in this session instead of a fresh one",
@@ -45,15 +61,25 @@ export function nextStepFor(active: { phase: string } | undefined, planning: boo
   }
   switch (active.phase) {
     case "planning":
-      return {
-        footer: "next: /contract:build",
-        status: "keep planning, then `/contract:build` freezes the spec and starts the fresh build — e.g. `/contract:build keep the public API`",
-      };
+      return session.planning
+        ? {
+            footer: "next: /contract:build",
+            status: "keep planning, then `/contract:build` freezes the spec and starts the fresh build — e.g. `/contract:build keep the public API`",
+          }
+        : {
+            footer: "next: /contract:plan, then /contract:build",
+            status: "the spec is frozen, but this session is not planning — `/contract:plan` in this conversation, then `/contract:build` starts the build",
+          };
     case "building":
-      return {
-        footer: "next: gate at ct_done",
-        status: "nothing to type — the builder works until `ct_done`, when the gate runs",
-      };
+      return session.builder
+        ? {
+            footer: "next: gate at ct_done",
+            status: "nothing to type — the builder works until `ct_done`, when the gate runs",
+          }
+        : {
+            footer: "next: builder in another session",
+            status: "a build is already running in another session — `/contract:build` here asks before starting another builder; `ct_done` belongs to that session",
+          };
     case "paused":
       return {
         footer: "next: /contract:build <direction>",
@@ -71,14 +97,29 @@ function refreshStatus(ctx: ExtensionContext): void {
   try {
     const active = readActive(ctx.cwd);
     const where = active ? `${active.name} · ${active.phase}` : isPlanningSession(ctx) ? "planning" : "idle";
-    ctx.ui.setStatus("contract", `contract · ${where} · ${nextStepFor(active, isPlanningSession(ctx)).footer}`);
+    ctx.ui.setStatus("contract", `contract · ${where} · ${nextStepFor(active, roleOf(ctx, active)).footer}`);
   } catch {
     /* a replaced session must never throw */
   }
 }
 
+/** Config problems (unknown keys, rejected values) are named once per session, never silently ignored. */
+const shownConfigNotes = new Set<string>();
+function notifyConfigNotes(ctx: ExtensionContext): void {
+  try {
+    const { notes } = readConfig(ctx.cwd);
+    if (notes.length === 0) return;
+    const key = `${ctx.cwd}\0${notes.join("\0")}`;
+    if (shownConfigNotes.has(key)) return;
+    shownConfigNotes.add(key);
+    ctx.ui.notify(`Contract config: ${notes.join("; ")}`, "warning");
+  } catch {
+    /* diagnostics must never break session start */
+  }
+}
+
 export default function contract(pi: ExtensionAPI): void {
-  registerPlan(pi);
+  registerPlan(pi, (ctx) => refreshStatus(ctx));
   registerBuild(pi);
   registerTry(pi);
   registerCommit(pi);
@@ -87,7 +128,7 @@ export default function contract(pi: ExtensionAPI): void {
     description: "Where the active contract stands, and what to do next.",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
-      const next = nextStepFor(active, isPlanningSession(ctx));
+      const next = nextStepFor(active, roleOf(ctx, active));
       ctx.ui.notify(
         active ? `contract · ${active.name} · ${active.phase} — next: ${next.status}` : `Contract: no active contract. ${next.status}`,
         "info",
@@ -95,7 +136,10 @@ export default function contract(pi: ExtensionAPI): void {
     },
   });
 
-  pi.on("session_start", (_e, ctx) => refreshStatus(ctx));
+  pi.on("session_start", (_e, ctx) => {
+    refreshStatus(ctx);
+    notifyConfigNotes(ctx);
+  });
   pi.on("turn_end", (_e, ctx) => refreshStatus(ctx));
   pi.on("agent_settled", (_e, ctx) => refreshStatus(ctx));
   pi.on("session_shutdown", (_e, ctx) => {

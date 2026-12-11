@@ -11,7 +11,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { headSha, landingPath } from "./git.ts";
-import { runGate, type GateResult } from "./gate.ts";
+import { gateSummary, runGate } from "./gate.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
@@ -31,16 +31,7 @@ function isBuilderSession(ctx: ExtensionContext): boolean {
   return Boolean(active?.builderSession && active.builderSession === sessionKey(ctx));
 }
 
-export function gateSummary(gate: GateResult): string {
-  const checks = gate.checks
-    .map((c) => `${c.check}: ${c.status}`)
-    .join(" · ");
-  const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
-  if (gate.failures.length > 0) {
-    lines.push("", ...gate.failures.slice(0, 12).map((f) => `- ${f}`));
-  }
-  return lines.join("\n").slice(0, 12_000);
-}
+export { gateSummary } from "./gate.ts";
 
 async function askRunCommand(ctx: ExtensionContext, reason: string, command: string): Promise<boolean> {
   const key = `${sessionKey(ctx)}\0${reason}\0${command}`;
@@ -138,27 +129,43 @@ export function registerBuild(pi: ExtensionAPI): void {
 
       const { config } = readConfig(ctx.cwd);
       const gate = await runGate(ctx.cwd, active.name, config, { signal, reportedTests: tests });
+      // The gate can run a long time; re-prove ownership against the state as
+      // it is now, and account from the change as it is now. A build that
+      // moved while its gate ran writes nothing back over its successor.
+      const currentActive = readActive(ctx.cwd);
+      if (!currentActive || currentActive.name !== active.name || currentActive.builderSession !== sessionKey(ctx)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Contract changed while the gate was running (active is now ${currentActive ? `"${currentActive.name}"` : "none"}). Nothing was written from this result; the session that owns the build gates its own tree.`,
+            },
+          ],
+          details: { ok: false },
+        };
+      }
+      const freshChange = readChange(ctx.cwd, active.name) ?? change;
       const failures = gate.failures.length;
-      const progressed = change?.bestFailures === null || change?.bestFailures === undefined || failures < change.bestFailures;
-      const attempts = (change?.attempts ?? 0) + (gate.ok ? 0 : progressed ? 0 : 1);
+      const progressed = freshChange?.bestFailures === null || freshChange?.bestFailures === undefined || failures < freshChange.bestFailures;
+      const attempts = (freshChange?.attempts ?? 0) + (gate.ok ? 0 : progressed ? 0 : 1);
       writeChange(ctx.cwd, {
-        ...(change ?? {
-          name: active.name,
-          title: active.name,
+        ...(freshChange ?? {
+          name: currentActive.name,
+          title: currentActive.name,
           specReady: true,
-          baseSha: active.baseSha,
-          baseShas: active.baseShas,
-          repos: active.repos ?? [],
-          createdAt: active.createdAt,
+          baseSha: currentActive.baseSha,
+          baseShas: currentActive.baseShas,
+          repos: currentActive.repos ?? [],
+          createdAt: currentActive.createdAt,
         }),
         tests,
         assumptions,
         attempts,
-        bestFailures: gate.ok ? 0 : Math.min(change?.bestFailures ?? Number.POSITIVE_INFINITY, failures),
+        bestFailures: gate.ok ? 0 : Math.min(freshChange?.bestFailures ?? Number.POSITIVE_INFINITY, failures),
       });
 
       if (gate.ok) {
-        writeActive(ctx.cwd, { ...active, phase: "done" });
+        writeActive(ctx.cwd, { ...currentActive, phase: "done" });
         const report = [
           `CONTRACT PASS — gate green.`,
           ``,
@@ -173,7 +180,7 @@ export function registerBuild(pi: ExtensionAPI): void {
       }
 
       if (attempts >= config.maxAttempts) {
-        writeActive(ctx.cwd, { ...active, phase: "paused" });
+        writeActive(ctx.cwd, { ...currentActive, phase: "paused" });
         return {
           content: [
             {
@@ -210,6 +217,13 @@ export function registerBuild(pi: ExtensionAPI): void {
       const change = readChange(ctx.cwd, active.name);
       ctx.ui.notify("Contract: gate running…", "info");
       const gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [] });
+      // A passed check is a verdict: move the phase, so the footer and the
+      // commit step agree with it. Re-read first — ownership may have moved
+      // while the gate ran, and the fresh record is the one to advance.
+      if (gate.ok) {
+        const now = readActive(ctx.cwd);
+        if (now?.name === active.name && now.phase !== "done") writeActive(ctx.cwd, { ...now, phase: "done" });
+      }
       ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
     },
   });
