@@ -1,0 +1,350 @@
+/**
+ * Planning, as a mode of the session you are already in — not a separate
+ * session to manage. `/contract:plan` toggles it: the planner prompt joins
+ * every turn as a system-prompt section, file writes are refused, the shell
+ * is sandboxed where the machine allows and judged by `commandRisk`
+ * otherwise, and anything a planning command changed is named at once.
+ * Only the human's `/contract:build` ends planning; it freezes the spec
+ * through `ct_spec` and starts the build in a fresh session from
+ * `contract.md` alone.
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import { Type } from "typebox";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readConfig } from "./config.ts";
+import { headSha } from "./git.ts";
+import {
+  PLANNER_SECTION,
+  PLANNER_SUMMARY_INSTRUCTIONS,
+  builderPrompt,
+  freezeNowPrompt,
+  planPrompt,
+  plannerSection,
+} from "./prompts.ts";
+import { commandRisk } from "./risk.ts";
+import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
+import {
+  changeDir,
+  doneWhenItems,
+  readActive,
+  readChange,
+  readContract,
+  writeActive,
+  writeChange,
+  writeContract,
+} from "./state.ts";
+
+const ephemeralKeys = new WeakMap<object, string>();
+let ephemeralCounter = 0;
+
+/** Stable per-session key: the session file when saved, else the session manager's identity. */
+export function sessionKey(ctx: ExtensionContext): string {
+  const file = ctx.sessionManager.getSessionFile();
+  if (file) return file;
+  const manager = ctx.sessionManager as unknown as object;
+  let key = ephemeralKeys.get(manager);
+  if (!key) {
+    key = `ephemeral-${++ephemeralCounter}`;
+    ephemeralKeys.set(manager, key);
+  }
+  return key;
+}
+
+const planningSessions = new Set<string>();
+const pendingFreeze = new Map<string, { direction?: string; here: boolean }>();
+let activePi: ExtensionAPI | undefined;
+const compactingSessions = new Set<string>();
+const decidedCommands = new Set<string>();
+const treesBefore = new Map<string, string>();
+
+export function forgetPlanningSession(ctx: ExtensionContext): void {
+  const key = sessionKey(ctx);
+  planningSessions.delete(key);
+  pendingFreeze.delete(key);
+  compactingSessions.delete(key);
+}
+
+function statusLines(cwd: string): string {
+  try {
+    return execFileSync("git", ["status", "--porcelain"], { cwd, timeout: 10_000, encoding: "utf8" });
+  } catch {
+    return "";
+  }
+}
+
+async function askRunCommand(ctx: ExtensionContext, session: string, reason: string, command: string): Promise<boolean> {
+  const key = `${session}\0${reason}\0${command}`;
+  if (decidedCommands.has(key)) return true;
+  if (!ctx.hasUI) return false;
+  const choice = await ctx.ui.select(`While planning, Pi wants to run ${reason}:\n\n${JSON.stringify(command)}`, [
+    "Run it",
+    "Refuse it",
+  ]);
+  if (choice === "Run it") {
+    decidedCommands.add(key);
+    return true;
+  }
+  return false;
+}
+
+export interface StartBuildOptions {
+  here?: boolean;
+  direction?: string;
+  extraContext?: string;
+}
+
+/** Start (or resume) the build for the active change: fresh session from the contract, unless `--here`. */
+export async function startBuild(ctx: ExtensionCommandContext, options: StartBuildOptions = {}): Promise<boolean> {
+  const active = readActive(ctx.cwd);
+  if (!active) {
+    ctx.ui.notify("Contract: no frozen contract to build. Plan first with /contract:plan, then /contract:build.", "warning");
+    return false;
+  }
+  const contract = readContract(ctx.cwd, active.name);
+  const change = readChange(ctx.cwd, active.name);
+  if (!contract || !change?.specReady) {
+    ctx.ui.notify("Contract: the spec is not frozen yet. The planner freezes it with ct_spec after /contract:build.", "warning");
+    return false;
+  }
+  const prompt = builderPrompt({
+    title: change.title,
+    contract,
+    doneWhen: doneWhenItems(contract),
+    testsFromPreviousAttempt: change.attempts > 0 ? change.tests : undefined,
+    direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
+  });
+  const markBuilding = (cwd: string, builderSession: string) => {
+    const current = readActive(cwd);
+    if (!current || current.name !== active.name) return false;
+    writeActive(cwd, { ...current, phase: "building", builderSession });
+    return true;
+  };
+  if (options.here) {
+    if (!markBuilding(ctx.cwd, sessionKey(ctx))) return false;
+    planningSessions.delete(sessionKey(ctx));
+    piSendUserMessage(ctx, prompt);
+    return true;
+  }
+  const result = await ctx.newSession({
+    ...(ctx.sessionManager.getSessionFile() ? { parentSession: ctx.sessionManager.getSessionFile() as string } : {}),
+    withSession: async (next) => {
+      if (!markBuilding(next.cwd, sessionKey(next))) return;
+      await next.sendUserMessage(prompt);
+    },
+  });
+  if (result.cancelled) {
+    ctx.ui.notify("Contract: the build session was not started.", "warning");
+    return false;
+  }
+  planningSessions.delete(sessionKey(ctx));
+  return true;
+}
+
+function piSendUserMessage(_ctx: ExtensionContext, prompt: string): void {
+  activePi?.sendUserMessage(prompt);
+}
+
+export function registerPlan(pi: ExtensionAPI): void {
+  activePi = pi;
+  pi.registerCommand("contract:plan", {
+    description:
+      "Plan a change in this conversation: the planner's role joins every turn, file writes are refused, and experiments go to ct_try. /contract:plan off leaves planning; /contract:build freezes the spec and starts the build.",
+    handler: async (args, ctx) => {
+      const key = sessionKey(ctx);
+      const words = args.trim();
+      if (words === "off") {
+        planningSessions.delete(key);
+        pendingFreeze.delete(key);
+        ctx.ui.notify("Contract: planning off in this conversation. Plain Pi again.", "info");
+        return;
+      }
+      if (planningSessions.has(key) && !words) {
+        ctx.ui.notify("Contract: already planning in this conversation. /contract:build freezes the spec when you're happy.", "info");
+        return;
+      }
+      planningSessions.add(key);
+      if (words) pi.sendUserMessage(planPrompt(words));
+      else ctx.ui.notify("Contract: planning in this conversation. The project's files stay untouched until the contract is frozen. Say what's next.", "info");
+    },
+  });
+
+  pi.registerCommand("contract:build", {
+    description:
+      "Freeze the contract and build it: ends planning (the planner records the spec with ct_spec), then builds in a fresh session from contract.md alone. --here builds in this session instead. On a paused build, starts one more pass.",
+    handler: async (args, ctx) => {
+      const key = sessionKey(ctx);
+      const here = /(^|\s)--here(\s|$)/.test(args);
+      const direction = args.replace(/--here/g, "").trim() || undefined;
+      const active = readActive(ctx.cwd);
+      const change = active ? readChange(ctx.cwd, active.name) : undefined;
+      if (active && change?.specReady && (active.phase === "paused" || active.phase === "building")) {
+        await startBuild(ctx, { here, direction });
+        return;
+      }
+      if (!planningSessions.has(key)) {
+        ctx.ui.notify("Contract: you're not planning in this conversation. /contract:plan first, then /contract:build when you're happy.", "warning");
+        return;
+      }
+      if (active && change?.specReady) {
+        await startBuild(ctx, { here, direction });
+        return;
+      }
+      pendingFreeze.set(key, { direction, here });
+      pi.sendUserMessage(freezeNowPrompt(direction));
+    },
+  });
+
+  // The planner's role as a system-prompt section on every planning turn, so
+  // it holds through a long discussion; Pi patches only a changed section.
+  pi.on("before_agent_start", async (e, ctx) => {
+    if (!planningSessions.has(sessionKey(ctx))) return;
+    const sections = e.systemPromptOptions.sections as Record<string, string>;
+    sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan, os.tmpdir());
+  });
+
+  // Planning compacts early, on Contract's instructions, rather than at Pi's
+  // limit with a generic summary that drops the ledger first.
+  pi.on("turn_end", (_e, ctx) => {
+    const key = sessionKey(ctx);
+    if (!planningSessions.has(key) || compactingSessions.has(key)) return;
+    const usage = ctx.getContextUsage?.();
+    if (!usage?.tokens || !usage.contextWindow) return;
+    if (usage.tokens < Math.floor(0.55 * usage.contextWindow)) return;
+    compactingSessions.add(key);
+    ctx.compact({
+      customInstructions: PLANNER_SUMMARY_INSTRUCTIONS,
+      onComplete: () => compactingSessions.delete(key),
+    });
+  });
+
+  pi.on("tool_call", async (e, ctx) => {
+    const key = sessionKey(ctx);
+    if (!planningSessions.has(key)) return undefined;
+    const ev = e as unknown as { toolName: string; toolCallId?: string; input: Record<string, unknown> };
+    if (ev.toolName === "write" || ev.toolName === "edit") {
+      return {
+        block: true,
+        reason:
+          "Planning changes no file. ct_spec freezes the contract once the human types /contract:build; experiments belong in ct_try.",
+      };
+    }
+    if (ev.toolName !== "bash") return undefined;
+    const command = String(ev.input.command ?? "");
+    const sandbox = workingSandbox();
+    const risk = commandRisk(command, {
+      cwd: ctx.cwd,
+      writableRoots: [ctx.cwd, ...tempRoots()],
+      sandboxed: sandbox !== undefined,
+    });
+    if (risk) {
+      const approved = await askRunCommand(ctx, key, risk.reason, command);
+      if (!approved) {
+        return {
+          block: true,
+          reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a ct_try experiment.`,
+        };
+      }
+      return undefined;
+    }
+    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, [ctx.cwd], sandbox);
+    if (ev.toolCallId) treesBefore.set(ev.toolCallId, statusLines(ctx.cwd));
+    return undefined;
+  });
+
+  pi.on("tool_result", (ev, ctx) => {
+    if (!planningSessions.has(sessionKey(ctx))) return undefined;
+    const before = treesBefore.get(ev.toolCallId);
+    if (!before) return undefined;
+    treesBefore.delete(ev.toolCallId);
+    const after = statusLines(ctx.cwd);
+    const beforeSet = new Set(before.split("\n"));
+    const changed = after.split("\n").filter((line) => line && !beforeSet.has(line));
+    if (changed.length === 0) return undefined;
+    const names = changed.slice(0, 20).map((line) => line.slice(3).trim());
+    return {
+      content: [
+        ...ev.content,
+        {
+          type: "text" as const,
+          text: `\n\n[contract] This command changed files in the workspace: ${names.join(", ")}${changed.length > 20 ? ` and ${changed.length - 20} more` : ""}. Planning leaves the workspace as it is: say so to the human; these stay out of the change.`,
+        },
+      ],
+    };
+  });
+
+  // The human's /contract:build is the go signal; once the freeze turn
+  // settles, re-dispatch it as a command (whose context can open the fresh
+  // build session) without another round-trip through the planner.
+  pi.on("agent_settled", (e, ctx) => {
+    if (e.aborted) return;
+    const key = sessionKey(ctx);
+    const pending = pendingFreeze.get(key);
+    if (!pending) return;
+    const active = readActive(ctx.cwd);
+    const change = active ? readChange(ctx.cwd, active.name) : undefined;
+    if (!change?.specReady) return;
+    pendingFreeze.delete(key);
+    const args = [pending.here ? "--here" : "", pending.direction ?? ""].filter(Boolean).join(" ");
+    pi.sendUserMessage(`/contract:build ${args}`.trim(), { expandPromptTemplates: true });
+  });
+
+  pi.registerTool({
+    name: "ct_spec",
+    label: "Freeze contract",
+    description:
+      "Freeze the plan as the contract (the spec the builder builds from, in a fresh session). Only call this when Contract asks you to (the human typed /contract:build). The contract's sections are in your planning instructions; 'Done when' lines must each be checkable from outside.",
+    parameters: Type.Object({
+      name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
+      title: Type.String({ description: "one line" }),
+      contract: Type.String({ description: "the full contract markdown, sections as in the contract rules" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const key = sessionKey(ctx);
+      if (!planningSessions.has(key)) {
+        return {
+          content: [{ type: "text", text: "ct_spec is only available while planning in this conversation (/contract:plan)." }],
+          details: {},
+        };
+      }
+      const name = params.name.trim();
+      const title = params.title.trim().slice(0, 200);
+      const contract = params.contract;
+      if (!title) return { content: [{ type: "text", text: "ct_spec needs a one-line title." }], details: {} };
+      if (contract.trim().length < 80) {
+        return { content: [{ type: "text", text: "That contract is too short to build from. Write the full sections (Goal, Decisions, Out of scope, Done when, Pointers, Facts)." }], details: {} };
+      }
+      let dir: string;
+      try {
+        dir = changeDir(ctx.cwd, name);
+      } catch (err) {
+        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], details: {} };
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      const baseSha = await headSha(ctx.cwd);
+      const previous = readChange(ctx.cwd, name);
+      writeContract(ctx.cwd, name, contract);
+      writeChange(ctx.cwd, {
+        name,
+        title,
+        specReady: true,
+        baseSha,
+        attempts: previous?.attempts ?? 0,
+        bestFailures: previous?.bestFailures ?? null,
+        tests: previous?.tests ?? [],
+        assumptions: previous?.assumptions ?? [],
+        createdAt: previous?.createdAt ?? Date.now(),
+      });
+      writeActive(ctx.cwd, { name, phase: "planning", baseSha, createdAt: previous?.createdAt ?? Date.now() });
+      const doneWhen = doneWhenItems(contract);
+      const wasPending = pendingFreeze.has(key);
+      const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${
+        wasPending
+          ? "The human already gave the go signal; the build starts when this turn settles."
+          : "The human ends planning by typing /contract:build; say so in one line."
+      }`;
+      return { content: [{ type: "text", text }], details: { name } };
+    },
+  });
+}

@@ -1,0 +1,120 @@
+/**
+ * Contract's on-disk state: `.pi/contract/active.json` plus one folder per
+ * change holding `contract.md` (the approved spec), `state.json`, and
+ * `gate.json`. Names are validated before they ever become paths.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+export const STATE_DIR = ".pi/contract";
+const KEBAB_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_CHANGE_NAME = 48;
+
+export type Phase = "planning" | "building" | "paused" | "done";
+
+export interface Active {
+  name: string;
+  phase: Phase;
+  builderSession?: string;
+  baseSha: string | null;
+  createdAt: number;
+}
+
+export interface ChangeState {
+  name: string;
+  title: string;
+  specReady: boolean;
+  baseSha: string | null;
+  attempts: number;
+  bestFailures: number | null;
+  tests: string[];
+  assumptions: string[];
+  createdAt: number;
+}
+
+export function changeDir(cwd: string, name: string): string {
+  if (!KEBAB_NAME.test(name) || name.length > MAX_CHANGE_NAME) {
+    throw new Error(`"${name}" is not a valid change name (lowercase letters, digits, hyphens).`);
+  }
+  return path.join(cwd, STATE_DIR, "changes", name);
+}
+
+export function stateRoot(cwd: string): string {
+  return path.join(cwd, STATE_DIR);
+}
+
+function readJson<T>(file: string): T | undefined {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    return parsed as T;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Write whole, then move into place, so no reader sees half a file. */
+export function writeJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+}
+
+export function readActive(cwd: string): Active | undefined {
+  const active = readJson<Active>(path.join(stateRoot(cwd), "active.json"));
+  if (!active || typeof active.name !== "string" || typeof active.phase !== "string") return undefined;
+  try {
+    changeDir(cwd, active.name);
+  } catch {
+    return undefined;
+  }
+  return active;
+}
+
+export function writeActive(cwd: string, active: Active | undefined): void {
+  const file = path.join(stateRoot(cwd), "active.json");
+  if (!active) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* already gone */
+    }
+    return;
+  }
+  writeJson(file, active);
+}
+
+export function readChange(cwd: string, name: string): ChangeState | undefined {
+  return readJson<ChangeState>(path.join(changeDir(cwd, name), "state.json"));
+}
+
+export function writeChange(cwd: string, state: ChangeState): void {
+  writeJson(path.join(changeDir(cwd, state.name), "state.json"), state);
+}
+
+export function readContract(cwd: string, name: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(changeDir(cwd, name), "contract.md"), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeContract(cwd: string, name: string, markdown: string): void {
+  const dir = changeDir(cwd, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `contract.md.${process.pid}.tmp`);
+  fs.writeFileSync(tmp, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+  fs.renameSync(tmp, path.join(dir, "contract.md"));
+}
+
+/** One-line-per-behaviour checklist entries from a contract's `## Done when` section. */
+export function doneWhenItems(contract: string): string[] {
+  const match = contract.match(/^## Done when\s*\n([\s\S]*?)(?=^## |\Z)/m);
+  if (!match) return [];
+  return match[1]
+    .split("\n")
+    .map((line) => line.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").trim())
+    .filter((line) => line.length > 0 && line.length <= 300)
+    .slice(0, 30);
+}

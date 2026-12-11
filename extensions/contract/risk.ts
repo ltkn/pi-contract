@@ -1,0 +1,175 @@
+/**
+ * The one rule for which shell commands need a human (or are refused in a
+ * scratch run): a remote write, a tool acting with the user's logins,
+ * privilege elevation, a script piped into a shell, an install, a credential
+ * file, hidden characters, or a literal write target outside the writable
+ * roots. A write target spelled with a variable, glob, `~`, or brace
+ * expansion is also named — its landing place cannot be read from the text.
+ * This is a heuristic over shell text, never a sandbox; where an OS sandbox
+ * wraps the command, only what a sandbox cannot contain is named.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export interface Risk {
+  reason: string;
+}
+
+const HIDDEN_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+export function hasHiddenControl(text: string): boolean {
+  return HIDDEN_CONTROL.test(text);
+}
+
+export interface RiskOptions {
+  cwd: string;
+  /** Roots a literal write target may land in. */
+  writableRoots: readonly string[];
+  /** True when an OS sandbox already bounds writes: write targets are not re-read from text. */
+  sandboxed?: boolean;
+}
+
+const CREDENTIAL_PATTERNS: RegExp[] = [
+  /\.env(\.\w+)?\b/,
+  /\.ssh\b/,
+  /\bid_rsa\b/,
+  /\bid_ed25519\b/,
+  /\.aws\//,
+  /\.gnupg\//,
+  /(^|[\s/])credentials(\.json)?\b/,
+  /\bauth\.json\b/,
+  /service-account[^/\s]*\.json/,
+];
+
+const REMOTE_WRITE =
+  /(^|[\s;&|])ssh\s|\bscp\s|\bgit\s+(push|remote\s+(add|set-url|remove))\b|\bkubectl\s+(apply|delete|create|replace)\b|\bterraform\s+(apply|destroy)\b|\bdocker\s+(push|rmi)\b|\baws\s+\S+\s+\S*(create|delete|update|put|apply|deploy)\b/;
+
+const INSTALL =
+  /\b(npm|pnpm|yarn|bun)\s+(install|add|i|dlx)\b|\bpip3?\s+install\b|\bcargo\s+add\b|\bapt(-get)?\s+install\b|\bbrew\s+install\b/;
+
+const PIPE_TO_SHELL = /\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(bash|sh|zsh|fish)\b/;
+const ELEVATION = /(^|[;&|]\s*)sudo\b/;
+
+/** Split a command into simple segments on shell separators, respecting quotes. */
+function segments(command: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quote: string | undefined;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "\n") {
+      if (current.trim()) out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) out.push(current.trim());
+  return out;
+}
+
+/** Whitespace-split one segment, keeping quoted runs as one word. */
+function words(segment: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quote: string | undefined;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current) out.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+const UNREADABLE_TARGET = /[$`~*{?[]/;
+
+/** Literal write targets named by one segment: redirects, `tee`, `sed -i` files, and writer operands. */
+function writeTargets(ws: string[]): string[] {
+  const targets: string[] = [];
+  for (let i = 0; i < ws.length; i++) {
+    const word = ws[i];
+    if (word === ">" || word === ">>") {
+      const next = ws[i + 1];
+      if (next && !next.startsWith("&")) targets.push(next);
+    } else if (/^>>?\S/.test(word) && word.length > 1) {
+      targets.push(word.replace(/^>>?/, ""));
+    }
+  }
+  const verb = ws.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+  if (verb === "tee") {
+    for (const w of ws.slice(ws.indexOf("tee") + 1)) if (!w.startsWith("-")) targets.push(w);
+  }
+  if ((verb === "sed" || verb === "perl") && ws.some((w) => w === "-i" || w.startsWith("-i"))) {
+    const last = ws[ws.length - 1];
+    if (last && last !== verb) targets.push(last);
+  }
+  if (verb && ["cp", "mv", "rm", "mkdir", "touch", "install", "ln", "chmod", "chown"].includes(verb)) {
+    for (const w of ws.slice(ws.indexOf(verb) + 1)) if (!w.startsWith("-")) targets.push(w);
+  }
+  return targets.filter((t) => !t.startsWith("&") && t !== "/dev/null");
+}
+
+function isWritable(target: string, cwd: string, roots: readonly string[]): boolean {
+  const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(cwd, target);
+  const temp = fsRealTmp();
+  const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
+  return roots.some(under) || under(temp) || absolute === "/dev/null";
+}
+
+let cachedTmp: string | undefined;
+function fsRealTmp(): string {
+  cachedTmp ??= (() => {
+    try {
+      return fs.realpathSync(os.tmpdir());
+    } catch {
+      return os.tmpdir();
+    }
+  })();
+  return cachedTmp;
+}
+
+export function commandRisk(command: string, options: RiskOptions): Risk | undefined {
+  if (hasHiddenControl(command)) return { reason: "contains hidden control or bidi characters" };
+  if (PIPE_TO_SHELL.test(command)) return { reason: "pipes a downloaded script into a shell" };
+  if (ELEVATION.test(command)) return { reason: "uses sudo" };
+  if (INSTALL.test(command)) return { reason: "installs software" };
+  if (CREDENTIAL_PATTERNS.some((pattern) => pattern.test(command))) return { reason: "touches a credential file" };
+  if (REMOTE_WRITE.test(command)) return { reason: "writes somewhere remote (not this machine)" };
+  if (options.sandboxed) return undefined;
+  for (const segment of segments(command)) {
+    for (const target of writeTargets(words(segment))) {
+      if (UNREADABLE_TARGET.test(target)) {
+        return { reason: `writes to a path spelled with a variable or glob (${target})` };
+      }
+      if (!isWritable(target, options.cwd, options.writableRoots)) {
+        return { reason: `writes outside the allowed folders (${target})` };
+      }
+    }
+  }
+  return undefined;
+}

@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import contract from "../extensions/contract/index.ts";
+import { runTry, tryGuardFactory } from "../extensions/contract/try.ts";
+
+function fakePi() {
+  const commands = new Map<string, unknown>();
+  const tools = new Map<string, { name: string }>();
+  const handlers = new Map<string, unknown[]>();
+  const pi = {
+    registerCommand: (name: string, def: unknown) => commands.set(name, def),
+    registerTool: (def: { name: string }) => tools.set(def.name, def),
+    on: (event: string, fn: unknown) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
+    sendUserMessage: () => {},
+  };
+  return { pi: pi as never, commands, tools, handlers };
+}
+
+test("the extension registers the Contract commands and tools, with no pb names", () => {
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  for (const name of ["contract:plan", "contract:build", "contract:check", "contract:commit", "contract:status"]) {
+    assert.ok(commands.has(name), `missing command ${name}`);
+  }
+  for (const name of ["ct_try", "ct_spec", "ct_done"]) {
+    assert.ok(tools.has(name), `missing tool ${name}`);
+  }
+  assert.ok(![...commands.keys(), ...tools.keys()].some((n) => n.includes("pb")));
+});
+
+test("the try guard refuses risky shells and writes outside the scratch", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-guard-"));
+  let handler: (e: unknown) => unknown = () => undefined;
+  const pi = { on: (_event: string, fn: never) => (handler = fn as never) };
+  tryGuardFactory(scratch)(pi as never);
+
+  const sudo = handler({ toolName: "bash", input: { command: "sudo true" } }) as { block?: boolean; reason?: string };
+  assert.equal(sudo.block, true);
+  assert.match(sudo.reason ?? "", /sudo/);
+
+  const outside = handler({ toolName: "write", input: { path: "/etc/contract-x" } }) as { block?: boolean };
+  assert.equal(outside.block, true);
+
+  const inside = handler({ toolName: "write", input: { path: "notes.txt" } });
+  assert.equal(inside, undefined);
+});
+
+test("ct_try runs a scratch SDK session and returns its answer", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-test-"));
+  fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  process.env.CONTRACT_SDK_MODULE = path.join(here, "fake-sdk.mjs");
+  try {
+    const result = await runTry({ cwd: dir, question: "does it work?", maxSteps: 5, timeoutSec: 30 });
+    assert.match(result.answer, /It works\./);
+    const loaderOptions = (globalThis as { __contractLoaderOptions?: { extensionFactories?: unknown[] } }).__contractLoaderOptions;
+    assert.equal(loaderOptions?.extensionFactories?.length, 1);
+    const sessionOptions = (globalThis as { __contractSessionOptions?: { tools?: string[] } }).__contractSessionOptions;
+    assert.deepEqual(sessionOptions?.tools, ["read", "grep", "find", "ls", "write", "edit", "bash"]);
+  } finally {
+    delete process.env.CONTRACT_SDK_MODULE;
+  }
+});

@@ -1,0 +1,202 @@
+/**
+ * The build session: one fresh session per contract, owning the change from
+ * `ct_done` onwards. Its file tools cannot touch Contract's own state; its
+ * shell is asked about before anything `commandRisk` names. `ct_done` runs
+ * the gate; failures go back to the builder in this session, and only a
+ * build that stops making progress (no fewer failures) spends an attempt —
+ * after `maxAttempts` such stalls it pauses for the human.
+ */
+import path from "node:path";
+import { Type } from "typebox";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readConfig } from "./config.ts";
+import { runGate, type GateResult } from "./gate.ts";
+import { sessionKey } from "./plan.ts";
+import { commandRisk } from "./risk.ts";
+import { tempRoots, workingSandbox } from "./sandbox.ts";
+import { doneWhenItems, readActive, readChange, readContract, stateRoot, writeActive, writeChange } from "./state.ts";
+
+const decidedCommands = new Set<string>();
+
+export function forgetBuildSession(ctx: ExtensionContext): void {
+  const key = sessionKey(ctx);
+  for (const entry of [...decidedCommands]) {
+    if (entry.startsWith(`${key}\0`)) decidedCommands.delete(entry);
+  }
+}
+
+function isBuilderSession(ctx: ExtensionContext): boolean {
+  const active = readActive(ctx.cwd);
+  return Boolean(active?.builderSession && active.builderSession === sessionKey(ctx));
+}
+
+export function gateSummary(gate: GateResult): string {
+  const checks = gate.checks
+    .map((c) => `${c.check}: ${c.status}`)
+    .join(" · ");
+  const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
+  if (gate.failures.length > 0) {
+    lines.push("", ...gate.failures.slice(0, 12).map((f) => `- ${f}`));
+  }
+  return lines.join("\n").slice(0, 12_000);
+}
+
+async function askRunCommand(ctx: ExtensionContext, reason: string, command: string): Promise<boolean> {
+  const key = `${sessionKey(ctx)}\0${reason}\0${command}`;
+  if (decidedCommands.has(key)) return true;
+  if (!ctx.hasUI) return false;
+  const choice = await ctx.ui.select(`Contract's builder wants to run ${reason}:\n\n${JSON.stringify(command)}`, [
+    "Run it",
+    "Refuse it",
+  ]);
+  if (choice === "Run it") {
+    decidedCommands.add(key);
+    return true;
+  }
+  return false;
+}
+
+export function registerBuild(pi: ExtensionAPI): void {
+  pi.on("tool_call", async (e, ctx) => {
+    if (!isBuilderSession(ctx)) return undefined;
+    const ev = e as unknown as { toolName: string; input: Record<string, unknown> };
+    const stateDir = stateRoot(ctx.cwd);
+    if (ev.toolName === "write" || ev.toolName === "edit") {
+      const target = String(ev.input.path ?? "");
+      const absolute = path.resolve(ctx.cwd, target);
+      if (absolute.startsWith(`${stateDir}${path.sep}`) || absolute === stateDir) {
+        return { block: true, reason: "Contract's own state is not the builder's to edit. Build the contract; report problems in ct_done." };
+      }
+      const inCwd = absolute === ctx.cwd || absolute.startsWith(`${ctx.cwd}${path.sep}`);
+      const inTemp = tempRoots().some((root) => absolute.startsWith(`${root}${path.sep}`));
+      if (!inCwd && !inTemp) {
+        return { block: true, reason: `${target} is outside this project. Build inside the workspace; put experiments in ct_try.` };
+      }
+      return undefined;
+    }
+    if (ev.toolName !== "bash") return undefined;
+    const command = String(ev.input.command ?? "");
+    const risk = commandRisk(command, {
+      cwd: ctx.cwd,
+      writableRoots: [ctx.cwd, ...tempRoots()],
+      sandboxed: workingSandbox() !== undefined,
+    });
+    if (!risk) return undefined;
+    const approved = await askRunCommand(ctx, risk.reason, command);
+    if (!approved) {
+      return {
+        block: true,
+        reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call ct_done.`,
+      };
+    }
+    return undefined;
+  });
+
+  pi.registerTool({
+    name: "ct_done",
+    label: "Done (gate runs)",
+    description:
+      "Call when every 'Done when' line in the contract has a passing test and the suite is green. Contract then runs its gate (format, build, tests, lint, hygiene, weakened tests, and fail-before proof for your new tests against the pre-change code) and returns the failures here if any. A red gate is an ordinary step: fix and call again.",
+    parameters: Type.Object({
+      tests: Type.Array(Type.String({ description: "paths of the new tests you wrote, one per behaviour" })),
+      assumptions: Type.Optional(Type.Array(Type.String({ description: "judgement calls where the contract was silent" }))),
+      notes: Type.Optional(Type.String({ description: "anything the human should look at" })),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      if (!isBuilderSession(ctx)) {
+        return { content: [{ type: "text", text: "ct_done belongs to the contract's build session. Nothing was gated." }], details: {} };
+      }
+      const active = readActive(ctx.cwd);
+      if (!active) return { content: [{ type: "text", text: "No contract is active. Nothing was gated." }], details: {} };
+      const change = readChange(ctx.cwd, active.name);
+      const contract = readContract(ctx.cwd, active.name) ?? "";
+      const doneWhen = doneWhenItems(contract);
+      const tests = (params.tests ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 40);
+      const assumptions = (params.assumptions ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 20);
+
+      if (doneWhen.length > 0 && tests.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `The contract has ${doneWhen.length} "Done when" behaviour(s) but you reported no tests. Write one test per behaviour (through the real entry point), watch each fail on the missing behaviour, then call ct_done again with their paths.`,
+            },
+          ],
+          details: {},
+        };
+      }
+
+      const { config } = readConfig(ctx.cwd);
+      const gate = await runGate(ctx.cwd, active.name, config, { signal, reportedTests: tests });
+      const failures = gate.failures.length;
+      const progressed = change?.bestFailures === null || change?.bestFailures === undefined || failures < change.bestFailures;
+      const attempts = (change?.attempts ?? 0) + (gate.ok ? 0 : progressed ? 0 : 1);
+      writeChange(ctx.cwd, {
+        ...(change ?? {
+          name: active.name,
+          title: active.name,
+          specReady: true,
+          baseSha: active.baseSha,
+          createdAt: active.createdAt,
+        }),
+        tests,
+        assumptions,
+        attempts,
+        bestFailures: gate.ok ? 0 : Math.min(change?.bestFailures ?? Number.POSITIVE_INFINITY, failures),
+      });
+
+      if (gate.ok) {
+        writeActive(ctx.cwd, { ...active, phase: "done" });
+        const report = [
+          `CONTRACT PASS — gate green.`,
+          ``,
+          gateSummary(gate),
+          assumptions.length ? `\nAssumptions recorded:\n${assumptions.map((a) => `- ${a}`).join("\n")}` : "",
+          params.notes?.trim() ? `\nBuilder notes: ${params.notes.trim().slice(0, 1_000)}` : "",
+          `\nTell the human in one or two lines what shipped and how each behaviour is proven. The human commits with /contract:commit when ready.`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        return { content: [{ type: "text", text: report }], details: { ok: true } };
+      }
+
+      if (attempts >= config.maxAttempts) {
+        writeActive(ctx.cwd, { ...active, phase: "paused" });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes with /contract:build <direction>.`,
+            },
+          ],
+          details: { ok: false },
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalled attempts: ${attempts}/${config.maxAttempts} — a gate with fewer failures is progress and spends none.)`,
+          },
+        ],
+        details: { ok: false },
+      };
+    },
+  });
+
+  pi.registerCommand("contract:check", {
+    description: "Run Contract's gate now, in a private copy, on the active change (or the working tree).",
+    handler: async (_args, ctx) => {
+      const active = readActive(ctx.cwd);
+      if (!active) {
+        ctx.ui.notify("Contract: no active contract. Freeze one with /contract:plan then /contract:build, or just make changes and /contract:check still gates the tree.", "warning");
+        return;
+      }
+      const { config } = readConfig(ctx.cwd);
+      const change = readChange(ctx.cwd, active.name);
+      ctx.ui.notify("Contract: gate running…", "info");
+      const gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [] });
+      ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
+    },
+  });
+}

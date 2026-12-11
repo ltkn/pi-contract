@@ -1,0 +1,201 @@
+/**
+ * ct_try: settle a question by running code, in a scratch copy, from a fresh
+ * in-process SDK session. The session's own guard extension refuses what
+ * `commandRisk` names (a remote write, the user's logins, an install, a
+ * credential file, sudo, hidden characters) and wraps its shell in the OS
+ * sandbox where the machine has one, so writes stay in the copy and the temp
+ * directory. The scratch copy is deleted afterwards; only the answer comes
+ * back. v0 known gap: the session shares this process's environment (the
+ * guard blocks credential paths instead of scrubbing them), and a refused
+ * command is reported, not put to the human with a dialog.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { copyWorktree, listedFiles, runShell } from "./git.ts";
+import { TRIer_SYSTEM, tryBrief } from "./prompts.ts";
+import { commandRisk } from "./risk.ts";
+import { sandboxCommand, workingSandbox } from "./sandbox.ts";
+
+export interface TryResult {
+  answer: string;
+  commandsRun: string[];
+  filesChanged: string[];
+  stoppedBy?: "steps" | "time" | "aborted";
+  ms: number;
+}
+
+interface TrySdkSession {
+  prompt(text: string): Promise<void>;
+  subscribe(listener: (event: any) => void): () => void;
+  steer(text: string): Promise<void> | void;
+  abort(): Promise<void> | void;
+  dispose?: () => void;
+}
+
+interface TrySdk {
+  createAgentSession(options: Record<string, unknown>): Promise<{ session: TrySdkSession }>;
+  DefaultResourceLoader: new (options: Record<string, unknown>) => unknown;
+  SessionManager: { create(cwd: string, dir: string): unknown; inMemory(): unknown };
+  ModelRuntime: { create(options?: { agentDir?: string }): Promise<{ getModel(p: string, id: string): unknown }> };
+  getAgentDir(): string;
+}
+
+async function loadSdk(): Promise<TrySdk> {
+  const override = process.env.CONTRACT_SDK_MODULE;
+  const url = override ? new URL(`file://${path.resolve(override)}`).href : "@earendil-works/pi-coding-agent";
+  return (await import(url)) as TrySdk;
+}
+
+/** The guard loaded into every ct_try session: refuse risky shells, keep writes in the scratch. */
+export function tryGuardFactory(scratch: string) {
+  return (pi: {
+    on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
+  }) => {
+    pi.on("tool_call", (e: any) => {
+      const tool = String(e.toolName ?? "");
+      const input = (e.input ?? {}) as Record<string, unknown>;
+      if (tool === "bash") {
+        const command = String(input.command ?? "");
+        const sandboxed = workingSandbox() !== undefined;
+        const risk = commandRisk(command, { cwd: scratch, writableRoots: [scratch], sandboxed });
+        if (risk) {
+          return {
+            block: true,
+            reason: `Refused in ct_try: ${risk.reason}. Do not route around it: say in your answer what you would run and why.`,
+          };
+        }
+        if (sandboxed) input.command = sandboxCommand(command, scratch, [scratch]);
+        return undefined;
+      }
+      if (tool === "write" || tool === "edit") {
+        const target = String(input.path ?? "");
+        const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(scratch, target);
+        const inScratch = absolute === scratch || absolute.startsWith(`${scratch}${path.sep}`);
+        const inTemp = absolute.startsWith(`${fs.realpathSync(os.tmpdir())}${path.sep}`);
+        if (!inScratch && !inTemp) {
+          return { block: true, reason: `Refused in ct_try: ${target} is outside the scratch copy. Work in the copy instead.` };
+        }
+      }
+      return undefined;
+    });
+  };
+}
+
+export async function runTry(options: {
+  cwd: string;
+  question: string;
+  maxSteps: number;
+  timeoutSec?: number;
+  signal?: AbortSignal;
+  modelRef?: string;
+  onActivity?: (text: string) => void;
+}): Promise<TryResult> {
+  const started = Date.now();
+  const result: TryResult = { answer: "", commandsRun: [], filesChanged: [], ms: 0 };
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
+  let session: TrySdkSession | undefined;
+  let stoppedBy: TryResult["stoppedBy"];
+  let toolCalls = 0;
+  let steered = false;
+  try {
+    copyWorktree(options.cwd, scratch, await listedFiles(options.cwd));
+    await runShell("git init -q && git config user.email contract@local && git config user.name contract", scratch, { timeoutSec: 60 });
+    await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m scratch --allow-empty", scratch, { timeoutSec: 120 });
+
+    const sdk = await loadSdk();
+    const agentDir = sdk.getAgentDir();
+    const runtime = await sdk.ModelRuntime.create({ agentDir });
+    const slash = options.modelRef?.indexOf("/") ?? -1;
+    const model =
+      options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
+    if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
+
+    const loader = new sdk.DefaultResourceLoader({
+      cwd: scratch,
+      agentDir,
+      extensionFactories: [{ name: "contract-try-guard", factory: tryGuardFactory(scratch) }],
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      disabledBuiltinExtensions: ["mcp"],
+      systemPrompt: TRIer_SYSTEM,
+    });
+    const created = await sdk.createAgentSession({
+      cwd: scratch,
+      agentDir,
+      modelRuntime: runtime,
+      ...(model ? { model } : {}),
+      tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
+      resourceLoader: loader,
+      sessionManager: sdk.SessionManager.inMemory(),
+    });
+    session = created.session;
+
+    const stop = (by: NonNullable<TryResult["stoppedBy"]>) => {
+      stoppedBy ??= by;
+      void Promise.resolve(session?.abort()).catch(() => {});
+    };
+    const onAbort = () => stop("aborted");
+    if (options.signal) {
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 600;
+    const timer = setTimeout(() => stop("time"), timeoutSec * 1_000);
+
+    const texts: string[] = [];
+    const unsubscribe = session.subscribe((ev: any) => {
+      if (ev.type === "tool_execution_start") {
+        toolCalls++;
+        options.onActivity?.(`${toolCalls}/${options.maxSteps} tool calls`);
+        if (toolCalls >= options.maxSteps && !steered) {
+          steered = true;
+          void Promise.resolve(
+            session?.steer("Budget spent: answer now, in the Commands / Result / Conclusion form, from what you have."),
+          ).catch(() => {});
+        } else if (toolCalls >= options.maxSteps + 5) {
+          stop("steps");
+        }
+      }
+      if (ev.type === "message_end" && ev.message?.role === "assistant") {
+        for (const part of ev.message.content ?? []) {
+          if (part.type === "text" && typeof part.text === "string" && part.text.trim()) texts.push(part.text);
+          if (part.type === "toolCall" && part.name === "bash") {
+            const cmd = String(part.arguments?.command ?? "").replace(/\s+/g, " ").trim();
+            if (cmd) result.commandsRun.push(cmd.slice(0, 160));
+          }
+        }
+      }
+    });
+    try {
+      await session.prompt(tryBrief(options.question, options.maxSteps));
+    } finally {
+      unsubscribe();
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
+    result.answer = texts.join("\n").trim();
+    if (stoppedBy) result.stoppedBy = stoppedBy;
+
+    const status = await runShell("git status --porcelain", scratch, { timeoutSec: 30 });
+    result.filesChanged = status.output
+      .split("\n")
+      .map((line) => line.slice(3).trim())
+      .filter(Boolean)
+      .slice(0, 40);
+  } catch (e) {
+    result.answer = result.answer || `ct_try failed: ${e instanceof Error ? e.message : String(e)}`;
+    if (stoppedBy) result.stoppedBy = stoppedBy;
+  } finally {
+    try {
+      session?.dispose?.();
+    } catch {
+      /* already gone */
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  result.ms = Date.now() - started;
+  return result;
+}

@@ -1,0 +1,53 @@
+{
+  "name": "pi-contract",
+  "version": "0.1.0",
+  "description": "Plan it. Contract it. Build it fresh. Prove it at the gate. A spec-first workflow extension for the Pi coding agent.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "coding-agent",
+    "spec",
+    "plan",
+    "gate",
+    "workflow"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ltkn/pi-contract.git"
+  },
+  "homepage": "https://github.com/ltkn/pi-contract#readme",
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/contract/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "node --test \"test/*.test.mts\"",
+    "check": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.9.0",
+    "@earendil-works/pi-tui": "^1.9.0",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.9.1",
+    "@earendil-works/pi-tui": "^1.9.1",
+    "@types/node": "^26.6.2",
+    "typebox": "^1.3.27",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
