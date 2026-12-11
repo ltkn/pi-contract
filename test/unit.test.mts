@@ -261,6 +261,7 @@ test("gate passes a real fix with fail-before proof, and rejects a vacuous test"
     fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
     fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
     fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+    writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
     const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
     return { ok: gate.ok, proved: gate.failBefore[0]?.proved ?? false };
   }
@@ -292,6 +293,7 @@ test("gate reuses a fail-before proof when tests are unchanged, and re-runs when
   fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
   fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
 
   const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   assert.equal(first.ok, true);
@@ -349,6 +351,7 @@ test("gate spans a declared sibling repository with its own base and proof", asy
     path.join(root, ".pi", "contract", "changes", "x", "state.json"),
     JSON.stringify({ baseSha: mainBase, baseShas: { ".": mainBase, [siblingRel]: siblingBase }, repos: [siblingRel] }),
   );
+  writeContract(root, "x", "# C\n\n## Done when\n- the client uses the cancel path\n- the provider returns cancelled\n");
 
   const gate = await runGate(root, "x", DEFAULT_CONFIG, {
     reportedTests: ["test/client.test.mjs", `${siblingRel}/test/api.test.mjs`],
@@ -414,6 +417,52 @@ test("gate refuses PASS without proof: coverage floor, skipped proof, empty chec
   const empty = await scenario({ contract: "# C\n\n## Goal\nNothing checkable.\n", testCases: 1, withTestCommand: true });
   assert.equal(empty.ok, false);
   assert.ok(empty.failures.some((f) => f.includes("no Done-when lines")), empty.failures.join("\n"));
+});
+
+test("gate fails when the contract file is missing, and when a test file is deleted without replacement", async () => {
+  async function scenario(o: { replacementCases: number; withContract: boolean }): Promise<{ ok: boolean; failures: string[] }> {
+    const dir = tempRepo();
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+    fs.writeFileSync(
+      path.join(dir, "test", "old.test.mjs"),
+      "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('a', () => assert.equal(add(1, 2), 3));\ntest('b', () => assert.equal(add(2, 2), 4));\n",
+    );
+    const baseSha = commitAll(dir, "base");
+    fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+    if (o.withContract) writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.unlinkSync(path.join(dir, "test", "old.test.mjs"));
+    const cases = Array.from({ length: o.replacementCases }, (_, i) =>
+      o.replacementCases === 1
+        ? "test('only', () => assert.equal(add(1, 2), 3));\n"
+        : `test('r${i}', () => assert.equal(add(${i}, ${i + 2}), ${2 * i + 2}));\n`,
+    ).join("");
+    fs.writeFileSync(
+      path.join(dir, "test", "new.test.mjs"),
+      `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\n${cases}`,
+    );
+    const reported = o.withContract ? ["test/new.test.mjs"] : [];
+    const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: reported });
+    return { ok: gate.ok, failures: gate.failures };
+  }
+
+  // Replacement carries fewer cases/assertions than the deleted file: weakening.
+  const deleted = await scenario({ replacementCases: 1, withContract: true });
+  assert.equal(deleted.ok, false);
+  assert.ok(deleted.failures.some((f) => f.includes("deleted")), deleted.failures.join("\n"));
+
+  // A rename preserves the cases and assertions: not weakening.
+  const renamed = await scenario({ replacementCases: 2, withContract: true });
+  assert.equal(renamed.ok, true, renamed.failures.join("\n"));
+
+  // No contract file at all: the proof floors must not silently vanish.
+  const missing = await scenario({ replacementCases: 2, withContract: false });
+  assert.equal(missing.ok, false);
+  assert.ok(missing.failures.some((f) => f.includes("contract file is missing")), missing.failures.join("\n"));
 });
 
 test("freezeBase snapshots a dirty tree so pre-existing work is base, not contract change", async () => {

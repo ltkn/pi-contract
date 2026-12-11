@@ -73,8 +73,9 @@ function setPlanning(pi: ExtensionAPI, ctx: ExtensionContext, on: boolean): void
     /* in-memory only this session */
   }
 }
-const pendingFreeze = new Map<string, { direction?: string; here: boolean }>();
-let activePi: ExtensionAPI | undefined;
+const pendingFreeze = new Map<string, { direction?: string; here: boolean; frozenName: string | undefined; frozenGeneration: number }>();
+/** Builds armed by the settle dispatch, keyed by session: name + generation they may build. */
+const armedDispatch = new Map<string, { name: string; generation: number; direction?: string; here: boolean }>();
 const compactingSessions = new Set<string>();
 const decidedCommands = new Set<string>();
 const treesBefore = new Map<string, string>();
@@ -83,6 +84,7 @@ export function forgetPlanningSession(ctx: ExtensionContext): void {
   const key = sessionKey(ctx);
   planningSessions.delete(key);
   pendingFreeze.delete(key);
+  armedDispatch.delete(key);
   compactingSessions.delete(key);
 }
 
@@ -116,7 +118,7 @@ export interface StartBuildOptions {
 }
 
 /** Start (or resume) the build for the active change: fresh session from the contract, unless `--here`. */
-export async function startBuild(ctx: ExtensionCommandContext, options: StartBuildOptions = {}): Promise<boolean> {
+export async function startBuild(ctx: ExtensionCommandContext, options: StartBuildOptions, pi: ExtensionAPI): Promise<boolean> {
   const active = readActive(ctx.cwd);
   if (!active) {
     ctx.ui.notify("Contract: no frozen contract to build. Plan first with /contract:plan, then /contract:build.", "warning");
@@ -146,11 +148,11 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     if (!markBuilding(ctx.cwd, sessionKey(ctx))) return false;
     planningSessions.delete(sessionKey(ctx));
     try {
-      activePi?.appendEntry(PLANNING_ENTRY, { on: false });
+      pi.appendEntry(PLANNING_ENTRY, { on: false });
     } catch {
       /* in-memory only */
     }
-    piSendUserMessage(ctx, prompt);
+    pi.sendUserMessage(prompt);
     return true;
   }
   const result = await ctx.newSession({
@@ -166,19 +168,14 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
   }
   planningSessions.delete(sessionKey(ctx));
   try {
-    activePi?.appendEntry(PLANNING_ENTRY, { on: false });
+    pi.appendEntry(PLANNING_ENTRY, { on: false });
   } catch {
     /* in-memory only */
   }
   return true;
 }
 
-function piSendUserMessage(_ctx: ExtensionContext, prompt: string): void {
-  activePi?.sendUserMessage(prompt);
-}
-
 export function registerPlan(pi: ExtensionAPI): void {
-  activePi = pi;
 
   // A resumed session restores its planning mode from its own latest entry,
   // so a restart never silently unblocks writes mid-plan.
@@ -205,6 +202,7 @@ export function registerPlan(pi: ExtensionAPI): void {
       if (words === "off") {
         setPlanning(pi, ctx, false);
         pendingFreeze.delete(key);
+        armedDispatch.delete(key);
         ctx.ui.notify("Contract: planning off in this conversation. Plain Pi again.", "info");
         return;
       }
@@ -227,19 +225,36 @@ export function registerPlan(pi: ExtensionAPI): void {
       const direction = args.replace(/--here/g, "").trim() || undefined;
       const active = readActive(ctx.cwd);
       const change = active ? readChange(ctx.cwd, active.name) : undefined;
+      // The settle dispatch arms exactly one build (a name + freeze generation);
+      // a human-typed /contract:build never matches an armed dispatch, because
+      // only the dispatch sets one. Taking it here is what lets this command —
+      // whose context can open the fresh session — start that build.
+      const armed = armedDispatch.get(key);
+      if (armed) {
+        armedDispatch.delete(key);
+        if (active && change?.specReady && armed.name === active.name && (change.specGeneration ?? 0) === armed.generation) {
+          await startBuild(ctx, { here: armed.here, direction: armed.direction }, pi);
+          return;
+        }
+      }
       if (active && change?.specReady && (active.phase === "paused" || active.phase === "building")) {
-        await startBuild(ctx, { here, direction });
+        await startBuild(ctx, { here, direction }, pi);
         return;
       }
       if (!planningSessions.has(key)) {
         ctx.ui.notify("Contract: you're not planning in this conversation. /contract:plan first, then /contract:build when you're happy.", "warning");
         return;
       }
-      if (active && change?.specReady) {
-        await startBuild(ctx, { here, direction });
-        return;
-      }
-      pendingFreeze.set(key, { direction, here });
+      // Always freeze the plan as it stands now, then build: reusing a spec
+      // frozen earlier (a finished contract, a manual early freeze) would
+      // build stale terms. The snapshot stops the settle dispatch from
+      // accepting that earlier freeze as this command's.
+      pendingFreeze.set(key, {
+        direction,
+        here,
+        frozenName: active?.name,
+        frozenGeneration: change?.specGeneration ?? 0,
+      });
       pi.sendUserMessage(freezeNowPrompt(direction));
     },
   });
@@ -325,16 +340,26 @@ export function registerPlan(pi: ExtensionAPI): void {
 
   // The human's /contract:build is the go signal; once the freeze turn
   // settles, re-dispatch it as a command (whose context can open the fresh
-  // build session) without another round-trip through the planner.
+  // build session) without another round-trip through the planner. The
+  // dispatch is armed for the exact freeze generation it waited for — a
+  // spec frozen before the command (or by an earlier contract) never arms
+  // it. An aborted (-Esc) turn drops the pending build with the turn.
   pi.on("agent_settled", (e, ctx) => {
-    if (e.aborted) return;
     const key = sessionKey(ctx);
+    if (e.aborted) {
+      pendingFreeze.delete(key);
+      return;
+    }
     const pending = pendingFreeze.get(key);
     if (!pending) return;
     const active = readActive(ctx.cwd);
-    const change = active ? readChange(ctx.cwd, active.name) : undefined;
+    if (!active) return;
+    const change = readChange(ctx.cwd, active.name);
     if (!change?.specReady) return;
+    const generation = change.specGeneration ?? 0;
+    if (active.name === pending.frozenName && generation <= pending.frozenGeneration) return;
     pendingFreeze.delete(key);
+    armedDispatch.set(key, { name: active.name, generation, direction: pending.direction, here: pending.here });
     const args = [pending.here ? "--here" : "", pending.direction ?? ""].filter(Boolean).join(" ");
     pi.sendUserMessage(`/contract:build ${args}`.trim(), { expandPromptTemplates: true });
   });
@@ -411,6 +436,7 @@ export function registerPlan(pi: ExtensionAPI): void {
         name,
         title,
         specReady: true,
+        specGeneration: (previous?.specGeneration ?? 0) + 1,
         baseSha,
         baseShas,
         repos: siblings,

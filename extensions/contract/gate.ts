@@ -100,13 +100,19 @@ export function countTestCases(text: string): number {
   return countMatches(text, TEST_CASE_PATTERN);
 }
 
+const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(/g;
+
+/** Assertions declared in one test file's text. Pure. */
+export function countAssertions(text: string): number {
+  return countMatches(text, ASSERT_PATTERN);
+}
+
 /** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
 export function weakeningIssue(rel: string, base: string, current: string): string | undefined {
-  const assertPattern = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(/g;
   const baseCases = countTestCases(base);
   const curCases = countTestCases(current);
-  const baseAsserts = countMatches(base, assertPattern);
-  const curAsserts = countMatches(current, assertPattern);
+  const baseAsserts = countAssertions(base);
+  const curAsserts = countAssertions(current);
   if (curCases < baseCases) return `${rel}: fewer test cases than before (${curCases} < ${baseCases})`;
   if (curAsserts < baseAsserts) return `${rel}: fewer assertions than before (${curAsserts} < ${baseAsserts})`;
   return undefined;
@@ -191,6 +197,11 @@ export async function runGate(
   const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
   const contractText = readContract(cwd, name);
   const behaviourCount = contractText === undefined ? null : doneWhenItems(contractText).length;
+  // A missing contract must fail the gate, not switch the proof floors off:
+  // null is the ad-hoc shape (no contract claimed), never a frozen one's.
+  if (!options.ephemeral && contractText === undefined) {
+    failures.push("contract file is missing or unreadable; there is no spec to prove this build against");
+  }
   let totalTestCases = 0;
 
   // Format in each real tree first, so copies judge (and ship) formatted bytes.
@@ -231,12 +242,45 @@ export async function runGate(
     }
     if (baseSha) {
       const byRel = new Map(contents.map((c) => [c.rel, c.content]));
+      const deletedTests: { rel: string; cases: number; asserts: number }[] = [];
+      // Cases/assertions gained in new or surviving test files: a rename, or
+      // cases moved into a surviving file, replaces a deletion; a deletion
+      // with less coming back is weakening.
+      let replacementCases = 0;
+      let replacementAsserts = 0;
       for (const rel of changed.filter(isTestPath)) {
         const base = await readAt(repo.root, baseSha, rel);
-        const current = byRel.get(shownRepoPath(repo.rel, rel));
-        if (base === null || current === undefined) continue;
-        const issue = weakeningIssue(shownRepoPath(repo.rel, rel), base, current);
+        const shown = shownRepoPath(repo.rel, rel);
+        const current = byRel.get(shown);
+        if (base === null) {
+          if (current !== undefined) {
+            replacementCases += countTestCases(current);
+            replacementAsserts += countAssertions(current);
+          }
+          continue;
+        }
+        if (current === undefined) {
+          // Absent on disk is a deletion; present but unreadable (oversize)
+          // stays skipped, as before.
+          if (!fs.existsSync(path.join(repo.root, rel))) {
+            deletedTests.push({ rel: shown, cases: countTestCases(base), asserts: countAssertions(base) });
+          }
+          continue;
+        }
+        replacementCases += Math.max(0, countTestCases(current) - countTestCases(base));
+        replacementAsserts += Math.max(0, countAssertions(current) - countAssertions(base));
+        const issue = weakeningIssue(shown, base, current);
         if (issue) {
+          weakening.push(issue);
+          failures.push(`weakened test: ${issue}`);
+        }
+      }
+      if (deletedTests.length > 0) {
+        const lostCases = deletedTests.reduce((sum, t) => sum + t.cases, 0);
+        const lostAsserts = deletedTests.reduce((sum, t) => sum + t.asserts, 0);
+        if (replacementCases < lostCases || replacementAsserts < lostAsserts) {
+          const names = deletedTests.map((t) => t.rel).join(", ");
+          const issue = `${names}: test file deleted (${lostCases} test case(s) and ${lostAsserts} assertion(s) before, ${replacementCases}/${replacementAsserts} carried into other test files)`;
           weakening.push(issue);
           failures.push(`weakened test: ${issue}`);
         }

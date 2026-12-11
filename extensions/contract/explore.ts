@@ -10,7 +10,7 @@ import path from "node:path";
 import { landingPath } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
 import { tempRoots } from "./sandbox.ts";
-import { loadSdk } from "./try.ts";
+import { createFreshLoader, loadSdk } from "./try.ts";
 
 export interface ExploreResult {
   answer: string;
@@ -93,16 +93,12 @@ export async function runExplore(options: {
       options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
     if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
 
-    const loader = new sdk.DefaultResourceLoader({
+    const loader = createFreshLoader(sdk, {
       cwd: options.cwd,
       agentDir,
-      extensionFactories: [{ name: "contract-explore-guard", factory: exploreGuardFactory(options.roots) }],
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      disabledBuiltinExtensions: ["mcp"],
       systemPrompt: EXPLORER_SYSTEM,
+      guardName: "contract-explore-guard",
+      guardFactory: exploreGuardFactory(options.roots),
     });
     const created = await sdk.createAgentSession({
       cwd: options.cwd,

@@ -109,8 +109,11 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
   tests run against its own copy; nothing runs both servers together. A
   shared contract-fixture file (provider asserts it matches, consumer tests
   against its copy) is future work.
-- **No spec revision flow.** To change a frozen contract, freeze it again
-  (`/contract:plan` → `ct_spec` overwrites `contract.md` and re-bases).
+- **No spec revision flow.** To change a frozen contract before it builds,
+  keep planning and type `/contract:build` again: the planner re-freezes the
+  plan as it stands (`contract.md` overwritten, bases re-snapshotted) and
+  exactly that generation builds. Once committed, a contract is closed —
+  plan the next change fresh.
 
 ## Development
 

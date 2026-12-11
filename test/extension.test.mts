@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,19 +10,23 @@ import { isPlanningSession } from "../extensions/contract/plan.ts";
 import { writeActive } from "../extensions/contract/state.ts";
 import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
-import { runTry, tryGuardFactory } from "../extensions/contract/try.ts";
+import { createFreshLoader, runTry, tryGuardFactory } from "../extensions/contract/try.ts";
 
 function fakePi() {
   const commands = new Map<string, unknown>();
   const tools = new Map<string, { name: string }>();
   const handlers = new Map<string, unknown[]>();
+  const sent: string[] = [];
   const pi = {
     registerCommand: (name: string, def: unknown) => commands.set(name, def),
     registerTool: (def: { name: string }) => tools.set(def.name, def),
     on: (event: string, fn: unknown) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
-    sendUserMessage: () => {},
+    sendUserMessage: (text: unknown) => {
+      sent.push(String(text));
+    },
+    appendEntry: () => {},
   };
-  return { pi: pi as never, commands, tools, handlers };
+  return { pi: pi as never, commands, tools, handlers, sent };
 }
 
 test("the extension registers the Contract commands and tools, with no pb names", () => {
@@ -68,8 +73,9 @@ test("ct_try runs a scratch SDK session and returns its answer", async () => {
   try {
     const result = await runTry({ cwd: dir, question: "does it work?", maxSteps: 5, timeoutSec: 30 });
     assert.match(result.answer, /It works\./);
-    const loaderOptions = (globalThis as { __contractLoaderOptions?: { extensionFactories?: unknown[] } }).__contractLoaderOptions;
+    const loaderOptions = (globalThis as { __contractLoaderOptions?: { extensionFactories?: unknown[]; noExtensions?: boolean } }).__contractLoaderOptions;
     assert.equal(loaderOptions?.extensionFactories?.length, 1);
+    assert.equal(loaderOptions?.noExtensions, true, "ct_try must not discover other extensions");
     const sessionOptions = (globalThis as { __contractSessionOptions?: { tools?: string[] } }).__contractSessionOptions;
     assert.deepEqual(sessionOptions?.tools, ["read", "grep", "find", "ls", "write", "edit", "bash"]);
   } finally {
@@ -234,6 +240,166 @@ test("the footer status line carries the next step for the phase", async () => {
   assert.ok(statuses.some((s) => s === "contract · cancel-order · paused · next: /contract:build <direction>"), statuses.join("\n"));
 });
 
+/** A repo whose previous contract finished (`done`, spec frozen at generation 1). */
+function repoWithDoneContract(): { dir: string; head: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-lifecycle-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "v1\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const head = git("rev-parse", "HEAD").trim();
+  const chDir = path.join(dir, ".pi", "contract", "changes", "old-change");
+  fs.mkdirSync(chDir, { recursive: true });
+  fs.writeFileSync(path.join(chDir, "contract.md"), "# Old\n\n## Done when\n- it works\n");
+  fs.writeFileSync(
+    path.join(chDir, "state.json"),
+    JSON.stringify({ name: "old-change", title: "Old change", specReady: true, specGeneration: 1, baseSha: head, repos: [], attempts: 0, bestFailures: null, tests: [], assumptions: [], createdAt: 1 }),
+  );
+  fs.writeFileSync(
+    path.join(dir, ".pi", "contract", "active.json"),
+    JSON.stringify({ name: "old-change", phase: "done", baseSha: head, repos: [], createdAt: 1 }),
+  );
+  return { dir, head };
+}
+
+function lifecycleCtx(dir: string, sessionFile: string, counters: { newSessions: number; builderSent: string[] }) {
+  const ctx: Record<string, unknown> = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => sessionFile, getEntries: () => [] },
+    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+    getContextUsage: () => undefined,
+    newSession: async (opts: { withSession?: (next: unknown) => Promise<void> }) => {
+      counters.newSessions++;
+      await opts.withSession?.({
+        cwd: dir,
+        sessionManager: { getSessionFile: () => path.join(dir, "builder.jsonl"), getEntries: () => [] },
+        sendUserMessage: (text: unknown) => counters.builderSent.push(String(text)),
+      });
+      return { cancelled: false };
+    },
+  };
+  return ctx;
+}
+
+test("/contract:build while planning after a done contract freezes the new plan instead of rebuilding the old", async () => {
+  const { dir } = repoWithDoneContract();
+  const { pi, commands, sent } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.equal(counters.newSessions, 0, "the old done contract must not be rebuilt");
+  assert.ok(sent.some((t) => t.includes("[contract:freeze]")), `expected a freeze prompt, got: ${sent.join("\n")}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the build dispatches only on the freeze this /contract:build asked for, not a stale frozen spec", async () => {
+  const { dir } = repoWithDoneContract();
+  const { pi, commands, tools, handlers, sent } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  const runSettled = async (aborted: boolean) => {
+    for (const handler of handlers.get("agent_settled") ?? []) {
+      await (handler as (e: unknown, c: unknown) => unknown)({ aborted }, ctx);
+    }
+  };
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+
+  // The planner asks a clarifying question instead of freezing: settling must not dispatch the old spec.
+  await runSettled(false);
+  assert.equal(counters.newSessions, 0);
+  assert.ok(!sent.some((t) => t.startsWith("/contract:build")), "no build may be dispatched on the stale spec");
+
+  // The planner now freezes the new contract; settling arms exactly that build.
+  const specTool = tools.get("ct_spec") as unknown as {
+    execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<unknown>;
+  };
+  await specTool.execute(
+    "1",
+    { name: "new-change", title: "New change", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- the new thing works\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  sent.length = 0;
+  await runSettled(false);
+  assert.ok(sent.some((t) => t.startsWith("/contract:build")), `expected the build redispatch, got: ${sent.join("\n")}`);
+
+  // The redispatched command starts the build of the new contract, once.
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.equal(counters.newSessions, 1);
+  assert.ok(counters.builderSent.some((t) => t.includes("New change")), counters.builderSent.join("\n"));
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { name: string; phase: string };
+  assert.equal(active.name, "new-change");
+  assert.equal(active.phase, "building");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:commit offers only uncommitted files and ends the contract", async () => {
+  const { dir } = repoWithDoneContract();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  // The builder's change to a.txt was already committed by hand; b.txt is still uncommitted.
+  fs.writeFileSync(path.join(dir, "a.txt"), "v2 committed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "hand commit");
+  fs.writeFileSync(path.join(dir, "b.txt"), "new\n");
+
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const shown: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      select: async (message: string) => {
+        shown.push(message);
+        return "Commit them";
+      },
+      setStatus: () => {},
+    },
+    model: undefined,
+  };
+  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(shown[0]?.includes("b.txt"), shown[0]);
+  assert.ok(!(shown[0]?.includes("a.txt") ?? true), `already-committed a.txt must not be offered again:\n${shown[0]}`);
+  const committed = git("show", "--name-only", "--pretty=format:", "HEAD");
+  assert.ok(committed.includes("b.txt"), committed);
+  assert.ok(!committed.includes("a.txt"), committed);
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false, "a committed contract is no longer active");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("fresh-session loaders discover no project extensions, only the inline guard", async () => {
+  const sdk = (await import("@earendil-works/pi-coding-agent")) as unknown as Parameters<typeof createFreshLoader>[0];
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "contract-loader-"));
+  const proj = path.join(base, "proj");
+  const agentDir = path.join(base, "agent");
+  fs.mkdirSync(path.join(proj, ".pi", "extensions"), { recursive: true });
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(proj, ".pi/extensions/probe.ts"), "export default function (pi) { pi.registerCommand('probe', { description: 'x', handler: async () => {} }); }\n");
+  const loader = createFreshLoader(sdk, {
+    cwd: proj,
+    agentDir,
+    systemPrompt: "probe",
+    guardName: "guard",
+    guardFactory: () => {},
+  }) as { reload: () => Promise<void>; extensionsResult?: { extensions: { path?: string; name?: string }[] } };
+  await loader.reload();
+  const loaded = (loader.extensionsResult?.extensions ?? []).map((e) => e.path ?? e.name);
+  assert.deepEqual(loaded, ["<inline:guard>"]);
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
 test("ct_explore runs a read-only SDK session and returns its answer", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-explore-test-"));
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
@@ -245,8 +411,9 @@ test("ct_explore runs a read-only SDK session and returns its answer", async () 
     assert.match(result.answer, /It works\./);
     const sessionOptions = (globalThis as { __contractSessionOptions?: { tools?: string[] } }).__contractSessionOptions;
     assert.deepEqual(sessionOptions?.tools, ["read", "grep", "find", "ls"]);
-    const loaderOptions = (globalThis as { __contractLoaderOptions?: { systemPrompt?: string } }).__contractLoaderOptions;
+    const loaderOptions = (globalThis as { __contractLoaderOptions?: { systemPrompt?: string; noExtensions?: boolean } }).__contractLoaderOptions;
     assert.match(loaderOptions?.systemPrompt ?? "", /EXPLORER/);
+    assert.equal(loaderOptions?.noExtensions, true, "ct_explore must not discover other extensions");
   } finally {
     delete process.env.CONTRACT_SDK_MODULE;
   }

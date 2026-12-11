@@ -47,6 +47,37 @@ export async function loadSdk(): Promise<TrySdk> {
   return (await import(url)) as TrySdk;
 }
 
+export interface FreshLoaderOptions {
+  cwd: string;
+  agentDir: string;
+  systemPrompt: string;
+  guardName: string;
+  guardFactory: (pi: { on(event: "tool_call", handler: (e: any, ctx: any) => any): void }) => void;
+}
+
+/**
+ * The resource loader for every fresh Contract session (ct_try, ct_explore).
+ * `noExtensions: true` is the point: without it, every enabled user and
+ * project extension loads into the sub-session too — hooks, prompt sections
+ * and tools from extensions the human never asked for here, and, in a
+ * scratch copy, a cloned repo's tracked `.pi/extensions/*` executing
+ * in-process unchecked. A fresh session loads its one guard and nothing else.
+ */
+export function createFreshLoader(sdk: TrySdk, options: FreshLoaderOptions): unknown {
+  return new sdk.DefaultResourceLoader({
+    cwd: options.cwd,
+    agentDir: options.agentDir,
+    extensionFactories: [{ name: options.guardName, factory: options.guardFactory }],
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    disabledBuiltinExtensions: ["mcp"],
+    systemPrompt: options.systemPrompt,
+  });
+}
+
 function realOrSelf(p: string): string {
   try {
     return fs.realpathSync(p);
@@ -144,16 +175,12 @@ export async function runTry(options: {
       options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
     if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
 
-    const loader = new sdk.DefaultResourceLoader({
+    const loader = createFreshLoader(sdk, {
       cwd: scratch,
       agentDir,
-      extensionFactories: [{ name: "contract-try-guard", factory: tryGuardFactory(scratchRoots) }],
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      disabledBuiltinExtensions: ["mcp"],
       systemPrompt: TRIer_SYSTEM,
+      guardName: "contract-try-guard",
+      guardFactory: tryGuardFactory(scratchRoots),
     });
     const created = await sdk.createAgentSession({
       cwd: scratch,

@@ -28,6 +28,8 @@ export interface ChangeState {
   name: string;
   title: string;
   specReady: boolean;
+  /** Bumped on every freeze of this contract; a build dispatch arms one exact generation. */
+  specGeneration?: number;
   baseSha: string | null;
   baseShas?: Record<string, string | null>;
   repos: string[];

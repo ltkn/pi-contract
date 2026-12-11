@@ -43,6 +43,16 @@
 - `ct_explore`: broad code questions answered from a fresh read-only SDK
   session in the project (no shell, reads kept inside the contract's repos,
   usage recorded via `pi.appendUsage`).
+- Fresh `ct_try`/`ct_explore` sessions load no discovered extensions
+  (`noExtensions`), only their guard: user/project extensions — and a scratch
+  copy's tracked `.pi/extensions/*` — no longer execute inside them.
+- A committed contract ends: `/contract:commit` offers only uncommitted
+  files and clears the active contract, and `/contract:build` freezes the
+  plan as it stands in the current planning session (armed by freeze
+  generation), so the next change never rebuilds the finished one.
+- The gate fails when the contract file is missing instead of switching its
+  proof floors off, and deleting a test file is weakening unless its test
+  cases and assertions are carried into other test files.
 - Prompt/tool alignment pass: planner no longer routes installs to `ct_try`
   (which refuses them), the trier prompt states the environment rule
   (use a key, never print it), the explorer prompt states its read
