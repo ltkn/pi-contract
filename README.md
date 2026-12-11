@@ -65,6 +65,7 @@ machine has `sandbox-exec`/`bwrap`.
 
 | Key | Default | Meaning |
 |---|---|---|
+| `workspace` | `[]` | sibling repositories (`"../platform-core"`) `ct_try` copies and planning measures even before a contract names them |
 | `commands` | auto-detected | per-key `format`/`build`/`test`/`lint` command, or `null` to disable |
 | `maxAttempts` | 3 | gate stalls (no fewer failures) before the build pauses for you |
 | `trySteps` | 25 | tool-call budget for one `ct_try` run |
@@ -75,17 +76,33 @@ Detection reads the project's own manifests (`package.json` scripts,
 `Cargo.toml`, `pom.xml`, pytest, `go.mod`, `Makefile`). Contract never
 installs a tool.
 
+## Multi-repository changes
+
+When a change spans repositories — an endpoint in `../platform-core`, the UI
+in this project — the planner names the siblings in `ct_spec` (`repos`).
+Freeze records a base revision per repository; the builder may edit exactly
+those repositories; the gate copies and checks each one (its own format,
+build, tests, lint, fail-before proof); `ct_try` copies them into its
+scratch; `/contract:commit` commits each repo after one confirmation. An
+undeclared repository stays locked to the builder and unmeasured — declare it
+in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
+
 ## v0 known gaps (deliberate)
 
-- **Single repository.** Multi-repo changes are future work.
 - **`ct_try` shares the host process environment.** Its guard refuses
   credential files and risky commands, but unlike a spawned process it does
   not scrub `HOME`/credential variables. Treat `ct_try` questions accordingly.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
-- **Gate copies are fresh per run** (no warm incremental copy yet), and
-  fail-before runs the project's test command on the base tree plus overlayed
-  current tests — correct, but it costs a second suite run when tests change.
+- **Gate copies are fresh per run** (no warm copy): every attempt re-copies
+  the tree and re-runs the suite. The two repeated costs are cached away —
+  an unchanged test set reuses its fail-before proof instead of rebuilding
+  the base, and Rust builds share a per-repo `CARGO_TARGET_DIR` — but a cold
+  compile still happens on the first gate of a large Rust/Maven change.
+- **Cross-repo contracts are proven per repo, not live.** Each repository's
+  tests run against its own copy; nothing runs both servers together. A
+  shared contract-fixture file (provider asserts it matches, consumer tests
+  against its copy) is future work.
 - **No spec revision flow.** To change a frozen contract, freeze it again
   (`/contract:plan` → `ct_spec` overwrites `contract.md` and re-bases).
 

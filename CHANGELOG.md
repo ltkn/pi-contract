@@ -8,3 +8,10 @@
   copy, spec freeze via `ct_spec`, a fresh build session from `contract.md`
   alone, and a programmatic gate (format/build/test/lint, hygiene, weakened
   tests, fail-before proof) behind `ct_done`.
+- Multi-repository contracts: `ct_spec` declares sibling repos, freeze
+  records a base per repo, the builder may edit exactly those, the gate loops
+  them, `ct_try` copies them, and commit is per repo. `workspace` config
+  predeclares siblings for planning/`ct_try`. The builder's shell is now
+  sandbox-wrapped like planning's (closing a write-guard bypass), fail-before
+  proofs are cached per test-file hash, and Rust gate builds share a
+  per-repo `CARGO_TARGET_DIR`.

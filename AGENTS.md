@@ -12,13 +12,17 @@ programmatic gate decide "done" (`ct_done`).
   `ctx.newSession`, or `--here` in-session).
 - `build.ts` — the builder session: state-write guard, `ct_done` (gate +
   progress-based stall attempts), `/contract:check`.
-- `gate.ts` — format in the real tree, then build/test/lint in a private copy
-  with linked installs; hygiene, weakened-test detection, and fail-before
-  proof (new tests must fail on the base tree extracted from the frozen
-  `baseSha`, with current test files overlaid).
+- `gate.ts` — per contract repository: format in the real tree, then
+  build/test/lint in a private copy with linked installs; hygiene,
+  weakened-test detection, and fail-before proof (new tests must fail on the
+  base tree extracted from that repo's frozen base, current tests overlaid;
+  proofs cached per test-content hash in `gate.json`).
 - `try.ts` + `research.ts` — `ct_try`: a fresh in-process SDK session in a
-  scratch copy; an inline guard extension refuses `commandRisk` hits and
-  wraps bash in the OS sandbox. Known gap: no env scrub (shared process).
+  scratch copy (declared/config siblings beside it as `../sibling-<name>`);
+  an inline guard extension refuses `commandRisk` hits and wraps bash in the
+  OS sandbox. Known gap: no env scrub (shared process).
+- Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
+  per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule; `sandbox.ts` — proven OS sandbox
   (seatbelt/bwrap probe); `git.ts` — git listing/copying and bounded shell
   (scrubs `NODE_TEST_CONTEXT` so nested `node --test` runs actually run).

@@ -48,7 +48,9 @@ async function loadSdk(): Promise<TrySdk> {
 }
 
 /** The guard loaded into every ct_try session: refuse risky shells, keep writes in the scratch. */
-export function tryGuardFactory(scratch: string) {
+export function tryGuardFactory(scratch: string | readonly string[]) {
+  const roots = (Array.isArray(scratch) ? scratch : [scratch]) as readonly string[];
+  const home = roots[0] ?? scratch;
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
@@ -58,20 +60,20 @@ export function tryGuardFactory(scratch: string) {
       if (tool === "bash") {
         const command = String(input.command ?? "");
         const sandboxed = workingSandbox() !== undefined;
-        const risk = commandRisk(command, { cwd: scratch, writableRoots: [scratch], sandboxed });
+        const risk = commandRisk(command, { cwd: home, writableRoots: roots, sandboxed });
         if (risk) {
           return {
             block: true,
             reason: `Refused in ct_try: ${risk.reason}. Do not route around it: say in your answer what you would run and why.`,
           };
         }
-        if (sandboxed) input.command = sandboxCommand(command, scratch, [scratch]);
+        if (sandboxed) input.command = sandboxCommand(command, home, roots);
         return undefined;
       }
       if (tool === "write" || tool === "edit") {
         const target = String(input.path ?? "");
-        const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(scratch, target);
-        const inScratch = absolute === scratch || absolute.startsWith(`${scratch}${path.sep}`);
+        const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(home, target);
+        const inScratch = roots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
         const inTemp = absolute.startsWith(`${fs.realpathSync(os.tmpdir())}${path.sep}`);
         if (!inScratch && !inTemp) {
           return { block: true, reason: `Refused in ct_try: ${target} is outside the scratch copy. Work in the copy instead.` };
@@ -89,19 +91,32 @@ export async function runTry(options: {
   timeoutSec?: number;
   signal?: AbortSignal;
   modelRef?: string;
+  siblings?: { rel: string; root: string }[];
   onActivity?: (text: string) => void;
 }): Promise<TryResult> {
   const started = Date.now();
   const result: TryResult = { answer: "", commandsRun: [], filesChanged: [], ms: 0 };
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
+  const scratch = path.join(tmpRoot, "proj");
+  const siblingScratches = (options.siblings ?? []).map((s) => ({
+    rel: s.rel,
+    root: s.root,
+    dest: path.join(tmpRoot, `sibling-${path.basename(s.root)}`),
+  }));
+  const scratchRoots = [scratch, ...siblingScratches.map((s) => s.dest)];
   let session: TrySdkSession | undefined;
   let stoppedBy: TryResult["stoppedBy"];
   let toolCalls = 0;
   let steered = false;
   try {
     copyWorktree(options.cwd, scratch, await listedFiles(options.cwd));
-    await runShell("git init -q && git config user.email contract@local && git config user.name contract", scratch, { timeoutSec: 60 });
-    await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m scratch --allow-empty", scratch, { timeoutSec: 120 });
+    for (const sib of siblingScratches) {
+      copyWorktree(sib.root, sib.dest, await listedFiles(sib.root));
+    }
+    for (const dir of scratchRoots) {
+      await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60 });
+      await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m scratch --allow-empty", dir, { timeoutSec: 120 });
+    }
 
     const sdk = await loadSdk();
     const agentDir = sdk.getAgentDir();
@@ -114,7 +129,7 @@ export async function runTry(options: {
     const loader = new sdk.DefaultResourceLoader({
       cwd: scratch,
       agentDir,
-      extensionFactories: [{ name: "contract-try-guard", factory: tryGuardFactory(scratch) }],
+      extensionFactories: [{ name: "contract-try-guard", factory: tryGuardFactory(scratchRoots) }],
       noSkills: true,
       noPromptTemplates: true,
       noThemes: true,
@@ -179,12 +194,18 @@ export async function runTry(options: {
     result.answer = texts.join("\n").trim();
     if (stoppedBy) result.stoppedBy = stoppedBy;
 
-    const status = await runShell("git status --porcelain", scratch, { timeoutSec: 30 });
-    result.filesChanged = status.output
-      .split("\n")
-      .map((line) => line.slice(3).trim())
-      .filter(Boolean)
-      .slice(0, 40);
+    const statusOf = async (dir: string, rel: string): Promise<string[]> => {
+      const status = await runShell("git status --porcelain", dir, { timeoutSec: 30 });
+      return status.output
+        .split("\n")
+        .map((line) => line.slice(3).trim())
+        .filter(Boolean)
+        .map((f) => (rel === "." ? f : `${rel}/${f}`));
+    };
+    result.filesChanged = [
+      ...(await statusOf(scratch, ".")),
+      ...(await Promise.all(siblingScratches.map((s) => statusOf(s.dest, s.rel)))).flat(),
+    ].slice(0, 40);
   } catch (e) {
     result.answer = result.answer || `ct_try failed: ${e instanceof Error ? e.message : String(e)}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
@@ -194,7 +215,7 @@ export async function runTry(options: {
     } catch {
       /* already gone */
     }
-    fs.rmSync(scratch, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
   result.ms = Date.now() - started;
   return result;

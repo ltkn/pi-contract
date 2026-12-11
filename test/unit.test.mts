@@ -156,3 +156,105 @@ test("gate passes a real fix with fail-before proof, and rejects a vacuous test"
   assert.equal(vacuous.ok, false);
   assert.equal(vacuous.proved, false);
 });
+
+test("gate reuses a fail-before proof when tests are unchanged, and re-runs when they change", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+
+  const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(first.ok, true);
+  const second = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(second.ok, true);
+  assert.match(second.failBefore[0]?.detail ?? "", /cached proof/);
+
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\ntest('subtracts via add', () => { assert.equal(add(5, -2), 3); });\n",
+  );
+  const third = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(third.ok, true);
+  assert.doesNotMatch(third.failBefore[0]?.detail ?? "", /cached proof/);
+});
+
+test("gate spans a declared sibling repository with its own base and proof", async () => {
+  const root = tempRepo();
+  const sibling = path.join(root, "..", `contract-sibling-${path.basename(root)}`);
+  fs.mkdirSync(sibling, { recursive: true });
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", encoding: "utf8" });
+  git(sibling, "init", "-q");
+  git(sibling, "config", "user.email", "test@local");
+  git(sibling, "config", "user.name", "test");
+  const siblingRel = `../${path.basename(sibling)}`;
+
+  // Main repo: endpoint consumer. Base: app.ts calling a wrong path.
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(root, "client.mjs"), "export const cancelPath = () => '/hold';\n");
+  const mainBase = commitAll(root, "main base");
+
+  // Sibling: endpoint provider. Base: cancel returns the wrong status.
+  fs.writeFileSync(path.join(sibling, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.mkdirSync(path.join(sibling, "src"), { recursive: true });
+  fs.writeFileSync(path.join(sibling, "src", "api.mjs"), "export const cancel = () => 'pending';\n");
+  git(sibling, "add", "-A");
+  git(sibling, "commit", "-q", "--no-verify", "-m", "sibling base");
+  const siblingBase = git(sibling, "rev-parse", "HEAD").trim();
+
+  // The change: provider returns cancelled + test proves it; consumer updates path + test.
+  fs.writeFileSync(path.join(sibling, "src", "api.mjs"), "export const cancel = () => 'cancelled';\n");
+  fs.mkdirSync(path.join(sibling, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(sibling, "test", "api.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { cancel } from '../src/api.mjs';\ntest('cancel works', () => { assert.equal(cancel(), 'cancelled'); });\n",
+  );
+  fs.writeFileSync(path.join(root, "client.mjs"), "export const cancelPath = () => '/cancel';\n");
+  fs.mkdirSync(path.join(root, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "test", "client.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { cancelPath } from '../client.mjs';\ntest('path', () => { assert.equal(cancelPath(), '/cancel'); });\n",
+  );
+  fs.mkdirSync(path.join(root, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".pi", "contract", "changes", "x", "state.json"),
+    JSON.stringify({ baseSha: mainBase, baseShas: { ".": mainBase, [siblingRel]: siblingBase }, repos: [siblingRel] }),
+  );
+
+  const gate = await runGate(root, "x", DEFAULT_CONFIG, {
+    reportedTests: ["test/client.test.mjs", `${siblingRel}/test/api.test.mjs`],
+  });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.ok(gate.changedFiles.some((f) => f.startsWith(`${siblingRel}/`)), gate.changedFiles.join(","));
+  assert.equal(gate.failBefore.filter((f) => f.proved).length, 2);
+
+  // Break the provider test into a vacuous one: the gate must now fail on the sibling.
+  fs.writeFileSync(
+    path.join(sibling, "test", "api.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { cancel } from '../src/api.mjs';\ntest('exists', () => { assert.equal(typeof cancel, 'function'); });\n",
+  );
+  const broken = await runGate(root, "x", DEFAULT_CONFIG, {
+    reportedTests: ["test/client.test.mjs", `${siblingRel}/test/api.test.mjs`],
+  });
+  assert.equal(broken.ok, false);
+});
+
+test("config workspace keeps only plain sibling paths", () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".pi", "contract", "config.json"),
+    JSON.stringify({ workspace: ["../platform-core", "/etc/passwd", "../a/../../b"] }),
+  );
+  const { config, notes } = readConfig(dir);
+  assert.deepEqual(config.workspace, ["../platform-core"]);
+  assert.equal(notes.filter((n) => n.includes("workspace")).length, 2);
+});

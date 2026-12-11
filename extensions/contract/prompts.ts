@@ -83,7 +83,8 @@ const CONTRACT_RULES = `ct_spec takes:
   ## Not covered by tests — what a reader must check instead (a visual layout, a deploy script, a race).
   ## Pointers — path:line of the code to imitate and of the code the change will touch.
   ## Facts — what we established that the code doesn't show: a measured behaviour, an API's actual answers, a constraint I stated.
-The builder writes a test for each "Done when" line while building and proves it; Contract's gate then runs those tests against the code as it was before the change (they must fail there) and against the build (they must pass). Tests are derived proof, not the contract: never let a test quietly redefine a behaviour the contract states differently — flag it in your assumptions instead.`;
+The builder writes a test for each "Done when" line while building and proves it; Contract's gate then runs those tests against the code as it was before the change (they must fail there) and against the build (they must pass). Tests are derived proof, not the contract: never let a test quietly redefine a behaviour the contract states differently — flag it in your assumptions instead.
+- repos (optional): the sibling repositories this change modifies, each as ../name. Name every one the build must edit — an unlisted sibling stays locked to the builder, and the gate cannot see its changes. In "Done when", say which repo each line belongs to when a change spans repos.`;
 
 /** The planner's system-prompt section: its role, the contract rules, and the human's own planning instructions. */
 export const plannerSection = (extra: string | undefined, temp: string): string =>
@@ -116,6 +117,7 @@ export function builderPrompt(o: {
   title: string;
   contract: string;
   doneWhen: string[];
+  repos?: string[];
   testsFromPreviousAttempt?: string[];
   direction?: string;
 }): string {
@@ -127,7 +129,7 @@ ${safeBlock(o.contract).trim()}
 
 # How to build
 
-- Work behaviour by behaviour, in the contract's "Done when" order. For each line: write its test first (through the real entry point a caller reaches, in the project's own test framework), watch it fail, then implement until it passes. A test that passes on the code as it was before this change proves nothing — if yours does, it is testing the wrong thing; fix the test, not the assertion away.
+${o.repos && o.repos.length > 1 ? `- Repositories in this contract: ${o.repos.map(safeLine).join(", ")} (siblings are relative to this project). You may edit all of them; every other repository is locked. Report a sibling's tests in ct_done with their repo prefix, e.g. ../platform-core/src/main/java/CancelTest.java.\n` : ""}- Work behaviour by behaviour, in the contract's "Done when" order. For each line: write its test first (through the real entry point a caller reaches, in the project's own test framework), watch it fail, then implement until it passes. A test that passes on the code as it was before this change proves nothing — if yours does, it is testing the wrong thing; fix the test, not the assertion away.
 - Keep tests honest: never weaken, skip, focus or delete an existing test to go green. If a locked-in behaviour in the contract looks wrong, say so in ct_done's assumptions; do not redefine it in a test.
 - Prefer editing existing files over rewriting whole; keep the change inside the contract's scope. Out-of-scope work is a finding to report, not a pull request to sneak in.
 - Run the project's own checks as you go (its test command, typecheck, lint). You may run experiments with ct_try in a scratch copy when a decision needs running code and the answer is all you need back.
@@ -139,7 +141,7 @@ When every "Done when" line has a passing test and the suite is green, call ct_d
 
 export const TRIer_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. Check the project map in AGENTS.md first, if it has one.
 
-You work in a scratch copy of the workspace: the project is your working directory and its installed dependencies are linked in (read-only in effect: a write there fails or is refused; work in the copy). Change anything in the copy. Write scripts with write and edit, in the copy or the system temp directory, and run them with bash: pipes, &&, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner. Your budget is tool calls, so batch: write a script once and run it, chain related commands in one bash call, read several files in one turn.
+You work in a scratch copy of the workspace: the project is your working directory, any sibling repositories the contract or the project config names sit beside it as \`../sibling-<name>\`, and installed dependencies are linked in (read-only in effect: a write there fails or is refused; work in the copy). Change anything in the copy. Write scripts with write and edit, in the copy or the system temp directory, and run them with bash: pipes, &&, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner. Your budget is tool calls, so batch: write a script once and run it, chain related commands in one bash call, read several files in one turn.
 
 Some commands are refused outright in the copy: anything that writes to a system outside this machine, uses the human's logins, installs packages, touches a credential file, uses sudo, or writes outside the copy and the temp directory. A refusal is not a puzzle to route around: say in your answer what you would run and why. ${PRODUCTION_RULE} Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; Contract stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
 

@@ -11,6 +11,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
@@ -28,9 +29,11 @@ import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
   changeDir,
   doneWhenItems,
+  isSiblingRel,
   readActive,
   readChange,
   readContract,
+  resolveRepos,
   writeActive,
   writeChange,
   writeContract,
@@ -112,6 +115,7 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     title: change.title,
     contract,
     doneWhen: doneWhenItems(contract),
+    repos: resolveRepos(ctx.cwd, change.repos ?? []).map((r) => r.rel),
     testsFromPreviousAttempt: change.attempts > 0 ? change.tests : undefined,
     direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
   });
@@ -233,9 +237,10 @@ export function registerPlan(pi: ExtensionAPI): void {
     if (ev.toolName !== "bash") return undefined;
     const command = String(ev.input.command ?? "");
     const sandbox = workingSandbox();
+    const writableRoots = resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace).map((r) => r.root);
     const risk = commandRisk(command, {
       cwd: ctx.cwd,
-      writableRoots: [ctx.cwd, ...tempRoots()],
+      writableRoots: [...writableRoots, ...tempRoots()],
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
@@ -248,7 +253,7 @@ export function registerPlan(pi: ExtensionAPI): void {
       }
       return undefined;
     }
-    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, [ctx.cwd], sandbox);
+    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
     if (ev.toolCallId) treesBefore.set(ev.toolCallId, statusLines(ctx.cwd));
     return undefined;
   });
@@ -299,6 +304,12 @@ export function registerPlan(pi: ExtensionAPI): void {
       name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
       title: Type.String({ description: "one line" }),
       contract: Type.String({ description: "the full contract markdown, sections as in the contract rules" }),
+      repos: Type.Optional(
+        Type.Array(
+          Type.String({ description: "a sibling repository the change modifies, as ../name, relative to this project" }),
+          { description: "sibling repositories the change modifies; the project itself is always included" },
+        ),
+      ),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const key = sessionKey(ctx);
@@ -322,7 +333,20 @@ export function registerPlan(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], details: {} };
       }
       fs.mkdirSync(dir, { recursive: true });
-      const baseSha = await headSha(ctx.cwd);
+      const siblings = [...new Set((params.repos ?? []).map((r) => r.trim()))];
+      for (const rel of siblings) {
+        if (!isSiblingRel(rel)) {
+          return { content: [{ type: "text", text: `Repository "${rel}" must be a plain sibling as ../name, relative to this project.` }], details: {} };
+        }
+        if (!fs.existsSync(path.join(resolveRepos(ctx.cwd, [rel])[1].root, ".git"))) {
+          return { content: [{ type: "text", text: `Repository ${rel} is not a git repository beside this project. Name only siblings the change will modify.` }], details: {} };
+        }
+      }
+      const baseShas: Record<string, string | null> = {};
+      for (const repo of resolveRepos(ctx.cwd, siblings)) {
+        baseShas[repo.rel] = await headSha(repo.root);
+      }
+      const baseSha = baseShas["."] ?? null;
       const previous = readChange(ctx.cwd, name);
       writeContract(ctx.cwd, name, contract);
       writeChange(ctx.cwd, {
@@ -330,13 +354,15 @@ export function registerPlan(pi: ExtensionAPI): void {
         title,
         specReady: true,
         baseSha,
+        baseShas,
+        repos: siblings,
         attempts: previous?.attempts ?? 0,
         bestFailures: previous?.bestFailures ?? null,
         tests: previous?.tests ?? [],
         assumptions: previous?.assumptions ?? [],
         createdAt: previous?.createdAt ?? Date.now(),
       });
-      writeActive(ctx.cwd, { name, phase: "planning", baseSha, createdAt: previous?.createdAt ?? Date.now() });
+      writeActive(ctx.cwd, { name, phase: "planning", baseSha, baseShas, repos: siblings, createdAt: previous?.createdAt ?? Date.now() });
       const doneWhen = doneWhenItems(contract);
       const wasPending = pendingFreeze.has(key);
       const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${

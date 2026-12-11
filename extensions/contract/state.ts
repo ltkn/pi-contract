@@ -17,6 +17,10 @@ export interface Active {
   phase: Phase;
   builderSession?: string;
   baseSha: string | null;
+  /** Per-repository base revisions, keyed by repo path ("." for the project). */
+  baseShas?: Record<string, string | null>;
+  /** Declared sibling repositories ("../platform-core"), relative to the project. */
+  repos?: string[];
   createdAt: number;
 }
 
@@ -25,11 +29,34 @@ export interface ChangeState {
   title: string;
   specReady: boolean;
   baseSha: string | null;
+  baseShas?: Record<string, string | null>;
+  repos: string[];
   attempts: number;
   bestFailures: number | null;
   tests: string[];
   assumptions: string[];
   createdAt: number;
+}
+
+/** Repo-relative spelling for a sibling path: must be a plain `../name` — one segment, never dot-named. */
+export function isSiblingRel(rel: string): boolean {
+  if (!rel.startsWith("../")) return false;
+  const segment = rel.slice(3);
+  return segment.length > 0 && !segment.startsWith(".") && !segment.includes("/") && !/[\\\s]/.test(segment);
+}
+
+/** The contract's repositories: the project (".") plus each declared sibling, resolved. */
+export function resolveRepos(cwd: string, siblings: readonly string[] = []): { rel: string; root: string }[] {
+  const out = [{ rel: ".", root: cwd }];
+  for (const rel of siblings) {
+    if (isSiblingRel(rel)) out.push({ rel, root: path.resolve(cwd, rel) });
+  }
+  return out;
+}
+
+/** Display path for a file in a contract repo: plain for the project, `../sib/path` for a sibling. */
+export function shownRepoPath(rel: string, file: string): string {
+  return rel === "." ? file : `${rel}/${file}`;
 }
 
 export function changeDir(cwd: string, name: string): string {
@@ -85,7 +112,9 @@ export function writeActive(cwd: string, active: Active | undefined): void {
 }
 
 export function readChange(cwd: string, name: string): ChangeState | undefined {
-  return readJson<ChangeState>(path.join(changeDir(cwd, name), "state.json"));
+  const state = readJson<ChangeState>(path.join(changeDir(cwd, name), "state.json"));
+  if (!state) return undefined;
+  return { ...state, repos: Array.isArray(state.repos) ? state.repos.filter(isSiblingRel) : [] };
 }
 
 export function writeChange(cwd: string, state: ChangeState): void {

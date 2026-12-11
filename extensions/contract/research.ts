@@ -6,6 +6,7 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
+import { readActive, readChange, resolveRepos } from "./state.ts";
 import { runTry } from "./try.ts";
 
 export function registerTry(pi: ExtensionAPI): void {
@@ -28,12 +29,16 @@ export function registerTry(pi: ExtensionAPI): void {
       }
       const { config } = readConfig(ctx.cwd);
       const modelRef = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+      const active = readActive(ctx.cwd);
+      const declared = active ? (readChange(ctx.cwd, active.name)?.repos ?? []) : [];
+      const siblings = resolveRepos(ctx.cwd, [...new Set([...config.workspace, ...declared])]).filter((r) => r.rel !== ".");
       const result = await runTry({
         cwd: ctx.cwd,
         question: question.slice(0, 8_000),
         maxSteps: config.trySteps,
         signal,
         modelRef,
+        siblings,
         onActivity: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
       const suffix = [

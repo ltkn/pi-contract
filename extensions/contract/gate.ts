@@ -1,12 +1,15 @@
 /**
- * The gate: Contract's programmatic verdict on a build. Formatting runs in
- * the real tree; build, tests and lint run in a private copy of the tree
+ * The gate: Contract's programmatic verdict on a build — the bouncer that
+ * decides "done" so the builder's word doesn't have to. Formatting runs in
+ * each real tree; build, tests and lint run in a private copy per repository
  * with installed dependencies linked in; changed files are checked for
  * secrets and conflict markers and for weakened tests; and every new test
  * must prove itself sensitive by failing against the code as it was before
- * the change. Exit codes and failure text are the evidence — never the
- * builder's word.
+ * the change (the fail-before proof, cached per test-file hash so a builder
+ * fixing implementation code alone never re-pays for the base build).
+ * Exit codes and failure text are the evidence — never the builder's word.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,10 +17,11 @@ import type { Config } from "./config.ts";
 import { changedFiles, copyWorktree, linkInstalls, listedFiles, readAt, runShell } from "./git.ts";
 import { sandboxCommand } from "./sandbox.ts";
 import { detectCommands } from "./stack.ts";
-import { changeDir } from "./state.ts";
+import { changeDir, resolveRepos, shownRepoPath } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
+  repo: string;
   status: "passed" | "failed" | "skipped" | "not configured";
   command?: string;
   detail?: string;
@@ -32,6 +36,8 @@ export interface GateResult {
   hygiene: string[];
   weakening: string[];
   failBefore: { test: string; proved: boolean; detail?: string }[];
+  /** Per-repo proof keys (hash of base + test command + test contents) whose fail-before proof was earned. */
+  failBeforeProofKeys?: Record<string, string>;
 }
 
 export function gatePath(cwd: string, name: string): string {
@@ -87,7 +93,7 @@ function countMatches(text: string, pattern: RegExp): number {
   return [...text.matchAll(pattern)].length;
 }
 
-/** Whether `current` carries fewer test cases or assertions than the locked-in `base`. Pure. */
+/** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
 export function weakeningIssue(rel: string, base: string, current: string): string | undefined {
   const casePattern = /\b(test|it)\s*\(|def\s+test_\w+|@Test\b|#\[test\]|func\s+Test\w+/g;
   const assertPattern = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(/g;
@@ -117,143 +123,199 @@ function readTextFile(root: string, rel: string): string | undefined {
   }
 }
 
+/**
+ * Extra environment for gate commands in this repo. Rust builds keep their
+ * artifacts in a per-repo target directory under the temp dir, shared between
+ * the gate copy and the fail-before base, so dependency crates compile once
+ * per machine instead of once per gate run. The copies themselves stay fresh.
+ */
+function repoEnv(root: string): NodeJS.ProcessEnv {
+  if (!fs.existsSync(path.join(root, "Cargo.toml"))) return process.env;
+  const key = crypto.createHash("sha256").update(fs.realpathSync(root)).digest("hex").slice(0, 16);
+  const targetDir = path.join(os.tmpdir(), "contract-cargo-target", key);
+  fs.mkdirSync(targetDir, { recursive: true });
+  return { ...process.env, CARGO_TARGET_DIR: targetDir };
+}
+
+interface StateFile {
+  baseSha?: string | null;
+  baseShas?: Record<string, string | null>;
+  repos?: string[];
+}
+
 export async function runGate(
   cwd: string,
   name: string,
   config: Config,
-  options: { signal?: AbortSignal; reportedTests?: string[] } = {},
+  options: { signal?: AbortSignal; reportedTests?: string[]; repos?: string[] } = {},
 ): Promise<GateResult> {
-  const stateDir = changeDir(cwd, name);
-  const statePath = path.join(stateDir, "state.json");
-  let baseSha: string | null = null;
+  let state: StateFile = {};
   try {
-    baseSha = (JSON.parse(fs.readFileSync(statePath, "utf8")) as { baseSha?: string | null }).baseSha ?? null;
+    state = JSON.parse(fs.readFileSync(path.join(changeDir(cwd, name), "state.json"), "utf8")) as StateFile;
   } catch {
-    /* no state: base is HEAD-less, fail-before cannot run */
+    /* no state: bases are HEAD-less, fail-before cannot run */
   }
-  const commands = detectCommands(cwd, config.commands);
+  const siblings = options.repos ?? state.repos ?? [];
+  const repos = resolveRepos(cwd, siblings);
+  const baseFor = (rel: string): string | null => state.baseShas?.[rel] ?? (rel === "." ? (state.baseSha ?? null) : null);
   const timeoutSec = config.gateTimeoutSec > 0 ? config.gateTimeoutSec : undefined;
+  const signal = options.signal;
+  const previous = readGate(cwd, name);
+  const proofKeys: Record<string, string> = { ...(previous?.failBeforeProofKeys ?? {}) };
+
   const checks: CheckOutcome[] = [];
   const failures: string[] = [];
-  const signal = options.signal;
-
-  // Format in the real tree first, so the copy below judges (and ships) the
-  // formatted bytes, exactly like the working tree the human will commit.
-  if (commands.format) {
-    const r = await runShell(commands.format, cwd, { timeoutSec, signal });
-    const ok = r.exitCode === 0;
-    checks.push({ check: "format", status: ok ? "passed" : "failed", command: commands.format, ...(ok ? {} : { detail: tail(r.output) }) });
-    if (!ok) failures.push(`format (${commands.format}) failed:\n${tail(r.output)}`);
-  } else {
-    checks.push({ check: "format", status: "not configured" });
-  }
-
-  const changed = await changedFiles(cwd, baseSha);
-
-  const contents: { rel: string; content: string }[] = [];
-  for (const rel of changed) {
-    const content = readTextFile(cwd, rel);
-    if (content !== undefined) contents.push({ rel, content });
-  }
-  const hygiene = hygieneIssues(contents);
-  for (const issue of hygiene) failures.push(`hygiene: ${issue}`);
-
+  const hygiene: string[] = [];
   const weakening: string[] = [];
-  if (baseSha) {
-    for (const rel of changed.filter(isTestPath)) {
-      const base = await readAt(cwd, baseSha, rel);
-      const current = contents.find((c) => c.rel === rel)?.content;
-      if (base === null || current === undefined) continue;
-      const issue = weakeningIssue(rel, base, current);
-      if (issue) weakening.push(issue);
-    }
-  }
-  for (const issue of weakening) failures.push(`weakened test: ${issue}`);
-
-  // Private copy for build, tests and lint: a build script writes into its
-  // own clone, never the working tree, and installs are linked, not copied.
-  const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
   const failBefore: GateResult["failBefore"] = [];
-  try {
-    copyWorktree(cwd, copyRoot, await listedFiles(cwd));
-    const runInCopy = async (check: CheckOutcome["check"], command: string | undefined) => {
-      if (!command) {
-        checks.push({ check, status: "not configured" });
-        return true;
-      }
-      const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal });
+  const changedShown: string[] = [];
+  const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
+
+  // Format in each real tree first, so copies judge (and ship) formatted bytes.
+  for (const repo of repos) {
+    const commands = detectCommands(repo.root, config.commands);
+    if (commands.format) {
+      const r = await runShell(commands.format, repo.root, { timeoutSec, signal });
       const ok = r.exitCode === 0;
-      checks.push({ check, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail: tail(r.output) }) });
-      if (!ok) failures.push(`${check} (${command}) failed:\n${tail(r.output)}`);
-      return ok;
-    };
-
-    const builtOk = await runInCopy("build", commands.build);
-    if (builtOk) {
-      await runInCopy("tests", commands.test);
-      await runInCopy("lint", commands.lint);
+      checks.push({ check: "format", repo: repo.rel, status: ok ? "passed" : "failed", command: commands.format, ...(ok ? {} : { detail: tail(r.output) }) });
+      if (!ok) failures.push(`${label(repo.rel)}format (${commands.format}) failed:\n${tail(r.output)}`);
     } else {
-      checks.push({ check: "tests", status: "skipped", detail: "the build failed" });
-      checks.push({ check: "lint", status: "skipped", detail: "the build failed" });
+      checks.push({ check: "format", repo: repo.rel, status: "not configured" });
     }
-
-    // Fail-before proof: every new or changed test must fail against the
-    // codebase as it was at the freeze. A test that passes there proves
-    // nothing about this change.
-    const reported = (options.reportedTests ?? []).filter((t) => !t.startsWith(".pi/") && !t.includes(".."));
-    const toProve = [...new Set([...changed.filter(isTestPath), ...reported])].sort();
-    if (baseSha && commands.test && toProve.length > 0) {
-      const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
-      try {
-        const extract = await runShell(`git archive ${baseSha} | tar -x -C ${JSON.stringify(baseRoot)}`, cwd, { timeoutSec: 120, signal });
-        if (extract.exitCode !== 0) {
-          failBefore.push({ test: toProve[0], proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
-        } else {
-          for (const rel of toProve) {
-            const content = readTextFile(cwd, rel);
-            if (content !== undefined) {
-              const target = path.join(baseRoot, rel);
-              fs.mkdirSync(path.dirname(target), { recursive: true });
-              fs.writeFileSync(target, content);
-            }
-          }
-          linkInstalls(cwd, baseRoot);
-          const r = await runShell(sandboxCommand(commands.test, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal });
-          const proved = r.exitCode !== 0;
-          failBefore.push({
-            test: toProve.join(", "),
-            proved,
-            ...(proved ? {} : { detail: "the new tests pass on the code as it was before this change; they prove nothing about it" }),
-          });
-        }
-      } finally {
-        fs.rmSync(baseRoot, { recursive: true, force: true });
-      }
-    } else {
-      checks.push({
-        check: "fail-before",
-        status: "skipped",
-        detail: !commands.test ? "no test command configured" : toProve.length === 0 ? "no new tests to prove" : "no base revision recorded",
-      });
-    }
-    if (failBefore.length > 0) {
-      const provedAll = failBefore.every((f) => f.proved);
-      checks.push({ check: "fail-before", status: provedAll ? "passed" : "failed", command: commands.test });
-      for (const f of failBefore) if (!f.proved) failures.push(`fail-before: ${f.detail ?? f.test}`);
-    }
-  } finally {
-    fs.rmSync(copyRoot, { recursive: true, force: true });
   }
+
+  for (const repo of repos) {
+    const baseSha = baseFor(repo.rel);
+    const commands = detectCommands(repo.root, config.commands);
+    const env = repoEnv(repo.root);
+    const changed = await changedFiles(repo.root, baseSha);
+    for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
+
+    const contents: { rel: string; content: string }[] = [];
+    for (const rel of changed) {
+      const content = readTextFile(repo.root, rel);
+      if (content !== undefined) contents.push({ rel: shownRepoPath(repo.rel, rel), content });
+    }
+    for (const issue of hygieneIssues(contents.map((c) => ({ rel: c.rel, content: c.content })))) {
+      hygiene.push(issue);
+      failures.push(`hygiene: ${issue}`);
+    }
+    if (baseSha) {
+      const byRel = new Map(contents.map((c) => [c.rel, c.content]));
+      for (const rel of changed.filter(isTestPath)) {
+        const base = await readAt(repo.root, baseSha, rel);
+        const current = byRel.get(shownRepoPath(repo.rel, rel));
+        if (base === null || current === undefined) continue;
+        const issue = weakeningIssue(shownRepoPath(repo.rel, rel), base, current);
+        if (issue) {
+          weakening.push(issue);
+          failures.push(`weakened test: ${issue}`);
+        }
+      }
+    }
+
+    const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
+    try {
+      copyWorktree(repo.root, copyRoot, await listedFiles(repo.root));
+      const runInCopy = async (check: CheckOutcome["check"], command: string | undefined) => {
+        if (!command) {
+          checks.push({ check, repo: repo.rel, status: "not configured" });
+          return true;
+        }
+        const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
+        const ok = r.exitCode === 0;
+        checks.push({ check, repo: repo.rel, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail: tail(r.output) }) });
+        if (!ok) failures.push(`${label(repo.rel)}${check} (${command}) failed:\n${tail(r.output)}`);
+        return ok;
+      };
+      const builtOk = await runInCopy("build", commands.build);
+      if (builtOk) {
+        await runInCopy("tests", commands.test);
+        await runInCopy("lint", commands.lint);
+      } else {
+        checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "the build failed" });
+        checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "the build failed" });
+      }
+
+      // Fail-before proof for this repo's new tests. The proof key covers the
+      // base revision, the test command, and every proved file's content, so
+      // an unchanged test set reuses its proof instead of rebuilding the base.
+      const reportedHere = (options.reportedTests ?? [])
+        .map((t) => {
+          if (repo.rel !== "." && t.startsWith(`${repo.rel}/`)) return t.slice(repo.rel.length + 1);
+          if (repo.rel === "." && !t.startsWith("../")) return t;
+          return undefined;
+        })
+        .filter((t): t is string => Boolean(t));
+      const toProve = [...new Set([...changed.filter(isTestPath), ...reportedHere])].sort();
+      if (baseSha && commands.test && toProve.length > 0) {
+        const hash = crypto.createHash("sha256");
+        hash.update(baseSha);
+        hash.update(commands.test);
+        for (const rel of toProve) {
+          hash.update(rel);
+          hash.update(readTextFile(repo.root, rel) ?? "");
+        }
+        const proofKey = hash.digest("hex").slice(0, 24);
+        if (previous?.failBeforeProofKeys?.[repo.rel] === proofKey) {
+          failBefore.push({ test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "), proved: true, detail: "cached proof: these exact tests failed on the base before" });
+          checks.push({ check: "fail-before", repo: repo.rel, status: "passed", command: commands.test, detail: "cached proof" });
+        } else {
+          const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
+          try {
+            const extract = await runShell(`git archive ${baseSha} | tar -x -C ${JSON.stringify(baseRoot)}`, repo.root, { timeoutSec: 120, signal });
+            if (extract.exitCode !== 0) {
+              failBefore.push({ test: shownRepoPath(repo.rel, toProve[0]), proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
+            } else {
+              for (const rel of toProve) {
+                const content = readTextFile(repo.root, rel);
+                if (content !== undefined) {
+                  const target = path.join(baseRoot, rel);
+                  fs.mkdirSync(path.dirname(target), { recursive: true });
+                  fs.writeFileSync(target, content);
+                }
+              }
+              linkInstalls(repo.root, baseRoot);
+              const r = await runShell(sandboxCommand(commands.test, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
+              const proved = r.exitCode !== 0;
+              failBefore.push({
+                test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "),
+                proved,
+                ...(proved ? {} : { detail: "the new tests pass on the code as it was before this change; they prove nothing about it" }),
+              });
+              if (proved) proofKeys[repo.rel] = proofKey;
+            }
+          } finally {
+            fs.rmSync(baseRoot, { recursive: true, force: true });
+          }
+          const provedForRepo = failBefore[failBefore.length - 1]?.proved ?? false;
+          checks.push({ check: "fail-before", repo: repo.rel, status: provedForRepo ? "passed" : "failed", command: commands.test });
+        }
+      } else {
+        checks.push({
+          check: "fail-before",
+          repo: repo.rel,
+          status: "skipped",
+          detail: !commands.test ? "no test command configured" : toProve.length === 0 ? "no new tests to prove" : "no base revision recorded",
+        });
+      }
+    } finally {
+      fs.rmSync(copyRoot, { recursive: true, force: true });
+    }
+  }
+
+  for (const f of failBefore) if (!f.proved) failures.push(`fail-before: ${f.detail ?? f.test}`);
 
   const result: GateResult = {
     at: Date.now(),
     ok: failures.length === 0,
     checks,
     failures,
-    changedFiles: changed,
+    changedFiles: changedShown,
     hygiene,
     weakening,
     failBefore,
+    failBeforeProofKeys: proofKeys,
   };
   writeGate(cwd, name, result);
   return result;

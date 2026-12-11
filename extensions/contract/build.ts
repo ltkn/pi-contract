@@ -13,8 +13,8 @@ import { readConfig } from "./config.ts";
 import { runGate, type GateResult } from "./gate.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
-import { tempRoots, workingSandbox } from "./sandbox.ts";
-import { doneWhenItems, readActive, readChange, readContract, stateRoot, writeActive, writeChange } from "./state.ts";
+import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
+import { doneWhenItems, readActive, readChange, readContract, resolveRepos, stateRoot, writeActive, writeChange } from "./state.ts";
 
 const decidedCommands = new Set<string>();
 
@@ -61,34 +61,41 @@ export function registerBuild(pi: ExtensionAPI): void {
     if (!isBuilderSession(ctx)) return undefined;
     const ev = e as unknown as { toolName: string; input: Record<string, unknown> };
     const stateDir = stateRoot(ctx.cwd);
+    const activeNow = readActive(ctx.cwd);
+    const siblings = (activeNow ? readChange(ctx.cwd, activeNow.name)?.repos : undefined) ?? activeNow?.repos ?? [];
+    const writableRoots = resolveRepos(ctx.cwd, siblings).map((r) => r.root);
     if (ev.toolName === "write" || ev.toolName === "edit") {
       const target = String(ev.input.path ?? "");
       const absolute = path.resolve(ctx.cwd, target);
       if (absolute.startsWith(`${stateDir}${path.sep}`) || absolute === stateDir) {
         return { block: true, reason: "Contract's own state is not the builder's to edit. Build the contract; report problems in ct_done." };
       }
-      const inCwd = absolute === ctx.cwd || absolute.startsWith(`${ctx.cwd}${path.sep}`);
+      const inRepo = writableRoots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
       const inTemp = tempRoots().some((root) => absolute.startsWith(`${root}${path.sep}`));
-      if (!inCwd && !inTemp) {
-        return { block: true, reason: `${target} is outside this project. Build inside the workspace; put experiments in ct_try.` };
+      if (!inRepo && !inTemp) {
+        return { block: true, reason: `${target} is outside this contract's repositories. Build inside them; put experiments in ct_try.` };
       }
       return undefined;
     }
     if (ev.toolName !== "bash") return undefined;
     const command = String(ev.input.command ?? "");
+    const sandbox = workingSandbox();
     const risk = commandRisk(command, {
       cwd: ctx.cwd,
-      writableRoots: [ctx.cwd, ...tempRoots()],
-      sandboxed: workingSandbox() !== undefined,
+      writableRoots: [...writableRoots, ...tempRoots()],
+      sandboxed: sandbox !== undefined,
     });
-    if (!risk) return undefined;
-    const approved = await askRunCommand(ctx, risk.reason, command);
-    if (!approved) {
-      return {
-        block: true,
-        reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call ct_done.`,
-      };
+    if (risk) {
+      const approved = await askRunCommand(ctx, risk.reason, command);
+      if (!approved) {
+        return {
+          block: true,
+          reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call ct_done.`,
+        };
+      }
+      return undefined;
     }
+    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
     return undefined;
   });
 
@@ -137,6 +144,8 @@ export function registerBuild(pi: ExtensionAPI): void {
           title: active.name,
           specReady: true,
           baseSha: active.baseSha,
+          baseShas: active.baseShas,
+          repos: active.repos ?? [],
           createdAt: active.createdAt,
         }),
         tests,
