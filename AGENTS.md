@@ -21,6 +21,9 @@ programmatic gate decide "done" (`ct_done`).
   scratch copy (declared/config siblings beside it as `../sibling-<name>`);
   an inline guard extension refuses `commandRisk` hits and wraps bash in the
   OS sandbox. Known gap: no env scrub (shared process).
+- `explore.ts` — `ct_explore`: read-only SDK session in the real project
+  (tools `read/grep/find/ls` only, reads guarded to the contract's repos,
+  usage recorded with `pi.appendUsage`).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule; `sandbox.ts` — proven OS sandbox

@@ -10,6 +10,7 @@ import type { CommandOverrides } from "./stack.ts";
 export interface Config {
   maxAttempts: number;
   trySteps: number;
+  exploreSteps: number;
   gateTimeoutSec: number;
   /** Sibling repositories Contract may include (ct_try copies, planning measures). */
   workspace: string[];
@@ -20,6 +21,7 @@ export interface Config {
 export const DEFAULT_CONFIG: Config = {
   maxAttempts: 3,
   trySteps: 25,
+  exploreSteps: 20,
   gateTimeoutSec: 1_800,
   workspace: [],
   commands: {},
@@ -38,7 +40,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   } catch {
     return { config: { ...DEFAULT_CONFIG }, notes };
   }
-  const known = new Set(["maxAttempts", "trySteps", "gateTimeoutSec", "workspace", "commands", "extra"]);
+  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "workspace", "commands", "extra"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);
   }
@@ -87,6 +89,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
     config: {
       maxAttempts: count("maxAttempts", 1, 10, DEFAULT_CONFIG.maxAttempts),
       trySteps: count("trySteps", 1, 100, DEFAULT_CONFIG.trySteps),
+      exploreSteps: count("exploreSteps", 1, 100, DEFAULT_CONFIG.exploreSteps),
       gateTimeoutSec: count("gateTimeoutSec", 0, 86_400, DEFAULT_CONFIG.gateTimeoutSec),
       workspace,
       commands,

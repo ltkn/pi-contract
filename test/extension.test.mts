@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import contract from "../extensions/contract/index.ts";
+import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { runTry, tryGuardFactory } from "../extensions/contract/try.ts";
 
 function fakePi() {
@@ -26,7 +27,7 @@ test("the extension registers the Contract commands and tools, with no pb names"
   for (const name of ["contract:plan", "contract:build", "contract:check", "contract:commit", "contract:status"]) {
     assert.ok(commands.has(name), `missing command ${name}`);
   }
-  for (const name of ["ct_try", "ct_spec", "ct_done"]) {
+  for (const name of ["ct_try", "ct_explore", "ct_spec", "ct_done"]) {
     assert.ok(tools.has(name), `missing tool ${name}`);
   }
   assert.ok(![...commands.keys(), ...tools.keys()].some((n) => n.includes("pb")));
@@ -68,6 +69,37 @@ test("ct_try runs a scratch SDK session and returns its answer", async () => {
     assert.equal(loaderOptions?.extensionFactories?.length, 1);
     const sessionOptions = (globalThis as { __contractSessionOptions?: { tools?: string[] } }).__contractSessionOptions;
     assert.deepEqual(sessionOptions?.tools, ["read", "grep", "find", "ls", "write", "edit", "bash"]);
+  } finally {
+    delete process.env.CONTRACT_SDK_MODULE;
+  }
+});
+
+test("the explore guard keeps reads inside the project and refuses writes", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "contract-explore-"));
+  let handler: (e: unknown) => unknown = () => undefined;
+  const pi = { on: (_event: string, fn: never) => (handler = fn as never) };
+  exploreGuardFactory([root])(pi as never);
+
+  assert.equal(handler({ toolName: "read", input: { path: "src/a.ts" } }), undefined);
+  const outside = handler({ toolName: "read", input: { path: "/etc/passwd" } }) as { block?: boolean };
+  assert.equal(outside.block, true);
+  const bash = handler({ toolName: "bash", input: { command: "ls" } }) as { block?: boolean };
+  assert.equal(bash.block, true);
+});
+
+test("ct_explore runs a read-only SDK session and returns its answer", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-explore-test-"));
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "a.ts"), "export const x = 1;\n");
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  process.env.CONTRACT_SDK_MODULE = path.join(here, "fake-sdk.mjs");
+  try {
+    const result = await runExplore({ cwd: dir, question: "where is x defined?", maxSteps: 10, roots: [dir], timeoutSec: 30 });
+    assert.match(result.answer, /It works\./);
+    const sessionOptions = (globalThis as { __contractSessionOptions?: { tools?: string[] } }).__contractSessionOptions;
+    assert.deepEqual(sessionOptions?.tools, ["read", "grep", "find", "ls"]);
+    const loaderOptions = (globalThis as { __contractLoaderOptions?: { systemPrompt?: string } }).__contractLoaderOptions;
+    assert.match(loaderOptions?.systemPrompt ?? "", /EXPLORER/);
   } finally {
     delete process.env.CONTRACT_SDK_MODULE;
   }

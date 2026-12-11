@@ -54,10 +54,12 @@ Add `.pi/` to your `.gitignore`; Contract keeps its state in `.pi/contract/`.
 | `/contract:commit` | commit the contract's files after you confirm |
 | `/contract:status` | where the active contract stands |
 
-Tool: **`ct_try`** — settle a question by running code in a scratch copy and
-get back only the answer. Its shell refuses remote writes, installs, sudo,
-credential files and writes outside the copy, and runs sandboxed where the
-machine has `sandbox-exec`/`bwrap`.
+Tools: **`ct_explore`** — answer a broad question about the code from a fresh
+read-only context and get back only the conclusion, so the asking session
+stays lean. **`ct_try`** — settle a question by running code in a scratch copy
+and get back only the answer; its shell refuses remote writes, installs,
+sudo, credential files and writes outside the copy, and runs sandboxed where
+the machine has `sandbox-exec`/`bwrap`.
 
 ## Configuration
 
@@ -69,6 +71,7 @@ machine has `sandbox-exec`/`bwrap`.
 | `commands` | auto-detected | per-key `format`/`build`/`test`/`lint` command, or `null` to disable |
 | `maxAttempts` | 3 | gate stalls (no fewer failures) before the build pauses for you |
 | `trySteps` | 25 | tool-call budget for one `ct_try` run |
+| `exploreSteps` | 20 | tool-call budget for one `ct_explore` run |
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles |
 

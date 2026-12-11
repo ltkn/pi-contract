@@ -18,3 +18,6 @@
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.
+- `ct_explore`: broad code questions answered from a fresh read-only SDK
+  session in the project (no shell, reads kept inside the contract's repos,
+  usage recorded via `pi.appendUsage`).

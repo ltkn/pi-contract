@@ -41,7 +41,7 @@ interface TrySdk {
   getAgentDir(): string;
 }
 
-async function loadSdk(): Promise<TrySdk> {
+export async function loadSdk(): Promise<TrySdk> {
   const override = process.env.CONTRACT_SDK_MODULE;
   const url = override ? new URL(`file://${path.resolve(override)}`).href : "@earendil-works/pi-coding-agent";
   return (await import(url)) as TrySdk;
