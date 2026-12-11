@@ -21,3 +21,10 @@
 - `ct_explore`: broad code questions answered from a fresh read-only SDK
   session in the project (no shell, reads kept inside the contract's repos,
   usage recorded via `pi.appendUsage`).
+- Prompt/tool alignment pass: planner no longer routes installs to `ct_try`
+  (which refuses them), the trier prompt states the environment rule
+  (use a key, never print it), the explorer prompt states its read
+  confinement, and builder language matches the frozen-spec flow. The OS
+  sandbox now actually engages (probe accepted `/bin/true`, absent on macOS,
+  and its result cache was uninitialised), denies writes to `.git`/`.pi`
+  inside writable roots, and allows existing build-tool caches.

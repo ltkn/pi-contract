@@ -6,7 +6,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, readConfig } from "../extensions/contract/config.ts";
 import { runGate, hygieneIssues, weakeningIssue } from "../extensions/contract/gate.ts";
-import { builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
+import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
+import { sandboxCommand } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
@@ -140,12 +141,47 @@ test("config defaults, overrides, and unknown-key notes", () => {
 test("prompts carry the planner's role, ct_try, and no pb leftovers", () => {
   const section = plannerSection(undefined, "/tmp");
   assert.match(section, /ct_try/);
+  assert.match(section, /ct_explore/);
   assert.match(section, /\/contract:build/);
   assert.match(section, /## Done when/);
   assert.doesNotMatch(section, /pb_try|pb_lock|pb_done/);
   const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n", doneWhen: ["x"] });
   assert.match(built, /ct_done/);
   assert.match(built, /fail/);
+});
+
+test("prompts match what ct_try and ct_explore actually do", () => {
+  const section = plannerSection(undefined, "/tmp");
+  // Installs are refused inside ct_try, so planning must not route them there.
+  assert.doesNotMatch(section, /So does an install/);
+  assert.match(section, /An install stays in your own shell/);
+  // The sandboxed-shell promise the kernel now keeps.
+  assert.match(section, /never in a repository's `\.git` or `\.pi\/`/);
+  assert.match(section, /build tools' caches/);
+  // Tier 1 environment rule, stated where the trier can act on it.
+  assert.match(TRIer_SYSTEM, /may use one/);
+  assert.match(TRIer_SYSTEM, /belongs in your answer/);
+  assert.match(TRIer_SYSTEM, /installs packages/);
+  // The explorer's confinement and read-only shape.
+  assert.match(EXPLORER_SYSTEM, /confined to this project's repositories/);
+  assert.match(EXPLORER_SYSTEM, /no shell/);
+  // Builder language matches the spec-first flow (frozen contract, not locked tests).
+  const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n", doneWhen: ["x"] });
+  assert.match(built, /frozen contract/);
+  assert.doesNotMatch(built, /locked contract|locked-in/);
+  assert.match(built, /ct_explore/);
+});
+
+test("sandbox profile protects .git and .pi inside writable roots", () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  const wrapped = sandboxCommand("true", dir, [dir]);
+  if (wrapped !== "true") {
+    assert.match(wrapped, /deny file-write\*/);
+    assert.match(wrapped, /\.git/);
+    assert.match(wrapped, /\.pi/);
+  }
 });
 
 test("gate passes a real fix with fail-before proof, and rejects a vacuous test", async () => {

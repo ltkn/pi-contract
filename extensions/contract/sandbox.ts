@@ -6,24 +6,27 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 
 export type SandboxKind = "seatbelt" | "bwrap";
 
-let probed: SandboxKind | undefined | null;
+let probed: SandboxKind | undefined | null = null;
 
 export function workingSandbox(): SandboxKind | undefined {
   if (probed !== null) return probed;
   probed = undefined;
-  if (process.platform === "darwin") {
-    const probe = spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/bin/true"], {
+  // /bin/true does not exist on macOS (true is /usr/bin/true there); probe with whichever is present.
+  const trueBin = ["/usr/bin/true", "/bin/true"].find((candidate) => fs.existsSync(candidate));
+  if (process.platform === "darwin" && trueBin) {
+    const probe = spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", trueBin], {
       stdio: "ignore",
       timeout: 10_000,
     });
     if (probe.status === 0) probed = "seatbelt";
-  } else if (process.platform === "linux") {
+  } else if (process.platform === "linux" && trueBin) {
     const probe = spawnSync(
       "bwrap",
-      ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "/bin/true"],
+      ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", trueBin],
       { stdio: "ignore", timeout: 10_000 },
     );
     if (probe.status === 0) probed = "bwrap";
@@ -50,10 +53,56 @@ function realOr(p: string): string {
   }
 }
 
+/** `.git` and `.pi` inside each writable root stay protected even though the root is writable. */
+function protectedPaths(writableRoots: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const root of writableRoots) {
+    for (const name of [".git", ".pi"]) {
+      const candidate = path.join(realOr(root), name);
+      try {
+        fs.lstatSync(candidate);
+        out.push(candidate);
+      } catch {
+        /* not present */
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Build-tool cache folders that already exist on this machine. Sandboxed
+ * shells may write them (and only them) outside the writable roots, or
+ * Maven/Gradle/Go builds fail for want of a writable cache. A catch-all
+ * cache folder is never included.
+ */
+export function cacheRoots(): string[] {
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, ".m2", "repository"),
+    path.join(home, ".gradle", "caches"),
+    path.join(home, ".cargo", "registry"),
+    path.join(home, ".cargo", "git"),
+    path.join(home, "Library", "Caches", "go-build"),
+    path.join(home, ".cache", "go-build"),
+  ];
+  return candidates.filter((candidate) => {
+    try {
+      return fs.statSync(candidate).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
 function seatbeltProfile(writableRoots: readonly string[]): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];
   for (const root of writableRoots) {
     parts.push(`(allow file-write* (subpath ${JSON.stringify(realOr(root))}))`);
+  }
+  const protectedDirs = protectedPaths(writableRoots);
+  if (protectedDirs.length > 0) {
+    parts.push(`(deny file-write* ${protectedDirs.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")})`);
   }
   parts.push('(allow file-write* (literal "/dev/null"))');
   return parts.join("");
@@ -67,10 +116,13 @@ export function sandboxCommand(
   kind: SandboxKind | undefined = workingSandbox(),
 ): string {
   if (!kind) return command;
-  const roots = [...new Set([...writableRoots, ...tempRoots()])];
+  const roots = [...new Set([...writableRoots, ...tempRoots(), ...cacheRoots()])];
   if (kind === "seatbelt") {
     return `/usr/bin/sandbox-exec -p ${JSON.stringify(seatbeltProfile(roots))} bash -c ${JSON.stringify(command)}`;
   }
   const binds = roots.map((root) => `--bind ${JSON.stringify(root)} ${JSON.stringify(root)}`).join(" ");
-  return `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp ${binds} --chdir ${JSON.stringify(cwd)} bash -c ${JSON.stringify(command)}`;
+  const protects = protectedPaths(roots)
+    .map((p) => `--ro-bind ${JSON.stringify(p)} ${JSON.stringify(p)}`)
+    .join(" ");
+  return `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp ${binds} ${protects} --chdir ${JSON.stringify(cwd)} bash -c ${JSON.stringify(command)}`;
 }
