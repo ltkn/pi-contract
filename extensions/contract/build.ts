@@ -10,7 +10,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { landingPath } from "./git.ts";
+import { headSha, landingPath } from "./git.ts";
 import { runGate, type GateResult } from "./gate.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
@@ -200,11 +200,13 @@ export function registerBuild(pi: ExtensionAPI): void {
     description: "Run Contract's gate now, in a private copy, on the active change (or the working tree).",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
+      const { config } = readConfig(ctx.cwd);
       if (!active) {
-        ctx.ui.notify("Contract: no active contract. Freeze one with /contract:plan then /contract:build, or just make changes and /contract:check still gates the tree.", "warning");
+        ctx.ui.notify("Contract: no active contract — gating the tree against HEAD (no contract proof).", "info");
+        const gate = await runGate(ctx.cwd, "adhoc-check", config, { baseSha: await headSha(ctx.cwd), ephemeral: true });
+        ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
         return;
       }
-      const { config } = readConfig(ctx.cwd);
       const change = readChange(ctx.cwd, active.name);
       ctx.ui.notify("Contract: gate running…", "info");
       const gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [] });

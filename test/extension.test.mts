@@ -184,6 +184,35 @@ test("ct_try refuses an oversized copy before running anything", async () => {
   assert.match(result.answer, /ct_try refused/);
 });
 
+test("/contract:check with no active contract gates the tree instead of dead-ending", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-check-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "test", "ok.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "session.jsonl"), getEntries: () => [] },
+    ui: { notify: (text: string) => notes.push(text), select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+  };
+  const handler = (commands.get("contract:check") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
+  await handler("", ctx);
+  assert.ok(notes.some((n) => n.includes("no active contract")), notes.join("\n"));
+  assert.ok(notes.some((n) => n.includes("Contract gate PASS")), notes.join("\n"));
+});
+
 test("ct_explore runs a read-only SDK session and returns its answer", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-explore-test-"));
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });

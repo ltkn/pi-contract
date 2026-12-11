@@ -489,6 +489,25 @@ test("cacheRoots are canonical even before they exist; bwrap creates them", () =
   }
 });
 
+test("an ephemeral gate run proves changed tests against HEAD and writes no state", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const head = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+
+  const gate = await runGate(dir, "adhoc-check", DEFAULT_CONFIG, { baseSha: head, ephemeral: true });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.equal(gate.failBefore[0]?.proved, true);
+  assert.equal(fs.existsSync(path.join(dir, ".pi", "contract", "changes", "adhoc-check", "gate.json")), false);
+});
+
 test("config workspace keeps only plain sibling paths", () => {
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });

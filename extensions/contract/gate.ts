@@ -153,20 +153,33 @@ export async function runGate(
   cwd: string,
   name: string,
   config: Config,
-  options: { signal?: AbortSignal; reportedTests?: string[]; repos?: string[]; maxCopyBytes?: number } = {},
+  options: {
+    signal?: AbortSignal;
+    reportedTests?: string[];
+    repos?: string[];
+    maxCopyBytes?: number;
+    /** Explicit base instead of the change's recorded one (ad-hoc checks). */
+    baseSha?: string | null;
+    /** Ad-hoc run: write no gate.json and claim no contract proof. */
+    ephemeral?: boolean;
+  } = {},
 ): Promise<GateResult> {
   let state: StateFile = {};
-  try {
-    state = JSON.parse(fs.readFileSync(path.join(changeDir(cwd, name), "state.json"), "utf8")) as StateFile;
-  } catch {
-    /* no state: bases are HEAD-less, fail-before cannot run */
+  if (options.baseSha !== undefined) {
+    state = { baseSha: options.baseSha, baseShas: { ".": options.baseSha }, repos: [] };
+  } else {
+    try {
+      state = JSON.parse(fs.readFileSync(path.join(changeDir(cwd, name), "state.json"), "utf8")) as StateFile;
+    } catch {
+      /* no state: bases are HEAD-less, fail-before cannot run */
+    }
   }
   const siblings = options.repos ?? state.repos ?? [];
   const repos = resolveRepos(cwd, siblings);
   const baseFor = (rel: string): string | null => state.baseShas?.[rel] ?? (rel === "." ? (state.baseSha ?? null) : null);
   const timeoutSec = config.gateTimeoutSec > 0 ? config.gateTimeoutSec : undefined;
   const signal = options.signal;
-  const previous = readGate(cwd, name);
+  const previous = options.ephemeral ? undefined : readGate(cwd, name);
   const proofKeys: Record<string, string> = { ...(previous?.failBeforeProofKeys ?? {}) };
 
   const checks: CheckOutcome[] = [];
@@ -362,6 +375,6 @@ export async function runGate(
     failBefore,
     failBeforeProofKeys: proofKeys,
   };
-  writeGate(cwd, name, result);
+  if (!options.ephemeral) writeGate(cwd, name, result);
   return result;
 }

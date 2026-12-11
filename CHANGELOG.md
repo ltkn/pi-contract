@@ -18,6 +18,9 @@
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.
+- `/contract:check` with no active contract now gates the tree against HEAD
+  (fail-before runs for changed tests, no contract proof claimed, no state
+  written) instead of only advising to freeze one first.
 - Freeze snapshots a dirty tree as the contract's base (temporary-index
   snapshot commit), so pre-existing uncommitted work is never counted as the
   contract's changes or swept into its commit; the freeze names those files.
