@@ -90,8 +90,11 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
 ## v0 known gaps (deliberate)
 
 - **`ct_try` shares the host process environment.** Its guard refuses
-  credential files and risky commands, but unlike a spawned process it does
-  not scrub `HOME`/credential variables. Treat `ct_try` questions accordingly.
+  credential files and risky commands, and blocks *printing* the environment
+  or expanding credential variables into output — but a command may still
+  *use* a key from the environment (e.g. an API header), and unlike a spawned
+  process nothing scrubs `HOME`/credential variables. Treat `ct_try`
+  questions accordingly.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
 - **Gate copies are fresh per run** (no warm copy): every attempt re-copies

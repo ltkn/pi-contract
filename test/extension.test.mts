@@ -47,6 +47,13 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
 
   const inside = handler({ toolName: "write", input: { path: "notes.txt" } });
   assert.equal(inside, undefined);
+
+  // Tier 1: printing the environment is refused in ct_try; using a key is not.
+  const printEnv = handler({ toolName: "bash", input: { command: "printenv" } }) as { block?: boolean; reason?: string };
+  assert.equal(printEnv.block, true);
+  assert.match(printEnv.reason ?? "", /print the environment/);
+  const useKey = { toolName: "bash", input: { command: 'curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/' } };
+  assert.equal(handler(useKey), undefined);
 });
 
 test("ct_try runs a scratch SDK session and returns its answer", async () => {

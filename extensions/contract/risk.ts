@@ -134,6 +134,63 @@ function writeTargets(ws: string[]): string[] {
   return targets.filter((t) => !t.startsWith("&") && t !== "/dev/null");
 }
 
+const CREDENTIAL_VAR = /\$(?:\{)?[A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|AUTH)[A-Za-z0-9_]*\}?/i;
+const ENV_READ = /\b(environ|getenv|process\.env)\b/;
+const ENV_PRINT_WORD = /\b(print|echo|console|puts|pprint|log)\b/;
+
+/**
+ * Would this command *print* the environment (or a credential value from it)
+ * rather than merely use it? Using a key — `curl -H "Authorization: Bearer
+ * $API_KEY"` — is allowed; `env`, `printenv`, `echo $API_KEY`,
+ * `python -c "print(os.environ)"` are not. In a shared process this is a
+ * speed bump, not a boundary: it keeps credential values out of transcripts
+ * and answers without scrubbing the environment commands legitimately use.
+ */
+export function envLeakReason(command: string): string | undefined {
+  for (const segment of segments(command)) {
+    const ws = words(segment);
+    let verbIndex = 0;
+    while (verbIndex < ws.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[verbIndex]) || ws[verbIndex] === "command")) verbIndex++;
+    const verb = ws[verbIndex];
+    const rest = ws.slice(verbIndex + 1);
+
+    if (verb === "printenv") return "would print the environment (which may include credentials)";
+    if (verb === "env") {
+      let i = 0;
+      while (i < rest.length) {
+        const word = rest[i];
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || word === "-i" || word === "-0" || word === "--ignore-environment" || word === "--") {
+          i++;
+        } else if (word === "-u" || word === "--unset" || word === "-C" || word === "--chdir") {
+          i += 2;
+        } else {
+          break;
+        }
+      }
+      if (i >= rest.length) return "would print the environment (which may include credentials)";
+    }
+    if (verb === "set" && rest.length === 0) return "would print shell variables";
+    if ((verb === "export" || verb === "declare" || verb === "typeset") && rest.some((w) => /^-[a-z]*[px]/.test(w))) {
+      return "would print exported shell variables";
+    }
+    if (verb === "compgen" && rest.some((w) => /^-[a-z]+$/.test(w) && (w.includes("e") || w.includes("v")))) {
+      return "would list shell variable names";
+    }
+    if (verb === "ps" && rest.some((w) => /^-?[a-z]+$/.test(w) && w.replace("-", "").includes("e"))) {
+      return "would print process environments (which may include credentials)";
+    }
+    if (/\$\{!/.test(segment)) return "would expand variable names indirectly";
+    if (/\/[^\s]*environ\b/.test(segment)) return "would read a process environment file";
+    if (CREDENTIAL_VAR.test(segment) && verb && ["echo", "printf", "cat", "head", "tail", "less", "more", "tee"].includes(verb)) {
+      return "would print a credential variable's value";
+    }
+    if (ENV_READ.test(segment) && ENV_PRINT_WORD.test(segment)) {
+      return "would print environment values (which may include credentials)";
+    }
+  }
+  return undefined;
+}
+
 function isWritable(target: string, cwd: string, roots: readonly string[]): boolean {
   const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(cwd, target);
   const temp = fsRealTmp();
@@ -159,6 +216,8 @@ export function commandRisk(command: string, options: RiskOptions): Risk | undef
   if (ELEVATION.test(command)) return { reason: "uses sudo" };
   if (INSTALL.test(command)) return { reason: "installs software" };
   if (CREDENTIAL_PATTERNS.some((pattern) => pattern.test(command))) return { reason: "touches a credential file" };
+  const envLeak = envLeakReason(command);
+  if (envLeak) return { reason: envLeak };
   if (REMOTE_WRITE.test(command)) return { reason: "writes somewhere remote (not this machine)" };
   if (options.sandboxed) return undefined;
   for (const segment of segments(command)) {

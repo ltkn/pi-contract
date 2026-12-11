@@ -48,6 +48,26 @@ test("commandRisk judges literal write targets where they land", () => {
   assert.match(commandRisk("git push", sandboxed)?.reason ?? "", /remote/);
 });
 
+test("commandRisk blocks printing the environment but allows using a key", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Printing the environment (or a credential value) is refused, sandbox or not.
+  assert.match(commandRisk("printenv", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("env", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("env FOO=1", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("echo $API_KEY", opts)?.reason ?? "", /credential variable/);
+  assert.match(commandRisk('python3 -c "import os; print(os.environ)"', opts)?.reason ?? "", /print environment/);
+  assert.match(commandRisk("ps eww", opts)?.reason ?? "", /process environments/);
+  assert.match(commandRisk("declare -x", opts)?.reason ?? "", /exported/);
+  assert.match(commandRisk("cat /proc/self/environ", opts)?.reason ?? "", /environment file/);
+  assert.match(commandRisk("env", { ...opts, sandboxed: true })?.reason ?? "", /print the environment/);
+  // Using a key without printing it stays allowed.
+  assert.equal(commandRisk('curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/x', opts), undefined);
+  assert.equal(commandRisk("env FOO=1 curl -s https://api.example.test/x", opts), undefined);
+  assert.equal(commandRisk("ps aux | head -3", opts), undefined);
+  assert.equal(commandRisk("export FOO=bar", opts), undefined);
+  assert.equal(commandRisk('python3 -c "import os,requests; requests.get(url, headers={\'X\': os.environ[\'K\']})"', opts), undefined);
+});
+
 test("detectCommands reads the project's own scripts and honours null overrides", () => {
   const dir = tempRepo();
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test", build: "tsc" } }));

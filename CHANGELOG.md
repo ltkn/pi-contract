@@ -15,3 +15,6 @@
   sandbox-wrapped like planning's (closing a write-guard bypass), fail-before
   proofs are cached per test-file hash, and Rust gate builds share a
   per-repo `CARGO_TARGET_DIR`.
+- Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
+  `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
+  role, while commands that merely use a credential variable still run.
