@@ -105,21 +105,22 @@ export async function listedFiles(cwd: string): Promise<string[]> {
   return stdout.split("\0").filter(Boolean);
 }
 
-/** Paths changed against `baseSha` (or the whole tree when it is null), contract state excluded. */
+/**
+ * Paths changed against `baseSha` (or the whole tree when it is null),
+ * contract state excluded: tracked changes from the diff against the base,
+ * plus every untracked-and-not-ignored file. (A per-file `git diff --quiet
+ * base -- <path>` reports untracked files as clean, which once made every
+ * newly created file invisible to the gate and to commit.)
+ */
 export async function changedFiles(cwd: string, baseSha: string | null): Promise<string[]> {
+  if (!baseSha) {
+    return (await listedFiles(cwd)).filter((f) => !f.startsWith(".pi/contract/"));
+  }
   const changed = new Set<string>();
-  if (baseSha) {
-    const { stdout } = await git(cwd, ["diff", "--name-only", "-z", baseSha], { allowFail: true });
-    for (const file of stdout.split("\0").filter(Boolean)) changed.add(file);
-  }
-  for (const file of await listedFiles(cwd)) {
-    if (baseSha) {
-      const { exitCode } = await git(cwd, ["diff", "--quiet", baseSha, "--", file], { allowFail: true });
-      if (exitCode === 1) changed.add(file);
-    } else {
-      changed.add(file);
-    }
-  }
+  const { stdout } = await git(cwd, ["diff", "--name-only", "-z", baseSha], { allowFail: true });
+  for (const file of stdout.split("\0").filter(Boolean)) changed.add(file);
+  const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], { allowFail: true });
+  for (const file of untracked.stdout.split("\0").filter(Boolean)) changed.add(file);
   return [...changed].filter((f) => !f.startsWith(".pi/contract/"));
 }
 

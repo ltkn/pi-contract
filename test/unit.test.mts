@@ -9,6 +9,7 @@ import { runGate, hygieneIssues, weakeningIssue } from "../extensions/contract/g
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
 import { sandboxCommand } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
+import { changedFiles } from "../extensions/contract/git.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
 
@@ -27,6 +28,25 @@ function commitAll(dir: string, message: string): string {
   git("commit", "-q", "--no-verify", "-m", message);
   return git("rev-parse", "HEAD").trim();
 }
+
+test("changedFiles sees untracked new files, not just tracked modifications", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "tracked.txt"), "one\n");
+  fs.writeFileSync(path.join(dir, "unchanged.txt"), "same\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "tracked.txt"), "two\n");
+  fs.writeFileSync(path.join(dir, "new-untracked.txt"), "brand new\n");
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "new-code.mjs"), "export const x = 1;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "state.json"), "{}\n");
+  const changed = await changedFiles(dir, baseSha);
+  assert.ok(changed.includes("tracked.txt"), changed.join(","));
+  assert.ok(changed.includes("new-untracked.txt"), changed.join(","));
+  assert.ok(changed.includes("src/new-code.mjs"), changed.join(","));
+  assert.ok(!changed.includes("unchanged.txt"), changed.join(","));
+  assert.ok(!changed.some((f) => f.startsWith(".pi/contract/")), changed.join(","));
+});
 
 test("commandRisk names what a sandbox cannot contain", () => {
   const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
