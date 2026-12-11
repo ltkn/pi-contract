@@ -139,11 +139,14 @@ export function writeContract(cwd: string, name: string, markdown: string): void
 
 /** One-line-per-behaviour checklist entries from a contract's `## Done when` section. */
 export function doneWhenItems(contract: string): string[] {
-  const match = contract.match(/^## Done when\s*\n([\s\S]*?)(?=^## |\Z)/m);
-  if (!match) return [];
-  return match[1]
-    .split("\n")
-    .map((line) => line.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").trim())
-    .filter((line) => line.length > 0 && line.length <= 300)
-    .slice(0, 30);
+  const lines = contract.split("\n");
+  const start = lines.findIndex((line) => /^## Done when\s*$/.test(line));
+  if (start < 0) return [];
+  const items: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^##\s/.test(line)) break;
+    const item = line.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").trim();
+    if (item.length > 0 && item.length <= 300) items.push(item);
+  }
+  return items.slice(0, 30);
 }

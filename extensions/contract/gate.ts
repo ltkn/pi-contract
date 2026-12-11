@@ -17,7 +17,7 @@ import type { Config } from "./config.ts";
 import { changedFiles, copyWorktree, linkInstalls, listedFiles, readAt, runShell } from "./git.ts";
 import { sandboxCommand, shellQuote } from "./sandbox.ts";
 import { detectCommands } from "./stack.ts";
-import { changeDir, resolveRepos, shownRepoPath } from "./state.ts";
+import { changeDir, doneWhenItems, readContract, resolveRepos, shownRepoPath } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -93,12 +93,18 @@ function countMatches(text: string, pattern: RegExp): number {
   return [...text.matchAll(pattern)].length;
 }
 
+const TEST_CASE_PATTERN = /\b(test|it)\s*\(|def\s+test_\w+|@Test\b|#\[test\]|func\s+Test\w+/g;
+
+/** Test cases declared in one test file's text. Pure. */
+export function countTestCases(text: string): number {
+  return countMatches(text, TEST_CASE_PATTERN);
+}
+
 /** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
 export function weakeningIssue(rel: string, base: string, current: string): string | undefined {
-  const casePattern = /\b(test|it)\s*\(|def\s+test_\w+|@Test\b|#\[test\]|func\s+Test\w+/g;
   const assertPattern = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(/g;
-  const baseCases = countMatches(base, casePattern);
-  const curCases = countMatches(current, casePattern);
+  const baseCases = countTestCases(base);
+  const curCases = countTestCases(current);
   const baseAsserts = countMatches(base, assertPattern);
   const curAsserts = countMatches(current, assertPattern);
   if (curCases < baseCases) return `${rel}: fewer test cases than before (${curCases} < ${baseCases})`;
@@ -170,6 +176,9 @@ export async function runGate(
   const failBefore: GateResult["failBefore"] = [];
   const changedShown: string[] = [];
   const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
+  const contractText = readContract(cwd, name);
+  const behaviourCount = contractText === undefined ? null : doneWhenItems(contractText).length;
+  let totalTestCases = 0;
 
   // Format in each real tree first, so copies judge (and ship) formatted bytes.
   for (const repo of repos) {
@@ -255,6 +264,7 @@ export async function runGate(
         })
         .filter((t): t is string => Boolean(t));
       const toProve = [...new Set([...changed.filter(isTestPath), ...reportedHere])].sort();
+      for (const rel of toProve) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
       if (baseSha && commands.test && toProve.length > 0) {
         const hash = crypto.createHash("sha256");
         hash.update(baseSha);
@@ -299,16 +309,30 @@ export async function runGate(
           checks.push({ check: "fail-before", repo: repo.rel, status: provedForRepo ? "passed" : "failed", command: commands.test });
         }
       } else {
-        checks.push({
-          check: "fail-before",
-          repo: repo.rel,
-          status: "skipped",
-          detail: !commands.test ? "no test command configured" : toProve.length === 0 ? "no new tests to prove" : "no base revision recorded",
-        });
+        const detail = !commands.test
+          ? "no test command configured"
+          : toProve.length === 0
+            ? "no new tests to prove"
+            : "no base revision recorded";
+        checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
+        // A contract with behaviours is not proved by a proof that never ran.
+        if ((behaviourCount ?? 0) > 0 && toProve.length > 0) {
+          failures.push(`${label(repo.rel)}unproven: fail-before proof did not run (${detail})`);
+        }
       }
     } finally {
       fs.rmSync(copyRoot, { recursive: true, force: true });
     }
+  }
+
+  if (behaviourCount === 0) {
+    failures.push("contract has no Done-when lines; there are no behaviours to prove");
+  }
+  const behaviours = behaviourCount ?? 0;
+  if (behaviours > 0 && totalTestCases < behaviours) {
+    failures.push(
+      `coverage: contract has ${behaviours} Done-when behaviour(s) but only ${totalTestCases} test case(s) in the new/changed tests`,
+    );
   }
 
   for (const f of failBefore) if (!f.proved) failures.push(`fail-before: ${f.detail ?? f.test}`);

@@ -367,6 +367,54 @@ test("gate spans a declared sibling repository with its own base and proof", asy
   assert.equal(broken.ok, false);
 });
 
+test("gate refuses PASS without proof: coverage floor, skipped proof, empty checklist", async () => {
+  async function scenario(o: { contract: string | null; testCases: number; withTestCommand: boolean }): Promise<{ ok: boolean; failures: string[] }> {
+    const dir = tempRepo();
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: o.withTestCommand ? { test: "node --test" } : {} }));
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+    const baseSha = commitAll(dir, "base");
+    fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+    const cases = Array.from({ length: o.testCases }, (_, i) =>
+      o.testCases === 1
+        ? "test('adds', () => { assert.equal(add(1, 2), 3); });\n"
+        : `test('adds ${i}', () => { assert.equal(add(${i}, ${i + 1}), ${2 * i + 1}); });\n`,
+    ).join("");
+    fs.writeFileSync(
+      path.join(dir, "test", "add.test.mjs"),
+      `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\n${cases}`,
+    );
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+    if (o.contract !== null) writeContract(dir, "x", o.contract);
+    const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+    return { ok: gate.ok, failures: gate.failures };
+  }
+
+  const twoBehaviours = "# C\n\n## Done when\n- add(1, 2) is 3\n- add(2, 3) is 5\n";
+  const oneBehaviour = "# C\n\n## Done when\n- add(1, 2) is 3\n";
+
+  // Happy path still passes with matching proof.
+  const happy = await scenario({ contract: oneBehaviour, testCases: 1, withTestCommand: true });
+  assert.equal(happy.ok, true, happy.failures.join("\n"));
+
+  // One test case cannot cover two behaviours.
+  const thin = await scenario({ contract: twoBehaviours, testCases: 1, withTestCommand: true });
+  assert.equal(thin.ok, false);
+  assert.ok(thin.failures.some((f) => f.includes("coverage: contract has 2")), thin.failures.join("\n"));
+
+  // No test command -> proof cannot run -> unproven, not PASS.
+  const unproven = await scenario({ contract: oneBehaviour, testCases: 1, withTestCommand: false });
+  assert.equal(unproven.ok, false);
+  assert.ok(unproven.failures.some((f) => f.includes("unproven: fail-before proof did not run")), unproven.failures.join("\n"));
+
+  // A frozen contract with no Done-when lines has nothing to prove.
+  const empty = await scenario({ contract: "# C\n\n## Goal\nNothing checkable.\n", testCases: 1, withTestCommand: true });
+  assert.equal(empty.ok, false);
+  assert.ok(empty.failures.some((f) => f.includes("no Done-when lines")), empty.failures.join("\n"));
+});
+
 test("config workspace keeps only plain sibling paths", () => {
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });

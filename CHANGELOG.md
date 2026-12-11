@@ -18,6 +18,10 @@
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.
+- PASS now requires proof: `ct_spec` refuses a contract with no Done-when
+  lines, the gate floors reported test cases at the behaviour count, and a
+  fail-before proof that cannot run (no test command, no base) fails the
+  gate instead of being skipped when behaviours are outstanding.
 - Sandbox wrapping now single-quotes the profile, command, and every
   `bwrap` argument, so the outer shell cannot expand `$(…)`, backticks, or
   `$VAR` before the sandbox starts (previously a substitution escaped

@@ -87,6 +87,55 @@ test("the explore guard keeps reads inside the project and refuses writes", () =
   assert.equal(bash.block, true);
 });
 
+test("ct_spec refuses a contract with no Done-when lines, then freezes a real one", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-spec-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "hi\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "session.jsonl") },
+    ui: { notify: () => {}, select: async () => "Refuse it" },
+    model: undefined,
+  };
+  const planHandler = (commands.get("contract:plan") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
+  await planHandler("", ctx);
+  const specTool = tools.get("ct_spec") as unknown as {
+    execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<{ content: { text: string }[] }>;
+  };
+
+  const refused = await specTool.execute(
+    "1",
+    { name: "x-change", title: "X", contract: "# X\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers and facts galore here.\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(refused.content[0].text, /no ## Done when/);
+
+  const frozen = await specTool.execute(
+    "2",
+    {
+      name: "x-change",
+      title: "X",
+      contract: "# X\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers and facts galore here.\n\n## Done when\n- add(1, 2) is 3\n",
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(frozen.content[0].text, /frozen \(1 done-when/);
+});
+
 test("ct_explore runs a read-only SDK session and returns its answer", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-explore-test-"));
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });

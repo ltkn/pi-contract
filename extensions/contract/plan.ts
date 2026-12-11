@@ -326,6 +326,13 @@ export function registerPlan(pi: ExtensionAPI): void {
       if (contract.trim().length < 80) {
         return { content: [{ type: "text", text: "That contract is too short to build from. Write the full sections (Goal, Decisions, Out of scope, Done when, Pointers, Facts)." }], details: {} };
       }
+      const doneWhen = doneWhenItems(contract);
+      if (doneWhen.length === 0) {
+        return {
+          content: [{ type: "text", text: "That contract has no ## Done when lines. Add at least one observable behaviour line (given X, doing Y produces Z) — with none, the gate has nothing to prove." }],
+          details: {},
+        };
+      }
       let dir: string;
       try {
         dir = changeDir(ctx.cwd, name);
@@ -363,7 +370,6 @@ export function registerPlan(pi: ExtensionAPI): void {
         createdAt: previous?.createdAt ?? Date.now(),
       });
       writeActive(ctx.cwd, { name, phase: "planning", baseSha, baseShas, repos: siblings, createdAt: previous?.createdAt ?? Date.now() });
-      const doneWhen = doneWhenItems(contract);
       const wasPending = pendingFreeze.has(key);
       const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${
         wasPending
