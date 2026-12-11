@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import contract from "../extensions/contract/index.ts";
 import { isPlanningSession } from "../extensions/contract/plan.ts";
+import { writeActive } from "../extensions/contract/state.ts";
 import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { runTry, tryGuardFactory } from "../extensions/contract/try.ts";
@@ -211,6 +212,26 @@ test("/contract:check with no active contract gates the tree instead of dead-end
   await handler("", ctx);
   assert.ok(notes.some((n) => n.includes("no active contract")), notes.join("\n"));
   assert.ok(notes.some((n) => n.includes("Contract gate PASS")), notes.join("\n"));
+});
+
+test("the footer status line carries the next step for the phase", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-footer-"));
+  writeActive(dir, { name: "cancel-order", phase: "paused", baseSha: null, createdAt: 1 });
+  const { pi, handlers } = fakePi();
+  contract(pi);
+  const statuses: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "session.jsonl"), getEntries: () => [] },
+    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: (_k: string, v: string) => statuses.push(v) },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (const handler of handlers.get("session_start") ?? []) {
+    await (handler as (e: unknown, c: unknown) => Promise<void>)({}, ctx);
+  }
+  assert.ok(statuses.some((s) => s === "contract · cancel-order · paused · next: /contract:build <direction>"), statuses.join("\n"));
 });
 
 test("ct_explore runs a read-only SDK session and returns its answer", async () => {

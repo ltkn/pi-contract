@@ -18,6 +18,9 @@
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.
+- The footer status line and `/contract:status` share one next-step
+  derivation, so both always show the next command (with a concrete example
+  in status) for the current phase.
 - `/contract:check` with no active contract now gates the tree against HEAD
   (fail-before runs for changed tests, no contract proof claimed, no state
   written) instead of only advising to freeze one first.

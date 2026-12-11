@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { DEFAULT_CONFIG, readConfig } from "../extensions/contract/config.ts";
 import { runGate, hygieneIssues, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
+import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
 import { changedFiles, freezeBase, landingPath, readAt } from "../extensions/contract/git.ts";
@@ -506,6 +507,23 @@ test("an ephemeral gate run proves changed tests against HEAD and writes no stat
   assert.equal(gate.ok, true, gate.failures.join("\n"));
   assert.equal(gate.failBefore[0]?.proved, true);
   assert.equal(fs.existsSync(path.join(dir, ".pi", "contract", "changes", "adhoc-check", "gate.json")), false);
+});
+
+test("nextStepFor gives footer and status the same next step, with examples", () => {
+  assert.deepEqual(nextStepFor(undefined, false), {
+    footer: "next: /contract:plan <what>",
+    status: "`/contract:plan let admins cancel a pending order` starts planning in this conversation",
+  });
+  assert.equal(nextStepFor(undefined, true).footer, "next: /contract:build");
+  assert.match(nextStepFor(undefined, true).status, /--here/);
+  assert.equal(nextStepFor({ phase: "planning" }, true).footer, "next: /contract:build");
+  assert.match(nextStepFor({ phase: "planning" }, true).status, /keep the public API/);
+  assert.equal(nextStepFor({ phase: "building" }, false).footer, "next: gate at ct_done");
+  assert.match(nextStepFor({ phase: "building" }, false).status, /nothing to type/);
+  assert.equal(nextStepFor({ phase: "paused" }, false).footer, "next: /contract:build <direction>");
+  assert.match(nextStepFor({ phase: "paused" }, false).status, /\/contract:build keep the public API/);
+  assert.equal(nextStepFor({ phase: "done" }, false).footer, "next: /contract:commit");
+  assert.match(nextStepFor({ phase: "done" }, false).status, /commits the proven files/);
 });
 
 test("config workspace keeps only plain sibling paths", () => {

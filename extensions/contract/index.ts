@@ -13,6 +13,8 @@
  *   /contract:commit        commit the contract's files, after you confirm
  *   ct_try                  settle a question by running code in a scratch
  *                           copy; only the answer comes back
+ *   ct_explore              answer a broad question about the code from a
+ *                           fresh read-only context; only the answer returns
  *
  * State lives in `.pi/contract/` (add `.pi/` to your .gitignore).
  */
@@ -23,15 +25,53 @@ import { forgetPlanningSession, isPlanningSession, registerPlan } from "./plan.t
 import { registerTry } from "./research.ts";
 import { readActive } from "./state.ts";
 
+/**
+ * The one next-step derivation: the footer line and `/contract:status` both
+ * read it, so they can never disagree about what to type next. `footer` is
+ * the short token for the status line; `status` is the full sentence with a
+ * concrete example for the command.
+ */
+export function nextStepFor(active: { phase: string } | undefined, planning: boolean): { footer: string; status: string } {
+  if (!active) {
+    return planning
+      ? {
+          footer: "next: /contract:build",
+          status: "keep planning, then `/contract:build` freezes the spec — e.g. `/contract:build --here` builds in this session instead of a fresh one",
+        }
+      : {
+          footer: "next: /contract:plan <what>",
+          status: "`/contract:plan let admins cancel a pending order` starts planning in this conversation",
+        };
+  }
+  switch (active.phase) {
+    case "planning":
+      return {
+        footer: "next: /contract:build",
+        status: "keep planning, then `/contract:build` freezes the spec and starts the fresh build — e.g. `/contract:build keep the public API`",
+      };
+    case "building":
+      return {
+        footer: "next: gate at ct_done",
+        status: "nothing to type — the builder works until `ct_done`, when the gate runs",
+      };
+    case "paused":
+      return {
+        footer: "next: /contract:build <direction>",
+        status: "`/contract:build keep the public API` sends one more pass with your direction",
+      };
+    default: // done
+      return {
+        footer: "next: /contract:commit",
+        status: "gate green — `/contract:commit` commits the proven files when you're ready",
+      };
+  }
+}
+
 function refreshStatus(ctx: ExtensionContext): void {
   try {
     const active = readActive(ctx.cwd);
-    const status = active
-      ? `contract · ${active.name} · ${active.phase}`
-      : isPlanningSession(ctx)
-        ? "contract · planning"
-        : "contract · idle";
-    ctx.ui.setStatus("contract", status);
+    const where = active ? `${active.name} · ${active.phase}` : isPlanningSession(ctx) ? "planning" : "idle";
+    ctx.ui.setStatus("contract", `contract · ${where} · ${nextStepFor(active, isPlanningSession(ctx)).footer}`);
   } catch {
     /* a replaced session must never throw */
   }
@@ -47,19 +87,11 @@ export default function contract(pi: ExtensionAPI): void {
     description: "Where the active contract stands, and what to do next.",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
-      if (!active) {
-        ctx.ui.notify("Contract: no active contract. /contract:plan <what> starts one.", "info");
-        return;
-      }
-      const next =
-        active.phase === "planning"
-          ? "keep planning, then /contract:build freezes the spec"
-          : active.phase === "building"
-            ? "the builder works; ct_done runs the gate"
-            : active.phase === "paused"
-              ? "/contract:build <direction> sends one more pass"
-              : "gate green — /contract:commit when ready";
-      ctx.ui.notify(`contract · ${active.name} · ${active.phase} — next: ${next}`, "info");
+      const next = nextStepFor(active, isPlanningSession(ctx));
+      ctx.ui.notify(
+        active ? `contract · ${active.name} · ${active.phase} — next: ${next.status}` : `Contract: no active contract. ${next.status}`,
+        "info",
+      );
     },
   });
 
