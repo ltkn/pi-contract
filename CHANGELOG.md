@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fresh-iteration P0/P1 pass, by family (iteration 9 — fresh-eyes audit of 7122c98):
+  - Walks report and mirror venvs under their canonical real-relative path when that path is inside the root (`shared/.venv`, `dist/.venv`), shared identically by enumeration and mirroring: iteration 8's first-logical-path claiming let an alias win the claim while the real path was never created in the copy (dangling recreated symlink, venv mirrored nowhere, every gate attempt exit 127). Outside-root symlinked venvs keep their logical in-tree name.
+  - Substitutions judge from the pre-segment environment snapshot: `$(…)` expands in the caller, before the segment's leading assignments and env overlay apply — judging them post-overlay missed the credential a caller-exported variable prints through `env K=hello echo $(printenv K)` and refused the empty expansion in `env K=$API_KEY echo $(printenv K)`. Payloads (child processes) keep the post-overlay state, as real shells behave. The exported `envLeakReason` walker follows the same split and now recurses payloads.
+  - The `env` peel walks option clusters and attached values (`-iu`, `-uNAME`, `-v`, `-P`, attached `-Cdir`): iteration 8 added attached `-u` alone, so a cluster stopped the peel at the option string and hid sudo/push/derived-printenv behind it. `env -0 <cmd>` is judged as what it is — an invocation that errors before anything runs.
+
 - Fresh-iteration P0/P1 pass, by family (iteration 8 — fresh-eyes audit of c341489):
   - `env`-wrapper ops are a segment-local overlay in source order: peel records assigns/unsets (including attached `-uNAME`) as one ordered op list, derived-checked against the pre-segment snapshot, visible to the segment and its substitutions, restored afterwards. Iteration 7 recorded them into persistent cross-segment state (all assigns before all unsets), so `env K=hello true` hid an exported credential from a later `printenv K`, `-u`+assign order flipped the verdict, and caller-expansion semantics (`env A=$API_KEY B=$A …`) inverted both ways — all verified against real bash.
   - The Japanese VSTest verb is 失敗 (U+5931 U+6557), distinct from simplified 失败 — iteration 7's alternation duplicated the simplified token and dropped the Japanese one, leaving ja-locale row-growth proofs unattributed. Written as escapes so the two tokens cannot be confused again.

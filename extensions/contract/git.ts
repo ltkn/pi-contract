@@ -584,6 +584,22 @@ export async function readAt(cwd: string, sha: string, rel: string): Promise<str
  * phantom nested venvs through every loop iteration and can name
  * interpreters outside the tree.
  */
+/**
+ * The name a claimed venv is reported/mirrored under: its real-relative
+ * path when the real directory is inside the root (`shared/.venv`, not
+ * whichever alias `alias1 -> shared` the walk happened to reach first),
+ * else the logical path (a symlinked venv pointing outside keeps its
+ * in-tree name). Detection, enumeration, and mirroring must agree on
+ * this name or detection names an interpreter no copy carries — the
+ * first-logical-path alias claims of iteration 8 broke exactly that
+ * when the alias won the claim but the real path was never created in
+ * the copy (dangling recreated symlink, venv mirrored nowhere).
+ */
+function canonicalRel(rootReal: string, logicalRel: string, targetAbs: string): string {
+  const rel = path.relative(rootReal, realPathOrSelf(targetAbs));
+  return rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).join("/") : logicalRel;
+}
+
 function claimWalkDir(seen: Set<string>, dir: string, rootReal: string): boolean {
   const real = realPathOrSelf(dir);
   if (real !== rootReal && !real.startsWith(`${rootReal}${path.sep}`)) return false;
@@ -635,7 +651,7 @@ export function venvRootRels(src: string): string[] {
       if (!isDir) continue;
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       if ((PYTHON_VENV_DIRS as readonly string[]).includes(e.name) && isVenvDir(full)) {
-        out.push(childRel);
+        out.push(canonicalRel(rootReal, childRel, full));
         continue;
       }
       walk(full, childRel, depth + 1);
@@ -772,7 +788,8 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       // its stack's install, exactly like a root one); a same-named
       // source dir without pyvenv.cfg is ordinary code, descended into.
       if ((PYTHON_VENV_DIRS as readonly string[]).includes(entry.name) && isVenvDir(from)) {
-        mirrorVenv(from, path.join(dest, path.relative(src, from)));
+        const logical = path.relative(src, from);
+        mirrorVenv(from, path.join(dest, canonicalRel(rootReal, logical, from)));
         continue;
       }
       if (entry.name === "node_modules") {

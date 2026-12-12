@@ -12,7 +12,7 @@ import { askRunCommand, forgetDecidedCommands } from "../extensions/contract/dia
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, inSiblingCheckout, sandboxCommand, siblingCheckoutRoots, tempRoots } from "../extensions/contract/sandbox.ts";
 import { tryGuardFactory } from "../extensions/contract/try.ts";
-import { commandRisk } from "../extensions/contract/risk.ts";
+import { commandRisk, envLeakReason } from "../extensions/contract/risk.ts";
 import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, linkInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectStacks } from "../extensions/contract/stack.ts";
@@ -3379,4 +3379,66 @@ test("walks refuse symlink loops and ancestor re-entry while still mirroring rea
   assert.equal(fs.existsSync(path.join(dest, "loop", "backend", ".venv", "bin", "python")), false, "no loop phantoms mirrored");
   fs.rmSync(container, { recursive: true, force: true });
   fs.rmSync(dest, { recursive: true, force: true });
+});
+
+test("substitutions judge from the pre-segment environment; payloads from the overlay", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Real bash: the caller-exported K reaches $(printenv K) despite the
+  // segment-local env K=hello — expansions happen in the caller.
+  assert.match(commandRisk("export K=$API_KEY; env K=hello echo $(printenv K)", opts)?.reason ?? "", /credential variable|print the environment/);
+  // And an overlay-only derivation expands empty in the caller: no leak.
+  assert.equal(commandRisk("env K=$API_KEY echo $(printenv K)", opts), undefined);
+  // Payloads are child processes and DO see the overlay (both directions).
+  assert.match(commandRisk("env K=$API_KEY bash -c 'printenv K'", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("export K=$API_KEY; env K=hello bash -c 'printenv K'", opts), undefined);
+  // The exported env-leak walker follows the same split.
+  assert.match(envLeakReason("export K=$API_KEY; env K=hello true; printenv K") ?? "", /print the environment/);
+  assert.match(envLeakReason("env K=$API_KEY bash -c 'printenv K'") ?? "", /print the environment/);
+  assert.equal(envLeakReason("env A=$API_KEY B=$A printenv B"), undefined);
+});
+
+test("the env peel walks option clusters and attached values instead of stopping at them", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  for (const cmd of ["env -iu API_KEY sudo true", "env -iuAPI_KEY sudo true", "env -v K=hello sudo true", "env -C/tmp sudo true", "env -P /bin sudo true", "env -iuAPI_KEY git push"]) {
+    assert.ok(commandRisk(cmd, opts), `${cmd} must judge the command behind the options`);
+  }
+  assert.match(commandRisk("env -v K=$API_KEY printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("env -0 sudo true", opts), undefined, "BSD/GNU env refuse -0 with a command: nothing runs");
+  assert.match(commandRisk("env -0", opts)?.reason ?? "", /print the environment/);
+});
+
+test("aliased venv layouts report and mirror under the canonical real path", async () => {
+  const mkVenv = (root: string): void => {
+    fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, "pyvenv.cfg"), "home = /usr/bin\n");
+    fs.writeFileSync(path.join(root, "bin", "python"), "#!/bin/sh\n");
+    fs.writeFileSync(path.join(root, "bin", "pytest"), "#!/bin/sh\n");
+  };
+  // (a) alias -> shared, venv-only target: the recreated symlink would
+  // dangle unless mirroring lands at the real path.
+  const a = tempRepo();
+  mkVenv(path.join(a, "shared", ".venv"));
+  fs.symlinkSync("shared", path.join(a, "alias1"), "dir");
+  fs.symlinkSync("shared", path.join(a, "alias2"), "dir");
+  fs.writeFileSync(path.join(a, "conftest.py"), "");
+  fs.writeFileSync(path.join(a, ".gitignore"), ".venv\nalias2\n");
+  assert.deepEqual(venvRootRels(a), ["shared/.venv"]);
+  assert.match(detectStacks(a, {}, []).find((s) => s.kind === "python")?.commands.test ?? "", /shared\/.venv\/bin\/python -m pytest/);
+  const destA = fs.mkdtempSync(path.join(os.tmpdir(), "contract-aliasdest-"));
+  await copyWorktree(a, destA, await listedFiles(a), 0, { remap: new Map([[a, destA]]) });
+  assert.ok(fs.existsSync(path.join(destA, "shared", ".venv", "bin", "python")), "mirrored at the real path the symlink resolves to");
+  assert.ok(fs.existsSync(path.join(destA, "alias1", ".venv", "bin", "python")), "reachable through the recreated alias too");
+  // (b) link -> dist with link gitignored: one canonical name for both walks.
+  const b = tempRepo();
+  mkVenv(path.join(b, "dist", ".venv"));
+  fs.symlinkSync("dist", path.join(b, "link"), "dir");
+  fs.writeFileSync(path.join(b, "conftest.py"), "");
+  fs.writeFileSync(path.join(b, ".gitignore"), "link\n.venv\n");
+  fs.writeFileSync(path.join(b, "README.md"), "x\n");
+  assert.deepEqual(venvRootRels(b), ["dist/.venv"]);
+  assert.match(detectStacks(b, {}, []).find((s) => s.kind === "python")?.commands.test ?? "", /dist\/.venv\/bin\/python -m pytest/);
+  const destB = fs.mkdtempSync(path.join(os.tmpdir(), "contract-aliasdest-"));
+  await copyWorktree(b, destB, await listedFiles(b), 0, { remap: new Map([[b, destB]]) });
+  assert.ok(fs.existsSync(path.join(destB, "dist", ".venv", "bin", "python")), "detection and mirroring name the same path");
+  for (const d of [a, b, destA, destB]) fs.rmSync(d, { recursive: true, force: true });
 });

@@ -409,6 +409,8 @@ interface Peeled {
    * a later `printenv K`; applied-before-unsets flipped `-u` + assign).
    */
   envOps?: Array<{ set: string } | { unset: string }>;
+  /** The invocation cannot run at all (`env -0 <cmd>` errors before anything executes) — nothing behind it is judged because nothing runs. */
+  invalid?: boolean;
 }
 
 const VALUE_OPTS = new Set(["-u", "-g", "-h", "-p", "-C", "-T", "-n", "-c", "-k", "-s", "-E", "-w", "-I", "-j", "-a", "-d", "-L", "-m", "-t", "-P", "--user", "--group", "--host", "--prompt", "--signal", "--kill-after"]);
@@ -426,6 +428,7 @@ function peelVerb(rawWords: string[]): Peeled {
   let elevation = false;
   let chdir = false;
   let envOps: Array<{ set: string } | { unset: string }> = [];
+  let envInvalid = false;
   while (i < words.length && ASSIGNMENT.test(words[i])) i++;
   for (let guard = 0; guard < 24; guard++) {
     const w = words[i];
@@ -448,12 +451,16 @@ function peelVerb(rawWords: string[]): Peeled {
       case "env": {
         let j = i + 1;
         let spliced = false;
+        let sawZero = false;
         while (j < words.length) {
           const a = words[j];
           if (ASSIGNMENT.test(a)) {
             envOps.push({ set: a });
             j++;
-          } else if (a === "-i" || a === "-0" || a === "--ignore-environment" || a === "--") {
+          } else if (a === "-i" || a === "--ignore-environment" || a === "--") {
+            j++;
+          } else if (a === "-0") {
+            sawZero = true;
             j++;
           } else if (a.startsWith("-u") && a.length > 2 && !a.startsWith("--")) {
             // Attached `-uNAME`: exact-match only left the verb at `-uK`
@@ -467,16 +474,64 @@ function peelVerb(rawWords: string[]): Peeled {
           } else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
             chdir = true;
             j = skipValue(words, j, a.includes("="));
+          } else if (a.startsWith("-C") && a.length > 2) {
+            chdir = true;
+            j++;
+          } else if (a.startsWith("-P") && a.length > 2) {
+            j++;
           } else if (a === "-S" || a === "--split-string") {
             const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
             words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
             spliced = true;
             break;
+          } else if (a.length > 1 && a[0] === "-" && a[1] !== "-" && /[a-zA-Z]/.test(a[1])) {
+            // Short-option cluster (`-iu`, `-v`, `-P`): walk the chars;
+            // u/C/P consume the rest of the cluster or the next word,
+            // S splices like the standalone form. Stopping at the
+            // cluster made the option string the judged verb and hid
+            // everything behind it (sudo, a push, a derived printenv).
+            let consumedNext = false;
+            for (let k = 1; k < a.length; k++) {
+              const ch = a[k];
+              if (ch === "0") {
+                sawZero = true;
+              } else if (ch === "i" || ch === "v") {
+                // flag chars: no argument
+              } else if (ch === "u") {
+                const rest = a.slice(k + 1);
+                if (rest) envOps.push({ unset: rest });
+                else {
+                  const n = words[j + 1];
+                  if (n) envOps.push({ unset: n });
+                  consumedNext = true;
+                }
+                break;
+              } else if (ch === "C") {
+                chdir = true;
+                if (k === a.length - 1) consumedNext = true;
+                break;
+              } else if (ch === "P") {
+                if (k === a.length - 1) consumedNext = true;
+                break;
+              } else if (ch === "S") {
+                const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
+                words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
+                spliced = true;
+                break;
+              } else {
+                break;
+              }
+            }
+            if (spliced) break;
+            j += consumedNext ? 2 : 1;
           } else {
             break;
           }
         }
         if (spliced) continue;
+        // BSD/GNU env refuse `-0` with a command: nothing runs, so
+        // nothing behind it is judged (and no false ask for the error).
+        if (sawZero) envInvalid = j < words.length;
         if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false, envOps };
         i = j;
         continue;
@@ -597,6 +652,7 @@ function peelVerb(rawWords: string[]): Peeled {
     chdir,
     unreadableVerb: i < words.length && /[$`]/.test(verbWord),
     envOps,
+    invalid: envInvalid,
   };
 }
 
@@ -805,19 +861,47 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
   return undefined;
 }
 
-/** Would this segment print the environment? Exported for tests/callers that judge one command string. */
+/**
+ * Would this command print the environment? Exported for tests/callers
+ * that judge one command string. Same expansion model as the main
+ * judge: substitutions judge from the pre-segment snapshot, payloads
+ * from the post-overlay state, overlays restored after the segment.
+ */
 export function envLeakReason(command: string): string | undefined {
   const state: JudgeState = { dirKnown: true, env: new Map() };
+  const restoreOverlay = (): void => {
+    const prior = state.envRestore?.pop();
+    if (!prior) return;
+    for (const [name, value] of prior) {
+      if (value === undefined) state.env.delete(name);
+      else state.env.set(name, value);
+    }
+  };
   const walk = (segs: Segment[]): string | undefined => {
     for (const seg of segs) {
       const peeled = peelVerb(seg.words);
+      const preEnv = new Map(state.env);
       trackAssignments(seg, peeled, state);
-      const leak = envLeakForSegment(seg, peeled, state);
-      if (leak) return leak;
+      if (!peeled.invalid) {
+        const leak = envLeakForSegment(seg, peeled, state);
+        if (leak) return leak;
+      }
+      const postEnv = state.env;
+      state.env = preEnv;
       for (const sub of seg.subs) {
+        state.env = new Map(preEnv);
         const found = walk(sub);
         if (found) return found;
       }
+      state.env = postEnv;
+      const payload = SHELL_VERBS.has(peeled.verb) ? shellPayload(peeled) : undefined;
+      if (payload) {
+        state.env = new Map(postEnv);
+        const found = walk(parseSegments(payload));
+        if (found) return found;
+        state.env = postEnv;
+      }
+      restoreOverlay();
     }
     return undefined;
   };
@@ -1138,8 +1222,24 @@ function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext)
   return MUTATING_GIT_SUBS.has(sub) ? gitState(`git ${sub}`) : undefined;
 }
 
+/**
+ * The payload of a `bash -c '<payload>'` segment: the word after a
+ * `-c`-carrying flag cluster (`-c`, `-lc`, `-cl`), or attached to it.
+ * One extraction for the main judge and the env-leak walker alike.
+ */
+function shellPayload(peeled: Peeled): string | undefined {
+  for (let i = 0; i < peeled.args.length; i++) {
+    const a = peeled.args[i];
+    if (/^-[a-z]*c$/.test(a)) return peeled.args[i + 1];
+    const attached = /^-([a-z]*c)(.+)$/.exec(a);
+    if (attached && !/^-[a-z]*$/.test(attached[2])) return attached[2];
+  }
+  return undefined;
+}
+
 function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: JudgeContext): Risk | undefined {
   trackAssignments(seg, peeled, state);
+  if (peeled.invalid) return undefined;
   if (peeled.unreadableVerb) {
     return { reason: `runs a command named by a variable or substitution (${peeled.verbWord}), whose identity cannot be read from the text` };
   }
@@ -1166,21 +1266,8 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
     // `bash -c '<payload>'` is a whole second command line in one word:
     // judge it with the same judge (recursion, not new spellings), or
     // every non-write class — sudo, push, env printing, `curl | sh` —
-    // sails through a wrapper word. The payload is the word after a
-    // `-c`-carrying flag cluster (`-c`, `-lc`, `-cl`), or attached to it.
-    let payload: string | undefined;
-    for (let i = 0; i < peeled.args.length; i++) {
-      const a = peeled.args[i];
-      if (/^-[a-z]*c$/.test(a)) {
-        payload = peeled.args[i + 1];
-        break;
-      }
-      const attached = /^-([a-z]*c)(.+)$/.exec(a);
-      if (attached && !/^-[a-z]*$/.test(attached[2])) {
-        payload = attached[2];
-        break;
-      }
-    }
+    // sails through a wrapper word.
+    const payload = shellPayload(peeled);
     if (payload) {
       const inner = judgeList(parseSegments(payload), { dirKnown: true, env: new Map(state.env) }, ctx);
       if (inner) return inner;
@@ -1235,11 +1322,16 @@ function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext)
     if (prevPipe && (prevVerb === "curl" || prevVerb === "wget") && SHELL_VERBS.has(peeled.verb)) {
       risks.push({ reason: "pipes a downloaded script into a shell" });
     }
+    const preEnv = new Map(state.env);
     const risk = judgeSegment(seg, peeled, state, ctx);
     if (risk) risks.push(risk);
     if (peeled.chdir || ["cd", "pushd", "popd"].includes(peeled.verb)) state.dirKnown = false;
+    // Substitutions expand in the caller — before this segment's
+    // leading assignments and env overlay apply — so they judge from
+    // the pre-segment snapshot. (Payloads are different: child
+    // processes that DO see the overlay, judged inside judgeSegment.)
     for (const sub of seg.subs) {
-      risks.push(...collectRisks(sub, { dirKnown: true, env: new Map(state.env) }, ctx));
+      risks.push(...collectRisks(sub, { dirKnown: true, env: new Map(preEnv) }, ctx));
     }
     // The segment's env overlay ends here: later segments see the
     // shell state as it was before this segment's `env` wrapper ran.
