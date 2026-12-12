@@ -400,6 +400,10 @@ interface Peeled {
   elevation: boolean;
   chdir: boolean;
   unreadableVerb: boolean;
+  /** `env NAME=value` assignments the peel consumed — tracked like leading assignments, or `env K=$API_KEY printenv K` launders a derived credential past every env-print check. */
+  envAssignments?: string[];
+  /** `env -u NAME` unsets the peel consumed. */
+  envUnsets?: string[];
 }
 
 const VALUE_OPTS = new Set(["-u", "-g", "-h", "-p", "-C", "-T", "-n", "-c", "-k", "-s", "-E", "-w", "-I", "-j", "-a", "-d", "-L", "-m", "-t", "-P", "--user", "--group", "--host", "--prompt", "--signal", "--kill-after"]);
@@ -416,6 +420,8 @@ function peelVerb(rawWords: string[]): Peeled {
   let i = 0;
   let elevation = false;
   let chdir = false;
+  let envAssignments: string[] = [];
+  let envUnsets: string[] = [];
   while (i < words.length && ASSIGNMENT.test(words[i])) i++;
   for (let guard = 0; guard < 24; guard++) {
     const w = words[i];
@@ -441,10 +447,13 @@ function peelVerb(rawWords: string[]): Peeled {
         while (j < words.length) {
           const a = words[j];
           if (ASSIGNMENT.test(a)) {
+            envAssignments.push(a);
             j++;
           } else if (a === "-i" || a === "-0" || a === "--ignore-environment" || a === "--") {
             j++;
           } else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
+            const unsetName = a.startsWith("--unset=") ? a.slice("--unset=".length) : words[j + 1];
+            if (unsetName) envUnsets.push(unsetName);
             j = skipValue(words, j, a.includes("="));
           } else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
             chdir = true;
@@ -459,7 +468,7 @@ function peelVerb(rawWords: string[]): Peeled {
           }
         }
         if (spliced) continue;
-        if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false };
+        if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false, envAssignments, envUnsets };
         i = j;
         continue;
       }
@@ -578,6 +587,8 @@ function peelVerb(rawWords: string[]): Peeled {
     elevation,
     chdir,
     unreadableVerb: i < words.length && /[$`]/.test(verbWord),
+    envAssignments,
+    envUnsets,
   };
 }
 
@@ -682,6 +693,11 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
   if (["export", "declare", "local", "readonly", "typeset"].includes(peeled.verb)) {
     for (const a of peeled.args) record(a);
   }
+  // `env K=$API_KEY <cmd>` assignments the peel consumed are assignments
+  // all the same: without recording them, `env K=$API_KEY printenv K`
+  // (and echo, bash -c payloads) laundered the derived credential.
+  for (const w of peeled.envAssignments ?? []) record(w);
+  for (const n of peeled.envUnsets ?? []) state.env.delete(n);
 }
 
 /**

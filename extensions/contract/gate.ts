@@ -611,11 +611,20 @@ function countSwiftCases(src: string): number {
   }
   // `@Test(arguments: [..])` executes per literal row; the Java counter
   // counted the declaration once, so add the remaining rows (a `zip(...)`
-  // or range form stays 1 — its rows are not literal in the text).
-  for (const m of src.matchAll(/@Test\b[^(]*\([^)]*?arguments\s*:\s*\[/g)) {
-    if (m[0].includes(".disabled")) continue;
-    const open = m.index + m[0].length - 1;
-    const rows = topLevelParts(src.slice(open + 1, balancedEnd(src, open) - 1)).length;
+  // or range form stays 1 — its rows are not literal in the text). The
+  // attribute span is balanced-scanned: a trait before `arguments:`
+  // (`@Test(.tags(.critical), arguments: [...])`) contains its own
+  // parens, and a [^)]* span stops at the first one.
+  for (const m of src.matchAll(/@Test\b/g)) {
+    const open = src.indexOf("(", m.index);
+    if (open < 0 || open - m.index > 40) continue;
+    const attrEnd = balancedEnd(src, open);
+    const attr = src.slice(m.index, attrEnd);
+    if (attr.includes(".disabled")) continue;
+    const am = /arguments\s*:\s*\[/.exec(attr);
+    if (!am) continue;
+    const bracket = m.index + am.index + am[0].length - 1;
+    const rows = topLevelParts(src.slice(bracket + 1, balancedEnd(src, bracket) - 1)).length;
     if (rows > 1) total += rows - 1;
   }
   return total;
@@ -1034,10 +1043,14 @@ export function failingTests(output: string): FailingTest[] {
     // the identity so row growth is fresh, stripped for declared-match.
     // The duration bracket is content-free (`[< 1 ms]` for fast rows —
     // a `[\d.]+` requirement made row proofs timing-flaky) and the verb
-    // is the runner's localized failure word (Échoué on a French
-    // machine — verified with real dotnet test output).
-    if ((m = /^\s*(?:Failed|Échoué|Fehlgeschlagen|Non ?riuscito|Falhou|失敗|失败|실패)\s+([A-Za-z_][\w.]*(\([^)]*\))?)\s+\[[^\]]*\]\s*$/.exec(line))) {
-      add(m[1], currentFile);
+    // is the runner's localized per-test failure word (captured from
+    // real dotnet test output per locale: Fehler, Con error,
+    // Non superato, Com falha — not the summary words guessed first).
+    // Arguments anchor to the trailing duration bracket, never the
+    // first `)`: a string argument containing `)` (`s: "a)b"`) and
+    // MSTest's space before args (`StrArg ("plain")`) both parse.
+    if ((m = /^\s*(?:Failed|Échoué|Fehler|Con error|Non superato|Com falha|失败|失败|실패)\s+([A-Za-z_][\w.]*.*)\s+\[[^\]]*\]\s*$/.exec(line))) {
+      add(m[1].trim(), currentFile);
       continue;
     }
   }
@@ -1072,6 +1085,19 @@ export function declaredTestNames(text: string): Set<string> {
   // rows between attribute and method), whose methods the @-grab above
   // cannot see — without this, attribution fell back to filename stems.
   grab(/\[(?:Fact|Theory)\b[^\]]*\][\s\S]{0,300}?(?:void|Task|[\w<>[\],]+)\s+(\w+)\s*\([^)]*\)\s*(?:\{|=>)/g, 1);
+  // Swift Testing declarations by balanced scan: the regex grabs'
+  // [^)]* stops at the first inner paren — tuple-typed parameters
+  // (`pair: (Int, Int)`), closures, and default-call arguments all
+  // truncate there and the test was never declared at all.
+  for (const m of src.matchAll(/@Test\b/g)) {
+    const open = src.indexOf("(", m.index);
+    const funcAt = src.indexOf("func", m.index);
+    // Attribute parens only when they precede `func`; a bare `@Test`
+    // followed by `func name(...)` must not balance-skip the signature.
+    const from = open >= 0 && open - m.index <= 40 && (funcAt < 0 || open < funcAt) ? balancedEnd(src, open) : m.index + 5;
+    const fm = /\bfunc\s+(\w+)\s*\(/.exec(src.slice(from, from + 300));
+    if (fm) names.add(fm[1]);
+  }
   return names;
 }
 
@@ -1099,7 +1125,7 @@ export function failingForFile(
   // (in failBeforeVerdict), so row growth in an existing declaration proves.
   const declaredMatch = (f: FailingTest): boolean => {
     const leaf = failingKey(f.id);
-    const variants = [f.id, leaf, leaf.replace(/\[\d+\]$/, ""), leaf.replace(/\(.*$/, ""), f.id.split("/")[0] ?? ""];
+    const variants = [f.id, leaf, leaf.replace(/\[\d+\]$/, ""), leaf.replace(/\s*\(.*$/, ""), f.id.split("/")[0] ?? ""];
     return variants.some((v) => declaredNames.has(v));
   };
   return failures.filter((f) => {
@@ -2255,7 +2281,7 @@ async function runGateInner(
   // Fail-closed on missing execution evidence: a contract with behaviours
   // is not proved by a suite that never ran (undetected stack, a workspace
   // command that matched no package, tests disabled by config).
-  if (behaviours > 0 && !anyTestsRan && !testsBlocked) {
+  if (behaviours > 0 && !anyTestsRan && !testsBlocked && !signal?.aborted) {
     failures.push("unproven: no test command executed in any repository — Contract could not prove the behaviours without running tests (configure commands.test, or fix stack detection for this project)");
   }
   if (behaviours > 0 && totalTestCases < behaviours) {

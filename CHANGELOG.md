@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fresh-iteration P0/P1 pass, by family (iteration 7 — fresh-eyes audit of 18031fa):
+  - Walks stat-follow directory entries: a symlinked `.venv` (shared/worktree layouts) is enumerated, detected, and mirrored per-entry like a real one at root and nested — iteration 6's Dirent-based walk silently dropped it (detection named an interpreter no copy carried, exit 127 every attempt; a regression of the root loop it replaced, which followed links). One Dirent-blindness, three walks (enumeration, mirroring, detection) now agree.
+  - VSTest verbs are the runner's real per-test words per locale (Fehler, Con error, Non superato, Com falha — captured from dotnet test, replacing the summary words guessed in iteration 6), and arguments anchor to the trailing duration bracket: string args containing `)` and MSTest's space-before-args both parse.
+  - Swift declaration scanning is balanced-paren throughout: tuple-typed, closure-typed, and default-call parameters declare their tests (the `[^)]*` spans stopped at the first inner paren), and `@Test(.tags(...), arguments: [...])` rows count — trait-before-arguments rows were invisible to counting and weakening.
+  - `env`-wrapper assignments are tracked like leading ones: `env K=$API_KEY printenv K` (and echo / `bash -c` forms) judge as the credential dump they are, instead of laundering the derived value through the peel. A pre-aborted gate also no longer emits "no test command executed" beside "gate aborted".
+
 - Fresh-iteration P0/P1 pass, by family (iteration 6 — fresh-eyes audit of f3ef319):
   - Aggregation never re-flattens: `judgeList` flattens nested verdicts' `reasons[]` when combining, so a `bash -c` payload's hard tail (`sudo`, a push) survives into the dialog conjunction and ct_try's all-swift pass — nesting a command in `bash -c` no longer hides its segments behind the first segment's headline (iteration 5's conjunction was defeated exactly there).
   - Detection and copying share one venv enumeration (`venvRootRels` in git.ts, `pyvenv.cfg`-marked, any depth): nested venvs mirror per-entry into gate/ct_try copies like root ones, and interpreter selection requires the same marker — a detected interpreter always exists in the copy (iteration 5 named `backend/.venv/bin/python` that no copy carried, failing every gate attempt on that layout with exit 127).

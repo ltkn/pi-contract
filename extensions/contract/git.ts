@@ -599,8 +599,18 @@ export function venvRootRels(src: string): string[] {
       return;
     }
     for (const e of entries) {
-      if (!e.isDirectory() || skip.has(e.name)) continue;
+      if (skip.has(e.name)) continue;
       const full = path.join(dir, e.name);
+      // Stat-follow: a symlinked venv (shared/worktree layouts) is a
+      // Dirent non-directory, and detection names its interpreter —
+      // the enumeration must agree or the copy never carries it.
+      let isDir = false;
+      try {
+        isDir = fs.statSync(full).isDirectory();
+      } catch {
+        continue;
+      }
+      if (!isDir) continue;
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       if ((PYTHON_VENV_DIRS as readonly string[]).includes(e.name) && isVenvDir(full)) {
         out.push(childRel);
@@ -723,8 +733,17 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       return;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
       const from = path.join(dir, entry.name);
+      // Stat-follow directory entries: Dirent.isDirectory() is false
+      // for a symlinked dir, which silently dropped symlinked venvs
+      // (and node_modules) that detection happily names.
+      let entryIsDir = false;
+      try {
+        entryIsDir = fs.statSync(from).isDirectory();
+      } catch {
+        continue;
+      }
+      if (!entryIsDir) continue;
       // Venvs mirror per entry at any depth (a nested backend/.venv is
       // its stack's install, exactly like a root one); a same-named
       // source dir without pyvenv.cfg is ordinary code, descended into.

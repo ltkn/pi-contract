@@ -3203,3 +3203,102 @@ test("printenv of an assignment-derived credential is still an env dump", () => 
   assert.match(commandRisk("bash -c 'K=$API_KEY; printenv K'", opts)?.reason ?? "", /print the environment/);
   assert.equal(commandRisk("K=hello; printenv K", opts), undefined, "an ordinary derived value prints fine");
 });
+
+test("env-wrapper assignments do not launder a derived credential", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.match(commandRisk("env K=$API_KEY printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("env K=$API_KEY echo $K", opts)?.reason ?? "", /credential variable/);
+  assert.match(commandRisk("env K=$API_KEY bash -c 'printenv K'", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("env K=hello printenv K", opts), undefined);
+  assert.equal(commandRisk("env -u K printenv PATH", opts), undefined);
+});
+
+test("symlinked venvs are enumerated, detected, and mirrored like real ones", () => {
+  const ext = fs.mkdtempSync(path.join(os.tmpdir(), "contract-extvenv-"));
+  const realVenv = path.join(ext, "real-venv");
+  fs.mkdirSync(path.join(realVenv, "bin"), { recursive: true });
+  fs.mkdirSync(path.join(realVenv, "lib", "python3.12", "site-packages"), { recursive: true });
+  fs.writeFileSync(path.join(realVenv, "pyvenv.cfg"), "home = /usr/bin\n");
+  fs.writeFileSync(path.join(realVenv, "bin", "python"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(realVenv, "bin", "pytest"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(realVenv, "lib", "python3.12", "site-packages", "foo.py"), "VALUE = 1\n");
+  for (const layout of [".venv", "backend/.venv"]) {
+    const src = tempRepo();
+    fs.mkdirSync(path.join(src, path.dirname(layout)), { recursive: true });
+    fs.symlinkSync(realVenv, path.join(src, layout), "dir");
+    fs.mkdirSync(path.join(src, "backend", "tests"), { recursive: true });
+    fs.writeFileSync(path.join(src, "backend", "tests", "conftest.py"), "");
+    fs.writeFileSync(path.join(src, "backend", "test_app.py"), "def test_app():\n    assert True\n");
+    assert.deepEqual(venvRootRels(src), [layout], layout);
+    const stacks = detectStacks(src, {}, []);
+    assert.match(stacks.find((s) => s.kind === "python")?.commands.test ?? "", new RegExp(`${layout.replace(".", "\\.")}/bin/python -m pytest`), layout);
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-linkdest-"));
+    linkInstalls(src, dest);
+    assert.ok(fs.existsSync(path.join(dest, layout, "bin", "python")), `${layout}: interpreter exists in the copy`);
+    assert.ok(fs.existsSync(path.join(dest, layout, "lib", "python3.12", "site-packages", "foo.py")), `${layout}: site-packages mirrored`);
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dest, { recursive: true, force: true });
+  }
+  fs.rmSync(ext, { recursive: true, force: true });
+});
+
+test("VSTest verbs are the runner's real per-locale words, and args anchor to the duration bracket", () => {
+  // Captured per-test verbs (de/es/it/pt-BR) — not the summary words.
+  assert.deepEqual(failingTests("  Fehler CalcProbe.UnitTest1.ParamAdds(a: 1, b: 2) [< 1 ms]\n").map((f) => f.id), ["CalcProbe.UnitTest1.ParamAdds(a: 1, b: 2)"]);
+  assert.deepEqual(failingTests("  Con error CalcProbe.UnitTest1.Adds [3 ms]\n").map((f) => f.id), ["CalcProbe.UnitTest1.Adds"]);
+  assert.deepEqual(failingTests("  Non superato CalcProbe.UnitTest1.Adds [3 ms]\n").map((f) => f.id), ["CalcProbe.UnitTest1.Adds"]);
+  assert.deepEqual(failingTests("  Com falha CalcProbe.UnitTest1.Adds [3 ms]\n").map((f) => f.id), ["CalcProbe.UnitTest1.Adds"]);
+  // A string argument containing `)` and MSTest's space before args.
+  assert.deepEqual(failingTests('  Failed CalcProbe.UnitTest1.StrArg(s: "a)b") [2 ms]\n').map((f) => f.id), ['CalcProbe.UnitTest1.StrArg(s: "a)b")']);
+  const fr = failingTests('  Échoué CalcProbe.UnitTest1.StrArg ("plain") [3 ms]\n');
+  assert.equal(failingForFile(fr, "CalcProbe.cs", new Set(["StrArg"])).length, 1);
+  // A German theory row proves by row identity (same shape as the en control).
+  assert.equal(
+    failBeforeVerdict({
+      rel: "CalcProbe.cs",
+      declaredNames: new Set(["ParamAdds"]),
+      baseDeclaredNames: new Set(["ParamAdds"]),
+      addedFiles: [],
+      changedFiles: ["CalcProbe.cs"],
+      run: { exitCode: 1, output: "  Fehler CalcProbe.UnitTest1.ParamAdds(a: 1, b: 2) [< 1 ms]\n" },
+      baseline: { exitCode: 1, output: "  Fehler CalcProbe.UnitTest1.ParamAdds(a: 3, b: 4) [< 1 ms]\n" },
+    }).proved,
+    true,
+  );
+});
+
+test("Swift declarations survive tuple, closure, and trait-before-arguments shapes", () => {
+  const src = [
+    "@Test func tupleAdds(pair: (Int, Int)) { #expect(pair.0 + pair.1 > 0) }",
+    "@Test(.tags(.critical), arguments: [10, 20]) func taggedArgs(x: Int) { #expect(x > 0) }",
+    "@Test(arguments: [1, 2]) func closureAdds(f: () -> Int) { #expect(f() > 0) }",
+  ].join("\n");
+  const declared = declaredTestNames(src);
+  for (const name of ["tupleAdds", "taggedArgs", "closureAdds"]) assert.ok(declared.has(name), name);
+  assert.equal(countTestCases(src), 5, "1 plain + 2 tagged + 2 closure rows");
+  const tupleOut = failingTests("✘ Test tupleAdds(pair:) recorded an issue at CalcTests.swift:1:1: Expectation failed\n");
+  assert.equal(failingForFile(tupleOut, "Tests/CalcTests.swift", declared).length, 1);
+});
+
+test("a pre-aborted gate narrates the abort, not missing detection", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const controller = new AbortController();
+  controller.abort();
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"], signal: controller.signal });
+  assert.ok(gate.failures.some((f) => f.includes("gate aborted")), gate.failures.join("\n"));
+  assert.ok(!gate.failures.some((f) => f.includes("no test command executed")), gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
