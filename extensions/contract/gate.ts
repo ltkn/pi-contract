@@ -9,7 +9,10 @@
  * fixing implementation code alone never re-pays for the base build). A base
  * run that cannot even load the tests — because they import a file this
  * change adds — proves nothing and fails the gate like a pass on the base.
- * Exit codes and failure text are the evidence — never the builder's word.
+ * Proof is a delta of failing test identities against a baseline run without
+ * the test: a non-zero exit alone, a compile death, or a failure already
+ * present at baseline proves nothing (`failBeforeVerdict`). Exit codes and
+ * failure text are the evidence — never the builder's word.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -28,6 +31,7 @@ import {
   materialiseSubmodulesAt,
   readAt,
   runShell,
+  type ShellResult,
   worktreeBytes,
 } from "./git.ts";
 import { sandboxCommand, shellQuote } from "./sandbox.ts";
@@ -251,6 +255,16 @@ export function loadFailureFile(output: string, addedFiles: readonly string[], c
       }
     }
   }
+  // Python attribute access on an existing module (`calc.new_func()`): the
+  // test never reached an assertion — the attribute does not exist on the base.
+  const noAttribute = /module '([^']+)' has no attribute/i.exec(output);
+  if (noAttribute) {
+    const leaf = noAttribute[1].split(".").pop();
+    for (const rel of changedFiles) {
+      const base = rel.split("/").pop() ?? rel;
+      if (base.replace(/\.[^./]+$/, "") === leaf) return rel;
+    }
+  }
   if (/ENOENT|no such file or directory/i.test(output)) {
     for (const rel of addedFiles) {
       if (output.includes(rel)) return rel;
@@ -259,11 +273,282 @@ export function loadFailureFile(output: string, addedFiles: readonly string[], c
   return undefined;
 }
 
-/** Whether runner output names this file (path, basename or stem) — the attribution signal when the base suite is already red. Pure. */
-export function mentionsFile(output: string, rel: string): boolean {
+const ANSI_ESCAPE = /\x1b\[[0-9;]*m/g;
+
+/**
+ * A run that died compiling or loading rather than failing an assertion, in
+ * the spellings of the runners Contract detects: Rust `error[E…]:`, Go
+ * `undefined:`, javac/Maven `cannot find symbol`, Python missing
+ * attribute/name. Any of these in a fail-before run means no test executed —
+ * the run proves nothing however it exited. Pure.
+ */
+const COMPILE_FAILURE =
+  /^\s*error(?:\[E\d+\])?:|could not compile|COMPILATION ERROR|cannot find symbol|package [\w./-]+ does not exist|no required module provides package|\bundefined: [A-Za-z_]|has no attribute|is not defined|not found in this scope/im;
+
+export function compileFailure(output: string): boolean {
+  return COMPILE_FAILURE.test(output.replace(ANSI_ESCAPE, ""));
+}
+
+/** One failing test identity parsed from runner output. Pure. */
+export interface FailingTest {
+  /** Test name as the runner printed it (`adds`, `TestAdds`, `tests::adds`, `AddTest.adds`, `test_calc.py::test_adds` …). */
+  id: string;
+  /** File the output itself attributed the failure to, when it named one. */
+  file?: string;
+}
+
+/** The leaf name a baseline delta compares: `path::test_x` → `test_x`, `Class.method` → `method`, `mod::test` → `test`. */
+function failingKey(id: string): string {
+  const leaf = id.split("::").pop() ?? id;
+  return leaf.includes(".") ? (leaf.split(".").pop() ?? leaf) : leaf;
+}
+
+function cleanTestName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s*\([\d.]+\s*(?:ms|s|sec|seconds?)\)\s*$/, "")
+    .replace(/\s+[\d.]+\s*(?:ms|s|sec|seconds?)$/, "")
+    .replace(/:$/, "")
+    .trim();
+}
+
+function looksLikePath(s: string): boolean {
+  return !/\s/.test(s) && s.includes("/") && /\.[a-zA-Z]+(?::\d+)*$/.test(s.replace(/:\d+:\d+$/, ""));
+}
+
+function outputFile(p: string): string {
+  return p
+    .trim()
+    .replace(/^\.\//, "")
+    .replace(/:\d+:\d+$/, "")
+    .replace(/:\d+$/, "");
+}
+
+/**
+ * The failing test identities in one runner's output — the structured
+ * failure lines of the runners Contract detects (Node spec/TAP, Jest,
+ * Vitest, pytest, Cargo, Go, Maven Surefire, Gradle, Mocha), never a
+ * substring coincidence: a PASS line or an unrelated failure that merely
+ * mentions a filename yields no identity for that file. A failure naming
+ * only a file (a suite that died loading) yields none either — no named
+ * test ran. Pure.
+ */
+export function failingTests(output: string): FailingTest[] {
+  const byKey = new Map<string, FailingTest>();
+  const add = (rawId: string, file?: string) => {
+    const id = cleanTestName(rawId);
+    if (!id || looksLikePath(id) || id.toLowerCase() === "failing tests") return;
+    const cleanFile = file ? outputFile(file) : undefined;
+    const key = `${cleanFile ?? ""}\0${failingKey(id)}`;
+    if (!byKey.has(key)) byKey.set(key, cleanFile ? { id, file: cleanFile } : { id });
+  };
+  let currentFile: string | undefined;
+  let tapFile: string | undefined;
+  let cargoFailures = false;
+  for (const line of output.replace(ANSI_ESCAPE, "").split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    let m: RegExpExecArray | null;
+    // Cargo's section header names the integration-test binary's source file.
+    if ((m = /^Running\s+(\S+\.rs)\b/.exec(t))) {
+      currentFile = m[1];
+      cargoFailures = false;
+      continue;
+    }
+    // Jest/Vitest suite headings: failures beneath inherit the file.
+    if ((m = /^(FAIL|PASS)\s+(\S+)(?:\s+>\s+(.+))?$/.exec(t))) {
+      currentFile = m[2];
+      if (m[1] === "FAIL" && m[3]) add(m[3], currentFile);
+      continue;
+    }
+    if ((m = /^●\s+(.+)$/.exec(t))) {
+      if (!m[1].startsWith("Console")) add(m[1], currentFile);
+      continue;
+    }
+    if ((m = /^[×✗✖]\s+(\S+)\s+>\s+(.+)$/.exec(t))) {
+      add(m[2], m[1]);
+      continue;
+    }
+    // Node's spec reporter locates each failing test before printing it.
+    if ((m = /^test at\s+(.+?):\d+:\d+$/.exec(t))) {
+      currentFile = m[1];
+      continue;
+    }
+    // TAP (node --test on older Node): the file is the outer subtest.
+    if ((m = /^# Subtest:\s+(.+)$/.exec(t))) {
+      const indent = line.length - line.trimStart().length;
+      if (indent === 0) tapFile = looksLikePath(m[1].trim()) ? m[1].trim() : undefined;
+      continue;
+    }
+    if ((m = /^\s*not ok\s+\d+\s+-\s+(.+)$/.exec(line))) {
+      add(m[1], tapFile ?? currentFile);
+      continue;
+    }
+    // pytest's short summary: `FAILED <nodeid> - <reason>`.
+    if ((m = /^FAILED\s+(\S+)\s+-/.exec(t))) {
+      add(m[1], m[1].split("::")[0]);
+      continue;
+    }
+    // Go, and verbose/quiet Cargo.
+    if ((m = /^--- FAIL:\s+(\S+)/.exec(t))) {
+      add(m[1]);
+      continue;
+    }
+    if ((m = /^test\s+(\S+)\s+\.\.\.\s+FAILED$/.exec(t))) {
+      add(m[1], currentFile);
+      continue;
+    }
+    if ((m = /^([\w:]+)\s+--- FAILED$/.exec(t))) {
+      add(m[1], currentFile);
+      continue;
+    }
+    if (t === "failures:") {
+      cargoFailures = true;
+      continue;
+    }
+    if (cargoFailures) {
+      if (/^----\s/.test(t) || /^test result:/.test(t)) cargoFailures = false;
+      else if (/^[\w:]+$/.test(t)) add(t, currentFile);
+      continue;
+    }
+    // Maven Surefire: `[ERROR] method(Class) … <<< FAILURE!`
+    if ((m = /^\[ERROR\]\s+(\w+)\(([\w.$]+)\)\s.*<<< (?:FAILURE|ERROR)/.exec(t))) {
+      add(`${m[2]}.${m[1]}`);
+      continue;
+    }
+    // Gradle: `Class > method FAILED`
+    if ((m = /^([\w.$]+)\s+>\s+(.+?)\s+FAILED$/.exec(t))) {
+      add(`${m[1]}.${m[2]}`);
+      continue;
+    }
+    // Node spec / Vitest failure glyphs.
+    if ((m = /^[✖×✗]\s+(.+)$/.exec(t))) {
+      add(m[1], tapFile ?? currentFile);
+      continue;
+    }
+    // Mocha's numbered failure list.
+    if ((m = /^ {2}\d+\)\s+(.+)$/.exec(line))) {
+      add(m[1], currentFile);
+      continue;
+    }
+  }
+  return [...byKey.values()];
+}
+
+/** Test names a test file declares, across the stacks Contract detects — the names its failures can be attributed by. Pure. */
+export function declaredTestNames(text: string): Set<string> {
+  const names = new Set<string>();
+  const src = stripComments(text);
+  const grab = (pattern: RegExp, group: number, from: string = src) => {
+    for (const m of from.matchAll(pattern)) {
+      const n = m[group]?.trim();
+      if (n) names.add(n);
+    }
+  };
+  grab(/\b(?:test|it|specify)\s*(?:\.\s*\w+\s*|\([^)]*\)\s*)*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g, 2);
+  grab(/\bdef\s+(test_\w+)\s*\(/g, 1);
+  grab(/\bfunc\s+(Test\w+)\s*\(/g, 1);
+  // Rust attributes start with `#`, which comment-stripping would eat; strip
+  // only `//` whole-line comments for this pattern's source.
+  const rustSrc = text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, "");
+  grab(/#\s*\[\s*(?:[\w:]+\s*::\s*)?\w*test\w*\s*\][\s\S]{0,240}?(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(/g, 1, rustSrc);
+  grab(/@(?:Test|ParameterizedTest|RepeatedTest|Theory|Fact)\b[\s\S]{0,300}?(?:void|[\w<>[\]]+)\s+(\w+)\s*\([^)]*\)\s*(?:throws[^{]*)?\{/g, 1);
+  return names;
+}
+
+/**
+ * The parsed failures belonging to one test file: named by the output itself
+ * (path or basename), by a test name the file declares, or by the class its
+ * filename names (JUnit). Pure.
+ */
+export function failingForFile(
+  failures: readonly FailingTest[],
+  rel: string,
+  declaredNames: ReadonlySet<string>,
+): FailingTest[] {
   const base = rel.split("/").pop() ?? rel;
   const stem = base.replace(/\.[^./]+$/, "") || base;
-  return output.includes(rel) || output.includes(base) || output.includes(stem);
+  return failures.filter((f) => {
+    if (f.file) {
+      const file = f.file.replace(/^\.\//, "");
+      if (file === rel || file.endsWith(`/${rel}`) || file.endsWith(`/${base}`)) return true;
+    }
+    if (declaredNames.has(f.id) || declaredNames.has(failingKey(f.id))) return true;
+    return f.id.split(/[^A-Za-z0-9_$]+/).includes(stem);
+  });
+}
+
+export type FailBeforeReason =
+  | "proved"
+  | "timeout"
+  | "aborted"
+  | "baseline-interrupted"
+  | "load"
+  | "compile"
+  | "passes-on-base"
+  | "unattributed";
+
+/** Whether `current` is its base text with lines only removed (a move/consolidation edit). Pure. */
+export function onlyRemovals(base: string, current: string): boolean {
+  const counts = new Map<string, number>();
+  for (const line of base.split("\n")) {
+    const t = line.trim();
+    if (t) counts.set(t, (counts.get(t) ?? 0) + 1);
+  }
+  for (const line of current.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    const n = counts.get(t) ?? 0;
+    if (n === 0) return false;
+    counts.set(t, n - 1);
+  }
+  return true;
+}
+
+/**
+ * The one fail-before proof rule, for every runner: the overlaid run must
+ * carry a failing test identity attributable to this file whose name this
+ * file did not already declare at the base — a delta against the file's own
+ * base, so a suite already red at baseline cannot lend its failures to a
+ * vacuous test (which produces no identity at all), and a compile/load
+ * death (no executed test) proves nothing. A file edited by removals only
+ * (a case moved to a sibling file, which proves there) needs no new name.
+ * The sole fallback: a clean baseline plus a hard assertion signature and
+ * no parsed identities at all (a plain-script runner Contract has no line
+ * grammar for) — with a red baseline that fallback is exactly the hole this
+ * rule exists to close. Pure.
+ */
+export function failBeforeVerdict(args: {
+  run: ShellResult;
+  baseline: ShellResult;
+  rel: string;
+  declaredNames: ReadonlySet<string>;
+  /** Names this same file declared at the base revision (empty for a new file). */
+  baseDeclaredNames?: ReadonlySet<string>;
+  /** The change to this file only removed lines from its base text. */
+  onlyRemovals?: boolean;
+  addedFiles: readonly string[];
+  changedFiles: readonly string[];
+}): { proved: boolean; reason: FailBeforeReason; loadFile?: string } {
+  const { run, baseline } = args;
+  if (run.timedOut) return { proved: false, reason: "timeout" };
+  if (run.aborted) return { proved: false, reason: "aborted" };
+  if (baseline.timedOut || baseline.aborted) return { proved: false, reason: "baseline-interrupted" };
+  if (run.exitCode === 0) return { proved: false, reason: "passes-on-base" };
+  const loadFile =
+    run.exitCode !== 0 ? loadFailureFile(run.output, args.addedFiles, args.changedFiles) : undefined;
+  if (loadFile) return { proved: false, reason: "load", loadFile };
+  if (compileFailure(run.output)) return { proved: false, reason: "compile" };
+  const mine = failingForFile(failingTests(run.output), args.rel, args.declaredNames);
+  const baseNames = args.baseDeclaredNames ?? new Set<string>();
+  const fresh = mine.some((f) => !baseNames.has(f.id) && !baseNames.has(failingKey(f.id)));
+  const subset = args.onlyRemovals === true && mine.length > 0;
+  const assertionSignature = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed/i.test(run.output);
+  const fallback =
+    baseline.exitCode === 0 && failingTests(run.output).length === 0 && assertionSignature;
+  return fresh || subset || fallback
+    ? { proved: true, reason: "proved" }
+    : { proved: false, reason: "unattributed" };
 }
 
 /** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
@@ -779,8 +1064,9 @@ async function runGateInner(
         const proofKeyFor = (rel: string): string => {
           const hash = crypto.createHash("sha256");
           // Versioned: aggregate keys proved whole sets at once and are
-          // never reused under this per-file rule.
-          hash.update("fail-before-per-file-v2\n");
+          // never reused under this per-file rule; v2 keys were earned under
+          // loose text attribution and are never reused under the delta rule.
+          hash.update("fail-before-per-file-v3\n");
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
           hash.update(testCommand);
@@ -882,42 +1168,38 @@ async function runGateInner(
                       };
                     } else {
                       const r = await runSuite();
-                      // Only a real, attributable test failure proves
-                      // sensitivity: a timeout or abort is an interruption,
-                      // a structural load failure never ran an assertion,
-                      // and a suite already red at baseline proves this
-                      // test only when its failure names this file and the
-                      // baseline run did not.
-                      const load =
-                        r.exitCode !== 0 && !r.timedOut && !r.aborted ? loadFailureFile(r.output, addedFiles, changed) : undefined;
-                      // A baseline that dies loading a not-yet-overlaid new
-                      // test file is clean for attribution purposes: the
-                      // file's absence, not a red suite, stopped it. When
-                      // the baseline is red for other reasons, per-file
-                      // isolation attributes the failure only if it carries
-                      // an assertion-failure signature naming this file —
-                      // the one delta from baseline is this file's content.
-                      const baselineLoad =
-                        baseline.exitCode !== 0 ? loadFailureFile(baseline.output, [...addedFiles, ...toProve], changed) : undefined;
-                      const failureSignature = /AssertionError|ERR_ASSERTION|not ok \d+\s+-|✖|×|tests? failed|failing|FAILED|\bFAIL\b|●/i;
-                      const attributed =
-                        baseline.exitCode === 0 ||
-                        baselineLoad !== undefined ||
-                        (mentionsFile(r.output, rel) && failureSignature.test(r.output));
-                      const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted && !load && attributed;
-                      outcome = proved
+                      // The proof rule lives in failBeforeVerdict: an
+                      // attributable failing identity beyond the baseline's,
+                      // never a bare non-zero exit.
+                      const baseContent = await readAt(repo.root, baseSha, rel);
+                      const verdict = failBeforeVerdict({
+                        run: r,
+                        baseline,
+                        rel,
+                        declaredNames: declaredTestNames(content),
+                        baseDeclaredNames: baseContent ? declaredTestNames(baseContent) : new Set<string>(),
+                        onlyRemovals: baseContent !== null && onlyRemovals(baseContent, content),
+                        addedFiles,
+                        changedFiles: changed,
+                      });
+                      outcome = verdict.proved
                         ? { proved: true }
                         : {
                             proved: false,
-                            detail: r.timedOut
-                              ? `${shown}: the fail-before run timed out on the base code; a timeout is not proof`
-                              : r.aborted
-                                ? `${shown}: the fail-before run was aborted; an interruption is not proof`
-                                : load
-                                  ? `${shown}: the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, load)}, which the base code does not have in that form — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
-                                  : !attributed
-                                    ? `${shown}: the suite already fails on the base code without this test, and the failure does not name it — the failure cannot be attributed to this test`
-                                    : `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`,
+                            detail:
+                              verdict.reason === "timeout"
+                                ? `${shown}: the fail-before run timed out on the base code; a timeout is not proof`
+                                : verdict.reason === "aborted"
+                                  ? `${shown}: the fail-before run was aborted; an interruption is not proof`
+                                  : verdict.reason === "baseline-interrupted"
+                                    ? `${shown}: the baseline run without this test was ${baseline.timedOut ? "timed out" : "aborted"}, so no failure can be attributed to this test by delta`
+                                    : verdict.reason === "load" && verdict.loadFile
+                                      ? `${shown}: the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, verdict.loadFile)}, which the base code does not have in that form — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                                      : verdict.reason === "compile"
+                                        ? `${shown}: the fail-before run died compiling or loading the tests on the base code, before any assertion ran — a compile failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                                        : verdict.reason === "passes-on-base"
+                                          ? `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`
+                                          : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
                           };
                     }
                   } finally {

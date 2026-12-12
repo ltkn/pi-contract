@@ -35,7 +35,11 @@ programmatic gate decide "done" (`ct_done`).
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
   and rebuilt after overlay, today's runner config and lockfiles overlaid,
-  a no-overlay baseline run attributing the failure; proofs cached per file
+  a no-overlay baseline run attributing the failure by test identity
+  (`failBeforeVerdict`: an attributable failing identity whose name the file
+  did not declare at base — deletion-only consolidation excepted — with
+  compile/load deaths unproved in every detected runner's spelling);
+  proofs cached per file
   by hash of base + build/test commands + test and config-like contents in
   `gate.json`; a base run that dies structurally — `loadFailureFile`:
   missing added module, missing export, missing added fixture — is

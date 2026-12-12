@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, computeTreeHash, countAssertions, countTestCases, gateCommandEnv, gateProgressScore, isConfigLike, loadFailureFile, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, isConfigLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand, tempRoots } from "../extensions/contract/sandbox.ts";
@@ -482,6 +482,135 @@ test("missingAddedFile names the added file a fail-before run died loading, and 
   assert.equal(missingAddedFile("test passed", added), undefined);
 });
 
+test("failingTests reads each runner's failure lines, and never a passing file's name", () => {
+  const attributed = (output: string, rel: string, names: string[]) =>
+    failingForFile(failingTests(output), rel, new Set(names)).map((f) => f.id);
+  // Node spec: the failing test is located by path before it repeats.
+  const nodeSpec = "✖ adds (2.1ms)\n✔ exists (0.07ms)\n\n✖ failing tests:\n\ntest at test/add.test.mjs:4:1\n✖ adds (0.5ms)\n  AssertionError [ERR_ASSERTION]: 1 !== 3\n";
+  assert.deepEqual([...new Set(attributed(nodeSpec, "test/add.test.mjs", ["adds"]))], ["adds"]);
+  assert.deepEqual(attributed(nodeSpec, "test/other.test.mjs", ["exists"]), []);
+  // Node TAP: the file is the outer subtest; the file-level failure is not a test.
+  const tap = "TAP version 13\n# Subtest: /tmp/base/test/add.test.mjs\n    # Subtest: adds\n    not ok 1 - adds\n    # Subtest: exists\n    ok 2 - exists\nnot ok 1 - /tmp/base/test/add.test.mjs\n# fail 1\n";
+  assert.deepEqual(attributed(tap, "test/add.test.mjs", []), ["adds"]);
+  // Jest: suite heading, then ● names beneath it.
+  assert.deepEqual(attributed("FAIL test/add.test.ts\n  ● adds\n    expect(1).toBe(3)\n", "test/add.test.ts", []), ["adds"]);
+  // Vitest: file and name on the failure line itself.
+  assert.deepEqual(attributed("FAIL  test/add.test.ts > adds\n", "test/add.test.ts", []), ["adds"]);
+  assert.deepEqual(attributed("× adds 3ms\n", "test/add.test.ts", ["adds"]), ["adds"]);
+  // pytest's short summary carries the nodeid.
+  assert.deepEqual(
+    attributed("FAILED tests/test_calc.py::test_adds - assert 1 == 3\n1 failed, 1 passed in 0.02s\n", "tests/test_calc.py", []),
+    ["tests/test_calc.py::test_adds"],
+  );
+  // Cargo: verbose line, section file, and the failures list agree on one identity.
+  const cargo = "Running tests/add.rs (target/debug/deps/add-123)\nrunning 1 test\ntest adds ... FAILED\n\nfailures:\n    adds\n\ntest result: FAILED. 0 passed; 1 failed\n";
+  assert.deepEqual(attributed(cargo, "tests/add.rs", []), ["adds"]);
+  assert.deepEqual(attributed("adds --- FAILED\n", "tests/add.rs", ["adds"]), ["adds"]);
+  // Go: the test function name is the identity.
+  assert.deepEqual(attributed("--- FAIL: TestAdds (0.00s)\nFAIL\nFAIL\texample.com/calc\t0.002s\n", "calc_test.go", ["TestAdds"]), ["TestAdds"]);
+  // Maven Surefire and Gradle name the class.
+  assert.deepEqual(
+    attributed("[ERROR] adds(com.example.AddTest)  Time elapsed: 0.01 s  <<< FAILURE!\n", "src/test/java/com/example/AddTest.java", ["adds"]),
+    ["com.example.AddTest.adds"],
+  );
+  assert.deepEqual(attributed("AddTest > adds FAILED\n", "src/test/java/com/example/AddTest.java", ["adds"]), ["AddTest.adds"]);
+  // A suite where this file passed contributes no identity, however often its name appears.
+  assert.deepEqual(attributed("✔ add.test.mjs passes\nPASS test/add.test.mjs\n", "test/add.test.mjs", ["adds"]), []);
+});
+
+test("declaredTestNames reads the names each stack declares", () => {
+  assert.deepEqual(
+    [...declaredTestNames("test('adds two', () => {});\nit.only('subtracts', () => {});\ntest.each([[1]])('multiplies', () => {});")].sort(),
+    ["adds two", "multiplies", "subtracts"],
+  );
+  assert.deepEqual([...declaredTestNames("def test_adds():\n    pass\n")], ["test_adds"]);
+  assert.deepEqual([...declaredTestNames("func TestAdds(t *testing.T) {}\n")], ["TestAdds"]);
+  assert.deepEqual(
+    [...declaredTestNames("#[tokio::test]\nasync fn adds_fast() {}\n#[test]\nfn adds() {}\n")].sort(),
+    ["adds", "adds_fast"],
+  );
+  assert.deepEqual([...declaredTestNames("@Test\nvoid adds() {}\n")], ["adds"]);
+  // Deletion-only edits (consolidation) vs any changed/added line.
+  assert.equal(onlyRemovals("test('a', () => 1);\ntest('b', () => 2);\n", "test('a', () => 1);\n"), true);
+  assert.equal(onlyRemovals("test('a', () => 1);\n", "test('a', () => 2);\n"), false);
+  assert.equal(onlyRemovals("test('a', () => 1);\n", "test('a', () => 1);\ntest('b', () => 2);\n"), false);
+});
+
+test("compileFailure names the compile/load deaths of every detected stack", () => {
+  for (const out of [
+    "error[E0432]: unresolved import `r::mul`\n  --> tests/add.rs:1:5\n",
+    "error: could not compile `r` (test \"add\") due to 1 previous error\n",
+    "# example.com/calc\n./calc_test.go:7:3: undefined: Mul\n",
+    "[ERROR] COMPILATION ERROR\n[ERROR] /x/AddTest.java:[3,14] cannot find symbol\n",
+    "AttributeError: module 'calc' has no attribute 'mul'\n",
+    "NameError: name 'mul' is not defined\n",
+  ]) {
+    assert.equal(compileFailure(out), true, out);
+  }
+  // Assertion-shaped output is not a compile death.
+  assert.equal(compileFailure("AssertionError: 1 !== 3\nthread 'adds' panicked at tests/add.rs:3:11:\nassertion `left == right` failed\n"), false);
+});
+
+test("failBeforeVerdict is an identity delta: red baselines lend nothing, compile deaths prove nothing", () => {
+  const base = { rel: "test/add.test.mjs", declaredNames: new Set(["adds"]), addedFiles: [] as string[], changedFiles: ["src/app.mjs", "test/add.test.mjs"] };
+  const legacy = { exitCode: 1, output: "✖ legacy adds (1ms)\ntest at test/legacy.test.mjs:4:1\n✖ legacy adds (1ms)\n" };
+  const vacuous = { exitCode: 1, output: "✖ legacy adds (1ms)\ntest at test/legacy.test.mjs:4:1\n✖ legacy adds (1ms)\n✔ exists (0ms)\n" };
+  const real = { exitCode: 1, output: "✖ legacy adds (1ms)\ntest at test/legacy.test.mjs:4:1\n✖ legacy adds (1ms)\n✖ adds (1ms)\ntest at test/add.test.mjs:4:1\n✖ adds (1ms)\n" };
+  // The old rule proved the vacuous file here: the stem "add" appears in "legacy adds".
+  assert.deepEqual(failBeforeVerdict({ ...base, run: vacuous, baseline: legacy }).reason, "unattributed");
+  assert.equal(failBeforeVerdict({ ...base, run: real, baseline: legacy }).proved, true);
+  // The same identity already failing at baseline is not a delta, however it is attributed.
+  assert.equal(failBeforeVerdict({ ...base, run: legacy, baseline: legacy }).proved, false);
+  // But an identity arriving in a *new* file is a delta even when a same-named
+  // test fails in another file at baseline: it fails on the old code because
+  // this file's assertion runs against it. (A vacuous test produces none.)
+  const sameAtBaseline = { exitCode: 1, output: "✖ adds (1ms)\ntest at test/legacy.test.mjs:4:1\n✖ adds (1ms)\n" };
+  const sameOverlaid = { exitCode: 1, output: sameAtBaseline.output + "test at test/add.test.mjs:4:1\n✖ adds (1ms)\n" };
+  assert.equal(failBeforeVerdict({ ...base, run: sameOverlaid, baseline: sameAtBaseline }).proved, true);
+  // In a modified existing file, a name it already declared at the base is no
+  // delta — unless the edit only removed lines (a case moved elsewhere).
+  const modifiedF = { exitCode: 1, output: "✖ a (1ms)\ntest at test/add.test.mjs:4:1\n✖ a (1ms)\n" };
+  assert.equal(
+    failBeforeVerdict({ ...base, run: modifiedF, baseline: { exitCode: 0, output: "" }, baseDeclaredNames: new Set(["a"]), onlyRemovals: false }).proved,
+    false,
+  );
+  assert.equal(
+    failBeforeVerdict({ ...base, run: modifiedF, baseline: { exitCode: 0, output: "" }, baseDeclaredNames: new Set(["a"]), onlyRemovals: true }).proved,
+    true,
+  );
+  const addedInF = { exitCode: 1, output: "✖ a (1ms)\ntest at test/add.test.mjs:4:1\n✖ a (1ms)\n✖ new (1ms)\ntest at test/add.test.mjs:9:1\n✖ new (1ms)\n" };
+  assert.equal(
+    failBeforeVerdict({ ...base, run: addedInF, baseline: legacy, declaredNames: new Set(["a", "new"]), baseDeclaredNames: new Set(["a"]), onlyRemovals: false }).proved,
+    true,
+  );
+  // Compile/load deaths: no executed test, even with a failure line present.
+  const cargoDeath = { exitCode: 101, output: "error[E0432]: unresolved import `r::mul`\n --> tests/add.rs:1:5\n" };
+  assert.deepEqual(
+    failBeforeVerdict({ rel: "tests/add.rs", declaredNames: new Set(["exists"]), addedFiles: [], changedFiles: ["tests/add.rs"], run: cargoDeath, baseline: { exitCode: 0, output: "" } }).reason,
+    "compile",
+  );
+  const pythonDeath = { exitCode: 1, output: "FAILED tests/test_calc.py::test_exists - AttributeError: module 'helpers' has no attribute 'mul'\n" };
+  assert.deepEqual(
+    failBeforeVerdict({ rel: "tests/test_calc.py", declaredNames: new Set(["test_exists"]), addedFiles: [], changedFiles: ["src/calc.py"], run: pythonDeath, baseline: { exitCode: 0, output: "" } }).reason,
+    "compile",
+  );
+  // The identity-less fallback exists only behind a clean baseline.
+  const scriptDeath = { exitCode: 1, output: "AssertionError [ERR_ASSERTION]: 1 !== 3\n    at file:///base/test/plain.mjs:4:24\n" };
+  assert.equal(
+    failBeforeVerdict({ rel: "test/plain.mjs", declaredNames: new Set(), addedFiles: [], changedFiles: ["test/plain.mjs"], run: scriptDeath, baseline: { exitCode: 0, output: "" } }).proved,
+    true,
+  );
+  assert.equal(
+    failBeforeVerdict({ rel: "test/plain.mjs", declaredNames: new Set(), addedFiles: [], changedFiles: ["test/plain.mjs"], run: scriptDeath, baseline: legacy }).proved,
+    false,
+  );
+  // An interrupted baseline attributes nothing.
+  assert.deepEqual(
+    failBeforeVerdict({ ...base, run: real, baseline: { exitCode: 1, output: "", timedOut: true } }).reason,
+    "baseline-interrupted",
+  );
+});
+
 test("gate passes a real fix with fail-before proof, and rejects a vacuous test", async () => {
   async function scenario(testBody: string): Promise<{ ok: boolean; proved: boolean }> {
     const dir = tempRepo();
@@ -563,6 +692,40 @@ test("fail-before proof is per file: a vacuous sibling does not ride a real fail
   assert.equal(gate.failBefore.find((f) => f.test.includes("a.test.mjs"))?.proved, true, JSON.stringify(gate.failBefore));
   assert.equal(gate.failBefore.find((f) => f.test.includes("b.test.mjs"))?.proved, false, JSON.stringify(gate.failBefore));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a red baseline lends no proof: a vacuous test beside a legacy failure is unproved, a real one proves by delta", async () => {
+  async function scenario(newTestBody: string): Promise<{ ok: boolean; proved: boolean }> {
+    const dir = tempRepo();
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+    // Already red at the base: this pre-existing test fails on the old code.
+    fs.writeFileSync(
+      path.join(dir, "test", "legacy.test.mjs"),
+      "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('legacy adds', () => { assert.equal(add(1, 2), 3); });\n",
+    );
+    const baseSha = commitAll(dir, "base");
+    fs.writeFileSync(path.join(dir, "test", "add.test.mjs"), newTestBody);
+    // The fix makes the whole new tree green — legacy included.
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+    writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+    const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+    const proved = gate.failBefore[0]?.proved ?? false;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { ok: gate.ok, proved };
+  }
+
+  const head = "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\n";
+  const vacuous = await scenario(head + "test('exists', () => { assert.equal(typeof add, 'function'); });\n");
+  assert.equal(vacuous.ok, false, "a vacuous test must not ride the legacy failure at baseline");
+  assert.equal(vacuous.proved, false);
+  const real = await scenario(head + "test('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  assert.equal(real.ok, true, "a real test proves by delta even when the baseline suite is red");
+  assert.equal(real.proved, true);
 });
 
 test("a fail-before run that dies on a missing export from an existing file proves nothing", async () => {
