@@ -75,8 +75,25 @@ export function sessionKey(ctx: ExtensionContext): string {
 const PLANNING_ENTRY = "contract-planning";
 
 const planningSessions = new Set<string>();
-/** Sessions that named a new topic (/c:plan <words>) and have not frozen it yet. This intent is what separates "resume the paused build" from "freeze the new plan" in the build-intent table below. In-memory like the pending/armed dispatches: a restored session re-states its topic by typing /c:plan again. */
+/**
+ * Sessions whose planning conversation is new work over an existing contract
+ * (paused/done/building) and has not frozen it yet. This intent — persisted
+ * in the planning session entry beside the mode itself — is what separates
+ * "resume the paused build" from "freeze the new plan" in the build-intent
+ * table below, and is restored with the mode on session_start. Entering
+ * planning while a contract is paused/done/building always counts: a frozen
+ * spec already exists, so planning can only mean new work, however the
+ * human typed /c:plan (bare, with words, after a restart, as takeover).
+ */
 const planningNewTopic = new Set<string>();
+
+function phaseImpliesNewTopic(phase: string | undefined): boolean {
+  return phase === "paused" || phase === "done" || phase === "building";
+}
+
+export function isPlanningNewTopic(ctx: ExtensionContext): boolean {
+  return planningNewTopic.has(sessionKey(ctx));
+}
 
 export type BuildIntent = "freeze" | "resume" | "build-frozen" | "close-first" | "not-planning";
 
@@ -108,9 +125,24 @@ export function isPlanningSession(ctx: ExtensionContext): boolean {
 function setPlanning(pi: ExtensionAPI, ctx: ExtensionContext, on: boolean): void {
   const key = sessionKey(ctx);
   if (on) planningSessions.add(key);
-  else planningSessions.delete(key);
+  else {
+    planningSessions.delete(key);
+    planningNewTopic.delete(key);
+  }
   try {
-    pi.appendEntry(PLANNING_ENTRY, { on });
+    pi.appendEntry(PLANNING_ENTRY, { on, newTopic: on && planningNewTopic.has(key) });
+  } catch {
+    /* in-memory only this session */
+  }
+}
+
+/** Persist (and remember) that this planning conversation is new work over the active contract. */
+function markPlanningNewTopic(pi: ExtensionAPI, ctx: ExtensionContext): void {
+  const key = sessionKey(ctx);
+  if (planningNewTopic.has(key)) return;
+  planningNewTopic.add(key);
+  try {
+    pi.appendEntry(PLANNING_ENTRY, { on: true, newTopic: true });
   } catch {
     /* in-memory only this session */
   }
@@ -181,7 +213,12 @@ export interface StartBuildOptions {
 }
 
 /** Start (or resume) the build for the active change: fresh session from the contract, unless `--here`. */
-export async function startBuild(ctx: ExtensionCommandContext, options: StartBuildOptions, pi: ExtensionAPI): Promise<boolean> {
+export async function startBuild(
+  ctx: ExtensionCommandContext,
+  options: StartBuildOptions,
+  pi: ExtensionAPI,
+  onPhaseChange?: (ctx: ExtensionCommandContext) => void,
+): Promise<boolean> {
   const active = readActive(ctx.cwd);
   if (!active) {
     ctx.ui.notify("Contract: no frozen contract to build. Plan first with /c:plan, then /c:build.", "warning");
@@ -207,6 +244,23 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
       ["Start another builder anyway", "Leave it running"],
     );
     if (choice !== "Start another builder anyway") return false;
+  }
+  // The owning (or zombie owning) tab starting fresh silently strands itself:
+  // the new claim removes this session's builder guards, so a later prompt
+  // here edits as plain Pi — including .git and Contract state. Mirror the
+  // other-session dialog for the own-tab case; --here keeps this tab builder.
+  if (
+    !options.here &&
+    ctx.hasUI &&
+    (active.phase === "building" || active.phase === "paused") &&
+    active.builderSession &&
+    active.builderSession === sessionKey(ctx)
+  ) {
+    const choice = await ctx.ui.select(
+      `This session ${active.phase === "building" ? "is" : "was"} the builder for "${active.name}". Starting a fresh builder in a new session leaves this tab unguarded (plain Pi — no ct_done, no write guards). Continue here instead with /c:build --here, or start fresh?`,
+      ["Start a fresh builder anyway", "Stay in this session"],
+    );
+    if (choice !== "Start a fresh builder anyway") return false;
   }
   // The claim this start is entitled to make, captured after any dialog:
   // markBuilding re-proves it, so two starts racing through the long
@@ -246,14 +300,9 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
       ctx.ui.notify(`Contract: the build claim for "${active.name}" was lost while starting; this session did not become the builder.`, "warning");
       return false;
     }
-    planningSessions.delete(sessionKey(ctx));
-    planningNewTopic.delete(sessionKey(ctx));
+    setPlanning(pi, ctx, false);
     clearPlanningOwner(ctx.cwd, sessionKey(ctx));
-    try {
-      pi.appendEntry(PLANNING_ENTRY, { on: false });
-    } catch {
-      /* in-memory only */
-    }
+    onPhaseChange?.(ctx);
     pi.sendUserMessage(prompt);
     return true;
   }
@@ -279,14 +328,9 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     );
     return false;
   }
-  planningSessions.delete(sessionKey(ctx));
-  planningNewTopic.delete(sessionKey(ctx));
+  setPlanning(pi, ctx, false);
   clearPlanningOwner(ctx.cwd, sessionKey(ctx));
-  try {
-    pi.appendEntry(PLANNING_ENTRY, { on: false });
-  } catch {
-    /* in-memory only */
-  }
+  onPhaseChange?.(ctx);
   return true;
 }
 
@@ -298,7 +342,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     try {
       const entries = ctx.sessionManager.getEntries();
       for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i] as { type?: string; customType?: string; data?: { on?: unknown } };
+        const entry = entries[i] as { type?: string; customType?: string; data?: { on?: unknown; newTopic?: unknown } };
         if (entry.type !== "custom" || entry.customType !== PLANNING_ENTRY) continue;
         const key = sessionKey(ctx);
         if (entry.data?.on === true) {
@@ -311,12 +355,18 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           const owner = readPlanningOwner(ctx.cwd);
           if (!owner || owner.session === key) {
             planningSessions.add(key);
+            // Intent restores with the mode: a resumed new-topic plan over a
+            // paused contract must still route close-first, not resume.
+            if (entry.data.newTopic === true) planningNewTopic.add(key);
+            else planningNewTopic.delete(key);
             if (!owner) writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
           } else {
             planningSessions.delete(key);
+            planningNewTopic.delete(key);
           }
         } else {
           planningSessions.delete(key);
+          planningNewTopic.delete(key);
         }
         break;
       }
@@ -357,7 +407,21 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // displaced planner — bare /c:plan is exactly its reclaim path.
       const owner = readPlanningOwner(ctx.cwd);
       if (!words && planningSessions.has(key) && (!owner || owner.session === key)) {
-        ctx.ui.notify("Contract: already planning in this conversation. /c:build freezes the spec when you're happy.", "info");
+        // Already planning, but the contract moved underneath (paused/done/
+        // building since this conversation started planning): planning here
+        // now means new work over it, however it was entered — bare /c:plan
+        // included. Mark the intent so /c:build routes close-first instead
+        // of silently resuming the old build.
+        if (phaseImpliesNewTopic(activeNow?.phase) && !planningNewTopic.has(key)) {
+          markPlanningNewTopic(pi, ctx);
+          onPlanningChange?.(ctx);
+          ctx.ui.notify(
+            `Contract: "${activeNow!.name}" is ${activeNow!.phase} and uncommitted. /c:build will not freeze over it: /c:commit lands it (or /c:abandon closes it without committing) first. To resume the old build instead: /c:plan off, then /c:build.`,
+            "warning",
+          );
+        } else {
+          ctx.ui.notify("Contract: already planning in this conversation. /c:build freezes the spec when you're happy.", "info");
+        }
         return;
       }
       if (owner && owner.session !== key) {
@@ -371,6 +435,10 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         );
         if (choice !== "Take over planning here") return;
       }
+      // Any entry into planning over a paused/done/building contract is new
+      // work (words or not, fresh or takeover): record the intent before the
+      // entry is written, so it persists with the mode itself.
+      if (Boolean(words) || phaseImpliesNewTopic(activeNow?.phase)) planningNewTopic.add(key);
       setPlanning(pi, ctx, true);
       writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
       onPlanningChange?.(ctx);
@@ -435,7 +503,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           here === armed.here &&
           direction === armed.direction;
         if (matches) {
-          await startBuild(ctx, { here: armed.here, direction: armed.direction }, pi);
+          await startBuild(ctx, { here: armed.here, direction: armed.direction }, pi, onPlanningChange);
           return;
         }
       }
@@ -456,7 +524,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         planningNewTopic: planningNewTopic.has(key),
       });
       if (intent === "resume" || intent === "build-frozen") {
-        await startBuild(ctx, { here, direction }, pi);
+        await startBuild(ctx, { here, direction }, pi, onPlanningChange);
         return;
       }
       if (intent === "close-first") {
@@ -607,6 +675,13 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (e.aborted && !advanced) {
       pendingFreeze.delete(key);
       armedDispatch.delete(key);
+      // Never silent: the human Esc'd a pending freeze — say the build did
+      // not dispatch, so they don't wait for a builder that isn't coming.
+      try {
+        ctx.ui.notify("Contract: the freeze turn was stopped before the spec froze, so no build was dispatched. Type /c:build when you're ready to freeze and build.", "warning");
+      } catch {
+        /* diagnostics must never break the settle path */
+      }
       return;
     }
     if (!active) {
@@ -620,6 +695,11 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (!advanced) return;
     pendingFreeze.delete(key);
     armedDispatch.set(key, { name: active.name, generation, direction: pending.direction, here: pending.here });
+    try {
+      ctx.ui.notify(`Contract: "${active.name}" frozen — starting the build${e.aborted ? " (the freeze landed before the stop)" : ""}.`, "info");
+    } catch {
+      /* diagnostics must never break the settle path */
+    }
     const args = [pending.here ? "--here" : "", pending.direction ?? ""].filter(Boolean).join(" ");
     pi.sendUserMessage(`/c:build ${args}`.trim(), { expandPromptTemplates: true });
   });

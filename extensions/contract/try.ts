@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
 import { trierSystem, tryBrief } from "./prompts.ts";
-import { commandRisk } from "./risk.ts";
+import { commandRisk, isCredentialWord } from "./risk.ts";
 import { sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
 
 export interface TryResult {
@@ -242,6 +242,10 @@ export async function runFreshSession(options: {
   let toolCalls = 0;
   let steered = false;
   const texts: string[] = [];
+  // Last answer-shaped assistant text (a message with no tool calls), kept
+  // across tool boundaries: a stop that lands right after a tool starts
+  // clears `texts` but must not discard an answer already given.
+  let lastAnswer = "";
   const stop = (by: NonNullable<FreshRunResult["stoppedBy"]>): void => {
     stoppedBy ??= by;
     void Promise.resolve(session?.abort()).catch(() => {});
@@ -291,6 +295,11 @@ export async function runFreshSession(options: {
         result.costs.cacheWrite += Number(u.cost?.cacheWrite ?? 0);
         if (typeof ev.message.provider === "string") result.provider = ev.message.provider;
         if (typeof ev.message.model === "string") result.model = ev.message.model;
+        {
+          const msgTexts = (ev.message.content ?? []).filter((p: any) => p.type === "text" && typeof p.text === "string" && p.text.trim()).map((p: any) => p.text);
+          const hasToolCall = (ev.message.content ?? []).some((p: any) => p.type === "toolCall");
+          if (!hasToolCall && msgTexts.length > 0) lastAnswer = msgTexts.join("\n").trim();
+        }
         for (const part of ev.message.content ?? []) {
           if (part.type === "text" && typeof part.text === "string" && part.text.trim()) texts.push(part.text);
           if (part.type === "toolCall" && part.name === "bash") {
@@ -305,11 +314,11 @@ export async function runFreshSession(options: {
     } finally {
       unsubscribe();
     }
-    result.answer = texts.join("\n").trim();
+    result.answer = texts.join("\n").trim() || lastAnswer;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } catch (e) {
     // Salvage whatever the sub-session managed to say before the failure/stop.
-    result.answer = result.answer || texts.join("\n").trim() || `${options.label} failed: ${e instanceof Error ? e.message : String(e)}`;
+    result.answer = result.answer || texts.join("\n").trim() || lastAnswer || `${options.label} failed: ${e instanceof Error ? e.message : String(e)}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } finally {
     deadline.cancel();
@@ -330,7 +339,7 @@ export async function runFreshSession(options: {
  */
 export function tryGuardFactory(
   scratch: string | readonly string[],
-  options: { tmpRoot?: string; cacheEnv?: Record<string, string> } = {},
+  options: { tmpRoot?: string; cacheEnv?: Record<string, string>; maxSteps?: number } = {},
 ) {
   const roots = ((Array.isArray(scratch) ? scratch : [scratch]) as readonly string[]).map(realPathOrSelf);
   const home = roots[0] ?? realPathOrSelf(scratch as string);
@@ -339,7 +348,17 @@ export function tryGuardFactory(
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
+    // Budget enforced here, not only by steering/abort: past maxSteps every
+    // further tool call is refused with "answer now", forcing a final text
+    // turn instead of aborting mid-tool and salvaging an empty answer.
+    let toolCalls = 0;
     pi.on("tool_call", (e: any) => {
+      if (options.maxSteps && options.maxSteps > 0) {
+        toolCalls++;
+        if (toolCalls > options.maxSteps) {
+          return { block: true, reason: `Budget spent (${options.maxSteps} tool calls). Answer now, in the required form, from what you have.` };
+        }
+      }
       const tool = String(e.toolName ?? "");
       const input = (e.input ?? {}) as Record<string, unknown>;
       if (tool === "bash") {
@@ -361,10 +380,14 @@ export function tryGuardFactory(
         // usable because the whole scratch is disposable.
         if (sandboxed) {
           const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
+          // `export K=V …;` statement prefix, not a bare assignment prefix:
+          // assignments bind only to the first simple command (`cd x && cargo`
+          // would lose them) and are a syntax error before compound commands
+          // (`for…`, `(…)`, leading comments). Exports apply to the whole call.
           const prefix = options.cacheEnv
-            ? `${Object.entries(options.cacheEnv)
+            ? `export ${Object.entries(options.cacheEnv)
                 .map(([k, v]) => `${k}=${shellQuote(v)}`)
-                .join(" ")} `
+                .join(" ")}; `
             : "";
           input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, { caches: false, unprotectTemp: true });
         }
@@ -372,6 +395,9 @@ export function tryGuardFactory(
       }
       if (tool === "write" || tool === "edit") {
         const target = String(input.path ?? "");
+        if (isCredentialWord(target)) {
+          return { block: true, reason: `Refused in ct_try: ${target} names a credential file. Answer without it.` };
+        }
         if (!insideAllowed(landingPath(home, target))) {
           return { block: true, reason: `Refused in ct_try: ${target} is outside the scratch copy. Work in the copy instead.` };
         }
@@ -379,6 +405,9 @@ export function tryGuardFactory(
       }
       if (tool === "read" || tool === "grep" || tool === "find" || tool === "ls") {
         const target = String(input.path ?? ".");
+        if (isCredentialWord(target)) {
+          return { block: true, reason: `Refused in ct_try: ${target} names a credential file. Answer without it — say the configuration lives there, not its values.` };
+        }
         if (!insideAllowed(landingPath(home, target))) {
           return { block: true, reason: `Refused in ct_try: ${target} is outside the scratch copy.` };
         }
@@ -554,9 +583,15 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       throwIfAborted(ctl.signal);
       await copyWorktree(siblingScratches[idx].root, siblingScratches[idx].dest, siblingFiles[idx], 0, { signal: ctl.signal, remap });
     }
+    let scratchGitNote = "";
     for (const dir of scratchRoots) {
       throwIfAborted(ctl.signal);
-      await initSnapshotRepo(dir, ctl.signal);
+      try {
+        await initSnapshotRepo(dir, ctl.signal);
+      } catch (err) {
+        if ((err as { name?: string })?.name === "AbortError") throw err;
+        scratchGitNote = `Scratch git could not be initialised (${err instanceof Error ? err.message : String(err)}) — git-based experiments in this run measured a broken snapshot repo.`;
+      }
     }
 
     options.onActivity?.("scratch ready — starting trier…");
@@ -566,7 +601,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       cwd: scratch,
       systemPrompt: trierSystem(workingSandbox() !== undefined),
       guardName: "contract-try-guard",
-      guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv }),
+      guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv, maxSteps: options.maxSteps }),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
       modelRef: options.modelRef,
       promptText: tryBrief(options.question, options.maxSteps),
@@ -577,7 +612,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       signal: options.signal,
       onActivity: options.onActivity,
     });
-    result.answer = fresh.answer;
+    result.answer = scratchGitNote ? `${fresh.answer}\n\n[${scratchGitNote}]` : fresh.answer;
     result.commandsRun = fresh.commandsRun;
     result.stoppedBy = fresh.stoppedBy;
     result.provider = fresh.provider;

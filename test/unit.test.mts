@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, forgetDecidedCommands } from "../extensions/contract/dialog.ts";
@@ -1968,4 +1968,73 @@ test("config workspace keeps only plain sibling paths", () => {
   assert.deepEqual(config.workspace, ["../platform-core"]);
   assert.equal(notes.filter((n) => n.includes("workspace")).length, 3, "two invalid entries named, plus the kept sibling's health");
   assert.match(notes.join("\n"), /workspace entry "\.\.\/platform-core" \([^)]*does not exist\)/, "the kept sibling's health is named too");
+});
+
+test("an oversize lockfile change does not deadlock the gate", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "package-lock.json"), '{"lockfileVersion": 3}\n');
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('a', () => assert.equal(add(1, 2), 3));\n",
+  );
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add still adds\n");
+  // A normal dependency addition rewriting a >256KiB lockfile.
+  fs.writeFileSync(path.join(dir, "package-lock.json"), `{"lockfileVersion": 3, "pad": "${"x".repeat(300_000)}"}\n`);
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/legacy.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("freezeBase snapshots a deletion-only dirty tree instead of falling back to HEAD", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "gone.txt"), "gone\n");
+  fs.writeFileSync(path.join(dir, "kept.txt"), "kept\n");
+  const head = commitAll(dir, "base");
+  fs.rmSync(path.join(dir, "gone.txt"));
+  const base = await freezeBase(dir);
+  assert.notEqual(base.sha, head, "a deletion-only tree is dirty: snapshot, don't base on HEAD");
+  assert.deepEqual(base.dirtyFiles, ["gone.txt"]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("Mocha nested identities and VSTest lines attribute to the declared leaf", () => {
+  const mocha = [
+    "  1 failing",
+    "",
+    "  1) Calculator",
+    "       adds:",
+    "     AssertionError: expected 1 to equal 3",
+  ].join("\n");
+  const failures = failingTests(mocha);
+  assert.equal(failures.length, 1, JSON.stringify(failures));
+  assert.equal(failingForFile(failures, "test/calc.test.cjs", new Set(["adds"])).length, 1, "the joined suite.title attributes by leaf");
+  const vstest = "  Failed MyNs.CalculatorTests.Adds [12 ms]";
+  assert.equal(failingForFile(failingTests(vstest), "CalculatorTests.cs", new Set(["Adds"])).length, 1);
+});
+
+test("transplantRustTests puts today's test regions on the base implementation", () => {
+  const base = "pub fn add(a: i32, b: i32) -> i32 { a - b }\n#[cfg(test)]\nmod tests { use super::*; #[test] fn old() { assert_eq!(add(1,2), 3); } }\n";
+  const current = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests { use super::*; #[test] fn adds() { assert_eq!(add(1,2), 3); } }\n";
+  assert.equal(hasRustInlineTests(current), true);
+  const out = transplantRustTests(base, current);
+  assert.match(out, /a - b/, "base implementation kept");
+  assert.match(out, /fn adds\(\)/, "today's test transplanted");
+  assert.match(out, /mod tests_contract_overlay/, "transplanted module renamed off the base's own");
+});
+
+test("detectCommands sees requirements-era Python tests and one-shots watch scripts", () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "tests", "test_calc.py"), "def test_add():\n    assert 1 + 1 == 2\n");
+  assert.match(detectCommands(dir).test ?? "", /pytest/, "no pyproject: test files alone identify the suite");
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "vitest" } }));
+  assert.equal(detectCommands(dir).test, "npm run test -- run", "a bare vitest script is normalized to one run");
+  fs.rmSync(dir, { recursive: true, force: true });
 });

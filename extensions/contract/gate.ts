@@ -151,6 +151,57 @@ export function isTestPath(rel: string): boolean {
   return TEST_PATH.test(rel) && !rel.startsWith("node_modules/");
 }
 
+/** Colocated Rust tests (`#[cfg(test)]` modules / `#[test]` fns) inside a non-test file. */
+export function hasRustInlineTests(text: string): boolean {
+  return /#\s*\[\s*(cfg\s*\(\s*test\s*\)|(?:[\w:]+\s*::\s*)?\w*test\w*)/.test(text);
+}
+
+/** End index (exclusive) of the brace-balanced block whose first `{` is at/after `from`, or -1. */
+function braceBlockEnd(src: string, from: number): number {
+  const open = src.indexOf("{", from);
+  if (open < 0) return -1;
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}" && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/**
+ * Base file plus today's colocated Rust test regions: the fail-before overlay
+ * for a mixed source/test file. Overlaying the whole current file would copy
+ * the fixed implementation onto the base and prove nothing; transplanting
+ * only the test regions keeps the base implementation under test.
+ */
+export function transplantRustTests(base: string, current: string): string {
+  const regions: string[] = [];
+  let coveredUntil = -1;
+  for (const m of current.matchAll(/#\s*\[\s*(cfg\s*\(\s*test\s*\)|(?:[\w:]+\s*::\s*)?\w*test\w*)/g)) {
+    const start = m.index;
+    if (start < coveredUntil) continue;
+    const head = current.slice(start, start + 400);
+    const isCfg = /cfg\s*\(\s*test\s*\)/.test(head.slice(0, 40));
+    const anchor = isCfg ? start : (() => { const f = head.search(/\bfn\b/); return f >= 0 ? start + f : -1; })();
+    if (anchor < 0) continue;
+    const end = braceBlockEnd(current, anchor);
+    if (end < 0) continue;
+    regions.push(current.slice(start, end));
+    coveredUntil = end;
+  }
+  let out = base;
+  for (const region of regions) {
+    let r = region;
+    // A transplanted `mod tests` must not collide with the base's own.
+    const mod = /\bmod\s+([A-Za-z_]\w*)\s*\{/.exec(r);
+    if (mod && new RegExp(`\\bmod\\s+${mod[1]}\\s*\\{`).test(base)) {
+      r = r.replace(/\bmod\s+([A-Za-z_]\w*)\s*\{/, `mod ${mod[1]}_contract_overlay {`);
+    }
+    out += `\n${r}\n`;
+  }
+  return out;
+}
+
 const SECRET_PATTERNS: { label: string; pattern: RegExp }[] = [
   { label: "a private key", pattern: /BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/ },
   { label: "an AWS access key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
@@ -539,6 +590,10 @@ export function failingTests(output: string): FailingTest[] {
   let currentFile: string | undefined;
   let tapFile: string | undefined;
   let cargoFailures = false;
+  // Mocha's numbered failure list names the suite first and the test title
+  // on the next, deeper-indented line — the identity is the pair, and its
+  // leaf (failingKey) is the declared test name.
+  let mochaSuite: string | undefined;
   for (const line of output.replace(ANSI_ESCAPE, "").split("\n")) {
     const t = line.trim();
     if (!t) continue;
@@ -620,8 +675,19 @@ export function failingTests(output: string): FailingTest[] {
       add(m[1], tapFile ?? currentFile);
       continue;
     }
-    // Mocha's numbered failure list.
+    // Mocha's numbered failure list: suite line, then the indented title.
     if ((m = /^ {2}\d+\)\s+(.+)$/.exec(line))) {
+      mochaSuite = cleanTestName(m[1]);
+      continue;
+    }
+    if (mochaSuite) {
+      const title = /^ {4,}(.+):\s*$/.exec(line)?.[1];
+      if (title) add(`${mochaSuite}.${title.trim()}`, currentFile);
+      mochaSuite = undefined;
+      if (title) continue;
+    }
+    // VSTest: `  Failed TestName [1 ms]`.
+    if ((m = /^\s*Failed\s+([A-Za-z_][\w.]*)\s+\[[\d.]+.*\]\s*$/.exec(line))) {
       add(m[1], currentFile);
       continue;
     }
@@ -830,6 +896,10 @@ export function gateCommandEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pr
   for (const key of Object.keys(env)) {
     if (CREDENTIAL_ENV.test(key)) delete env[key];
   }
+  // One-shot runners: gate commands are unattended and must terminate.
+  // CI=true is the switch Vitest/Jest et al. honour to run once instead of
+  // watching; a user's own config overrides still win for their runners.
+  env.CI = "true";
   return env;
 }
 
@@ -895,6 +965,11 @@ export function isConfigLike(rel: string): boolean {
     LOCKFILES.has(base) ||
     /^\.[a-z0-9]*rc(\..*)?$/.test(lower)
   );
+}
+
+/** Generated dependency lockfiles: byte-hashed and byte-copied, never text-inspected or size-failed. */
+export function isLockfile(rel: string): boolean {
+  return LOCKFILES.has(rel.split("/").pop() ?? "");
 }
 
 const TEST_SUPPORT_SEGMENTS = new Set([
@@ -1072,6 +1147,9 @@ async function runGateInner(
     failures.push("contract file is missing or unreadable; there is no spec to prove this build against");
   }
   let totalTestCases = 0;
+  // Execution evidence: at least one repo's test command actually ran (and
+  // passed). Static case counts alone prove nothing about the tree judged.
+  let anyTestsExecuted = false;
 
   // Measure every copy before anything runs: a refused copy settles here, so
   // format never mutates a tree whose copy is refused (and the listing below
@@ -1177,8 +1255,11 @@ async function runGateInner(
     // Oversize test/config files cannot be verified at all — say so once,
     // centrally, instead of each check quietly skipping them (fail-open
     // for weakening, fail-closed confusion for coverage and proof).
+    // Lockfiles are exempt: they are generated, routinely exceed the cap,
+    // and cannot be "split" — they enter proof keys and base overlays by
+    // bytes (below), so nothing needs their text.
     for (const rel of changed) {
-      if (!isHarnessLike(rel)) continue;
+      if (!isHarnessLike(rel) || isLockfile(rel)) continue;
       try {
         if (fs.statSync(path.join(repo.root, rel)).size > MAX_FILE_BYTES) {
           failures.push(
@@ -1187,6 +1268,21 @@ async function runGateInner(
         }
       } catch {
         /* deleted: the ledger below judges it */
+      }
+    }
+    // Test-bearing files: test paths, plus non-test files carrying colocated
+    // tests today or at the base (Rust `#[cfg(test)]` in src/lib.rs is the
+    // canonical shape — path classification alone deadlocks those contracts:
+    // reported, they owe a whole-file overlay of the fix; unreported, they
+    // count nothing).
+    const testBearingRels: string[] = changed.filter(isTestPath);
+    {
+      const byRelAll = new Map(contents.map((c) => [c.rel, c.content]));
+      for (const rel of changed) {
+        if (isTestPath(rel) || !/\.rs$/i.test(rel)) continue;
+        const cur = byRelAll.get(shownRepoPath(repo.rel, rel)) ?? "";
+        const atBase = baseSha ? await readAt(repo.root, baseSha, rel) : null;
+        if (hasRustInlineTests(cur) || hasRustInlineTests(atBase ?? "")) testBearingRels.push(rel);
       }
     }
     if (baseSha) {
@@ -1199,7 +1295,7 @@ async function runGateInner(
       let curAssertsTotal = 0;
       const shrank: string[] = [];
       const deletedNames: string[] = [];
-      for (const rel of changed.filter(isTestPath)) {
+      for (const rel of testBearingRels) {
         const base = await readAt(repo.root, baseSha, rel);
         const shown = shownRepoPath(repo.rel, rel);
         const current = byRel.get(shown);
@@ -1257,7 +1353,7 @@ async function runGateInner(
     const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
     try {
       try {
-        await copyWorktree(repo.root, copyRoot, listed, 0, { signal });
+        await copyWorktree(repo.root, copyRoot, listed, 0, { signal, remap: new Map([[repo.root, copyRoot]]) });
       } catch (err) {
         if ((err as { name?: string }).name !== "AbortError") throw err;
         failures.push(`${label(repo.rel)}gate aborted during copy`);
@@ -1282,7 +1378,7 @@ async function runGateInner(
       };
       const builtOk = await runInCopy("build", commands.build);
       if (builtOk) {
-        await runInCopy("tests", commands.test);
+        if (commands.test && (await runInCopy("tests", commands.test))) anyTestsExecuted = true;
         await runInCopy("lint", commands.lint);
       } else {
         checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "the build failed" });
@@ -1305,13 +1401,13 @@ async function runGateInner(
       // proof, and the weakening ledger above judges the delta). Deleted
       // files are not provable (absent).
       const baseFiles = baseSha ? await filesAt(repo.root, baseSha) : new Set<string>();
-      const counted = [...new Set([...changed.filter(isTestPath), ...reportedHere])]
+      const counted = [...new Set([...testBearingRels, ...reportedHere])]
         .filter((rel) => fs.existsSync(path.join(repo.root, rel)))
         .sort();
       for (const rel of counted) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
       const deletedBaseTexts = new Set<string>();
       if (baseSha) {
-        for (const rel of changed.filter(isTestPath)) {
+        for (const rel of testBearingRels) {
           if (!fs.existsSync(path.join(repo.root, rel))) {
             const gone = await readAt(repo.root, baseSha, rel);
             if (gone !== null) deletedBaseTexts.add(gone);
@@ -1347,21 +1443,25 @@ async function runGateInner(
         // base + build/test commands + this file's and every config-like
         // file's contents today.
         const configRels = changed.filter(isHarnessLike).sort();
-        const proofKeyFor = (rel: string): string => {
+        // Proof keys hash bytes, not text: lockfiles routinely exceed the
+        // text cap, and an oversize harness file contributing "" would let
+        // a changed lockfile ride a proof earned under the old dependencies.
+        const proofKeyFor = async (rel: string): Promise<string> => {
           const hash = crypto.createHash("sha256");
           // Versioned: aggregate keys proved whole sets at once and are
           // never reused under this per-file rule; v2 keys were earned under
           // loose text attribution and are never reused under the delta rule;
-          // v3 keys predate the harness predicate and are never reused under it.
-          hash.update("fail-before-per-file-v4\n");
+          // v3 keys predate the harness predicate and are never reused under it;
+          // v5 keys hash oversize files by bytes instead of as empty text.
+          hash.update("fail-before-per-file-v5\n");
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
           hash.update(testCommand);
           hash.update(rel);
-          hash.update(readTextFile(repo.root, rel) ?? "");
+          hash.update(await hashFileContent(path.join(repo.root, rel)));
           for (const cfg of configRels) {
             hash.update(`config:${cfg}`);
-            hash.update(readTextFile(repo.root, cfg) ?? "");
+            hash.update(await hashFileContent(path.join(repo.root, cfg)));
           }
           return hash.digest("hex").slice(0, 24);
         };
@@ -1369,7 +1469,7 @@ async function runGateInner(
         const results = new Map<string, { proved: boolean; detail?: string }>();
         const uncached: string[] = [];
         for (const rel of toProve) {
-          if (previous?.failBeforeProofKeys?.[keyOf(rel)] === proofKeyFor(rel)) {
+          if (previous?.failBeforeProofKeys?.[keyOf(rel)] === (await proofKeyFor(rel))) {
             results.set(rel, { proved: true, detail: "cached proof: this exact test failed on the base before" });
           } else {
             uncached.push(rel);
@@ -1389,7 +1489,16 @@ async function runGateInner(
                 results.set(rel, { proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
               }
             } else {
-              await materialiseSubmodulesAt(repo.root, baseRoot, baseSha, 0, { signal });
+              let baseBroken = "";
+              try {
+                await materialiseSubmodulesAt(repo.root, baseRoot, baseSha, 0, { signal });
+              } catch (err) {
+                // An empty submodule posing as the base would credit vacuous
+                // proofs: mark every unproved run unproved, named.
+                baseBroken = err instanceof Error ? err.message : String(err);
+                for (const rel of uncached) results.set(rel, { proved: false, detail: `could not materialise the base tree: ${baseBroken}` });
+              }
+              if (!baseBroken) {
               // The base runs use today's harness (runner config, test
               // files, setup/mocks/fixtures), not the base's: the harness
               // decides which tests run and against what doubles, and a
@@ -1402,12 +1511,16 @@ async function runGateInner(
                   continue;
                 }
                 const content = readTextFile(repo.root, rel);
+                fs.mkdirSync(path.dirname(target), { recursive: true });
                 if (content !== undefined) {
-                  fs.mkdirSync(path.dirname(target), { recursive: true });
                   fs.writeFileSync(target, content);
+                } else {
+                  // Oversize (a lockfile): overlay by bytes — the base run
+                  // must execute today's dependencies, not the base's.
+                  fs.copyFileSync(path.join(repo.root, rel), target);
                 }
               }
-              linkInstalls(repo.root, baseRoot);
+              linkInstalls(repo.root, baseRoot, new Map([[repo.root, baseRoot]]));
               await initSnapshotRepo(baseRoot, signal);
               // Files this change adds (not present at the base, and not
               // themselves overlaid as proved tests): a base run that dies
@@ -1447,7 +1560,11 @@ async function runGateInner(
                   let outcome: { proved: boolean; detail?: string };
                   try {
                     fs.mkdirSync(path.dirname(target), { recursive: true });
-                    fs.writeFileSync(target, content);
+                    // Mixed source/test files (colocated Rust tests): overlay
+                    // only today's test regions onto the base implementation.
+                    const baseText0 = /\.rs$/i.test(rel) ? await readAt(repo.root, baseSha, rel) : null;
+                    const overlayText = baseText0 !== null && hasRustInlineTests(content) ? transplantRustTests(baseText0, content) : content;
+                    fs.writeFileSync(target, overlayText);
                     // Rebuild so build→test pipelines judge the overlaid test.
                     const rebuilt = await runBuild();
                     if (!rebuilt.ok) {
@@ -1483,9 +1600,9 @@ async function runGateInner(
                                   : verdict.reason === "baseline-interrupted"
                                     ? `${shown}: the baseline run without this test was ${baseline.timedOut ? "timed out" : "aborted"}, so no failure can be attributed to this test by delta`
                                     : verdict.reason === "load" && verdict.loadFile
-                                      ? `${shown}: the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, verdict.loadFile)}, which the base code does not have in that form — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                                      ? `${shown}: the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, verdict.loadFile)}, which the base code does not have in that form — a load failure proves nothing about the behaviour. If the behaviour is a new entry point (a new export or file), fail-before is unprovable by construction: a human tiers this knowingly at commit. Otherwise test through an entry point that existed before the change.`
                                       : verdict.reason === "compile"
-                                        ? `${shown}: the fail-before run died compiling or loading the tests on the base code, before any assertion ran — a compile failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                                        ? `${shown}: the fail-before run died compiling or loading the tests on the base code, before any assertion ran — a compile failure proves nothing about the behaviour. If the behaviour is a new entry point, fail-before is unprovable by construction (a human tiers this at commit); otherwise test through an entry point that existed before the change.`
                                         : verdict.reason === "passes-on-base"
                                           ? `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`
                                           : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
@@ -1495,9 +1612,10 @@ async function runGateInner(
                     restorePathState(target, saved);
                   }
                   results.set(rel, outcome);
-                  if (outcome.proved) proofKeys[keyOf(rel)] = proofKeyFor(rel);
+                  if (outcome.proved) proofKeys[keyOf(rel)] = await proofKeyFor(rel);
                 }
               }
+              } // if (!baseBroken)
             }
           } finally {
             fs.rmSync(baseRoot, { recursive: true, force: true });
@@ -1541,6 +1659,12 @@ async function runGateInner(
     failures.push("contract has no Done-when lines; there are no behaviours to prove");
   }
   const behaviours = behaviourCount ?? 0;
+  // Fail-closed on missing execution evidence: a contract with behaviours
+  // is not proved by a suite that never ran (undetected stack, a workspace
+  // command that matched no package, tests disabled by config).
+  if (behaviours > 0 && !anyTestsExecuted) {
+    failures.push("unproven: no test command executed in any repository — Contract could not prove the behaviours without running tests (configure commands.test, or fix stack detection for this project)");
+  }
   if (behaviours > 0 && totalTestCases < behaviours) {
     failures.push(
       `coverage: contract has ${behaviours} Done-when behaviour(s) but only ${totalTestCases} test case(s) in the new/changed tests`,

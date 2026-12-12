@@ -197,10 +197,28 @@ export async function repoProblem(root: string): Promise<string | undefined> {
   return r.exitCode === 0 && r.stdout.trim() === "true" ? undefined : `${root} is not a git work tree`;
 }
 
-/** Files git itself counts as the worktree: tracked, plus untracked-and-not-ignored. */
+/**
+ * Files git itself counts as the worktree: tracked, plus untracked-and-not-ignored.
+ * Throws when git cannot list them: "empty because git failed" must never
+ * read as "empty tree" — every caller would quietly judge/commit nothing.
+ */
 export async function listedFiles(cwd: string): Promise<string[]> {
-  const { stdout } = await git(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { allowFail: true });
-  return stdout.split("\0").filter(Boolean);
+  const r = await git(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { allowFail: true });
+  if (r.exitCode !== 0) {
+    const problem = await repoProblem(cwd);
+    throw new Error(problem ? `git ls-files failed in ${cwd} (${problem})` : `git ls-files failed in ${cwd}`);
+  }
+  return r.stdout.split("\0").filter(Boolean);
+}
+
+/** Run a listing git command, throwing (named) on failure — the one seam every listing goes through. */
+async function gitListed(cwd: string, args: string[]): Promise<string[]> {
+  const r = await git(cwd, args, { allowFail: true });
+  if (r.exitCode !== 0) {
+    const problem = await repoProblem(cwd);
+    throw new Error(problem ? `git ${args[0]} failed in ${cwd} (${problem})` : `git ${args[0]} failed in ${cwd}`);
+  }
+  return r.stdout.split("\0").filter(Boolean);
 }
 
 /** The git blob id of `content` (sha1 of the blob header plus the bytes). */
@@ -228,14 +246,12 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
   // --no-renames everywhere Contract diffs: a rename must surface as
   // deletion + addition, or weakening accounting and the commit offer
   // would pair the old path away and never see either side of the move.
-  const { stdout } = await git(cwd, ["diff", "--name-only", "--no-renames", "-z", baseSha], { allowFail: true });
-  for (const file of stdout.split("\0").filter(Boolean)) changed.add(file);
-  const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], { allowFail: true });
-  for (const file of untracked.stdout.split("\0").filter(Boolean)) changed.add(file);
+  for (const file of await gitListed(cwd, ["diff", "--name-only", "--no-renames", "-z", baseSha])) changed.add(file);
+  for (const file of await gitListed(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])) changed.add(file);
 
-  const tree = await git(cwd, ["ls-tree", "-r", "-z", baseSha], { allowFail: true });
+  const treeEntries = await gitListed(cwd, ["ls-tree", "-r", "-z", baseSha]);
   const baseBlobs = new Map<string, { blob: string; mode: string }>();
-  for (const entry of tree.stdout.split("\0").filter(Boolean)) {
+  for (const entry of treeEntries) {
     const tab = entry.indexOf("\t");
     const meta = entry.slice(0, tab).split(" ");
     if (meta[1] === "blob" && meta[2] && meta[0]) baseBlobs.set(entry.slice(tab + 1), { blob: meta[2], mode: meta[0] });
@@ -293,19 +309,21 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
         : `git status failed in ${cwd}`,
     );
   }
-  const { stdout } = status;
-  const dirtyFiles: string[] = [];
-  const tokens = stdout.split("\0");
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    if (!/^[ MARCU?!]{2} /.test(token)) {
-      // A rename/copy entry's source path follows as its own token.
-      continue;
-    }
-    const rel = token.slice(3);
-    if (/[RC]/.test(token.slice(0, 2))) i++;
-    if (rel && !rel.startsWith(".pi/contract/")) dirtyFiles.push(rel);
+  // Dirty = everything git says differs from HEAD (staged or not, deletions
+  // and typechanges included) plus untracked files — derived from the same
+  // listing primitives changedFiles trusts, never from hand-parsed
+  // porcelain XY codes (a class that once missed `D`/`T`, so a tree whose
+  // only dirt was a deletion froze at HEAD and landed the deletion under
+  // the contract). `status` above stays the can-it-run check.
+  void status;
+  const dirty = new Set<string>();
+  if (head) {
+    for (const f of await gitListed(cwd, ["diff", "--name-only", "--no-renames", "-z", "HEAD"])) dirty.add(f);
+  } else {
+    for (const f of await listedFiles(cwd)) dirty.add(f);
   }
+  for (const f of await gitListed(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])) dirty.add(f);
+  const dirtyFiles = [...dirty].filter((f) => !f.startsWith(".pi/contract/"));
   // A zero-commit repository has no HEAD to base on, but needs a base
   // object all the same (an empty/all-listed snapshot): fall through to
   // the snapshot path instead of returning a null base the gate can
@@ -333,10 +351,18 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
     // Anchor the snapshot: an unreferenced commit-tree object is pruned by
     // routine `git gc`, which would destroy the recorded base permanently.
     // The sha-named ref is swept by sweepBaseRefs once no contract needs it.
-    await git(cwd, ["update-ref", `refs/contract/base-${commit}`, commit], { allowFail: true });
+    const anchored = await git(cwd, ["update-ref", `refs/contract/base-${commit}`, commit], { allowFail: true });
+    if (anchored.exitCode !== 0) throw new Error(`could not anchor the base snapshot in ${cwd} (git update-ref failed) — the base could be pruned by git gc`);
     return { sha: commit, dirtyFiles };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Delete exactly these contracts' snapshot-anchor refs — never every anchor in the repo (a successor contract's anchors are not this contract's to sweep). */
+export async function deleteBaseRefs(cwd: string, shas: readonly string[]): Promise<void> {
+  for (const sha of new Set(shas.filter((s) => /^[0-9a-f]{7,64}$/.test(s)))) {
+    await git(cwd, ["update-ref", "-d", `refs/contract/base-${sha}`], { allowFail: true });
   }
 }
 
@@ -358,8 +384,13 @@ export async function sweepBaseRefs(cwd: string, keepShas: readonly string[]): P
  * describe parity with the source would require importing its history.
  */
 export async function initSnapshotRepo(dir: string, signal?: AbortSignal): Promise<void> {
-  await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60, signal });
-  await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m snapshot --allow-empty", dir, { timeoutSec: 120, signal });
+  // Signing disabled and exits checked: inheriting the user's global
+  // `commit.gpgsign=true` would invoke gpg/pinentry (hangs or GUI prompts)
+  // inside a copy nobody will ever push from.
+  const init = await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60, signal });
+  if (init.exitCode !== 0) throw new Error(`git init failed in the copy: ${init.output.trim().slice(-300)}`);
+  const snap = await runShell("git add -A && git -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q --no-verify -m snapshot --allow-empty", dir, { timeoutSec: 120, signal });
+  if (snap.exitCode !== 0) throw new Error(`snapshot commit failed in the copy: ${snap.output.trim().slice(-300)}`);
 }
 
 /**
@@ -526,7 +557,11 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
         fs.symlinkSync(text, to);
         return;
       }
-      if (stat.isFile() && from.endsWith(".pth")) {
+      // `.pth` files and PEP 660 editable finders (`__editable__.*_finder.py`,
+      // whose MAPPING is an absolute real-tree path) are copied with root
+      // prefixes rewritten — symlinked whole, imports resolve back into the
+      // real tree and the copy answers about the wrong code.
+      if (stat.isFile() && (from.endsWith(".pth") || /(^|\/)__editable__[^/]*\.py$/.test(from))) {
         let content = fs.readFileSync(from, "utf8");
         if (remap) {
           for (const [s, d] of remap) {
@@ -691,6 +726,11 @@ export async function copyWorktree(
       }
     } catch (err) {
       if ((err as { name?: string }).name === "AbortError") throw err;
+      // A vanished file is a snapshot racing the tree — tolerated. Anything
+      // else (disk full, permission) means the copy is silently incomplete:
+      // surface it instead of judging a truncated tree.
+      const code = (err as { code?: string }).code;
+      if (code && code !== "ENOENT") throw err;
       /* vanished between listing and copying: the copy is a snapshot, not a lock */
     }
   }
@@ -731,7 +771,7 @@ export async function hashFileContent(file: string): Promise<string> {
     const tokens = status.split("\0");
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
-      if (!/^[ MARCU?!]{2} /.test(token)) continue;
+      if (!/^[ MARCUDT?!]{2} /.test(token)) continue;
       if (/[RC]/.test(token.slice(0, 2))) i++;
       if (token.slice(3)) dirty.push(token.slice(3));
     }
@@ -769,8 +809,8 @@ export async function materialiseSubmodulesAt(
 ): Promise<void> {
   if (depth > 3) return;
   // Recursive: a gitlink at any depth (libs/sub, not just the root) counts.
-  const { stdout } = await git(superRoot, ["ls-tree", "-r", "-z", sha], { allowFail: true });
-  for (const entry of stdout.split("\0").filter(Boolean)) {
+  const entries = await gitListed(superRoot, ["ls-tree", "-r", "-z", sha]);
+  for (const entry of entries) {
     throwIfAborted(options.signal);
     const tab = entry.indexOf("\t");
     const meta = entry.slice(0, tab).split(" ");
@@ -781,7 +821,13 @@ export async function materialiseSubmodulesAt(
     if (!fs.existsSync(path.join(live, ".git"))) continue;
     const dest = path.join(destRoot, rel);
     fs.mkdirSync(dest, { recursive: true });
-    const r = await runShell(`git -C ${shellQuote(live)} archive ${shellQuote(recorded)} | tar -x -C ${shellQuote(dest)}`, superRoot, { timeoutSec: 120, signal: options.signal });
-    if (r.exitCode === 0) await materialiseSubmodulesAt(live, dest, recorded, depth + 1, options);
+    // pipefail: BSD tar exits 0 on the empty stdin a failed `git archive`
+    // leaves it, so without it a missing recorded commit materialises as an
+    // empty directory posing as the authentic base tree.
+    const r = await runShell(`set -o pipefail; git -C ${shellQuote(live)} archive ${shellQuote(recorded)} | tar -x -C ${shellQuote(dest)}`, superRoot, { timeoutSec: 120, signal: options.signal });
+    if (r.exitCode !== 0) {
+      throw new Error(`could not materialise submodule ${rel} at ${recorded}: ${r.output.trim().slice(-300)}`);
+    }
+    await materialiseSubmodulesAt(live, dest, recorded, depth + 1, options);
   }
 }

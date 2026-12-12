@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- Fresh-iteration P0/P1 pass, by family:
+  - Planning intent is one persisted record: entering planning over a
+    paused/done/building contract (bare `/c:plan` included, after restart,
+    fork, or takeover) marks new-topic work in the session entry, so
+    `/c:build` routes close-first instead of silently resuming the old
+    build; footer/`/c:status` derive next-step from the same intent (and a
+    stale PASS is named stale), freeze-settle outcomes are announced, and
+    starting fresh from one's own builder tab asks before stranding it.
+  - `/c:commit`/`/c:abandon` re-prove contract identity across dialogs and
+    the editor and delete only their own base anchors; a refused repo or a
+    failed git listing refuses by name instead of committing a partial set;
+    editor-removed files downgrade a bound PASS to a named commit-anyway;
+    files dirty at freeze are marked in the editor; Contract's own staging
+    is rolled back on failure.
+  - Lockfiles enter proof keys and base overlays by bytes and are exempt
+    from the oversize hard failure — a dependency change rewriting a large
+    lockfile can pass again.
+  - PASS requires execution evidence (a test command actually ran); Mocha
+    nested identities and VSTest lines attribute, colocated Rust tests are
+    test-bearing by content with test-region transplant onto the base,
+    requirements-era Python layouts are detected, declared workspace globs
+    (`libs/*`) are scanned, and auto-detected watch scripts are one-shot
+    normalized (`CI=true` in gate envs besides).
+  - Gate and fail-before copies remap installs like `ct_try` (editable
+    `.pth`/PEP 660 finders repointed at the copy); "git failed" no longer
+    reads as "nothing changed" at the listing seam (checked listings,
+    deletion/typechange-complete freeze dirt, `pipefail` submodule
+    materialisation marking proofs unproved, anchored snapshots verified).
+  - `/c:check` never advances a live build and is ephemeral (writes
+    nothing, formats nothing) from a planning session.
+  - `ct_try` shells get cache redirections as an `export …;` prefix (valid
+    before chained/compound commands); the step budget is enforced in the
+    guards (refused tool calls force a final answer) with last-answer
+    salvage across tool boundaries; credential files are refused to the
+    read tools too; the scratch snapshot commit never inherits global
+    signing config and its failures are disclosed; the trier is told the
+    copy's git is synthetic and gitignored files are absent.
+
 - Commands are `/c:plan`, `/c:build`, `/c:check`, `/c:commit`, `/c:abandon`,
   `/c:status` (renamed from `/contract:*`).
 - One build-intent table routes `/c:build` (`buildIntentFor`): a conversation that

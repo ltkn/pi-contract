@@ -683,7 +683,7 @@ test("a resumed pass resets the stall budget and hands the new builder the last 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("starting a builder over a running build asks first; the owning session never asks", async () => {
+test("starting a builder over a running build asks first; the owning session asks before stranding itself", async () => {
   const { dir, head } = repoWithDoneContract();
   const activePath = path.join(dir, ".pi/contract/active.json");
   const sessionFile = path.join(dir, "other-plan.jsonl");
@@ -710,16 +710,24 @@ test("starting a builder over a running build asks first; the owning session nev
   await build("", ctx);
   assert.equal(counters.newSessions, 1, "confirming starts the replacement builder");
 
-  // The owning session restarting its own build needs no confirmation.
+  // The owning session starting fresh (not --here) asks too: the new claim
+  // would strand this tab as unguarded plain Pi. Declining starts nothing;
+  // confirming restarts in a fresh session.
   fs.writeFileSync(activePath, JSON.stringify({ name: "old-change", phase: "building", builderSession: sessionFile, baseSha: head, repos: [], createdAt: 1 }));
   selectCalls = 0;
   ctx.ui.select = async () => {
     selectCalls++;
-    return "Leave it running";
+    return "Stay in this session";
+  };
+  await build("", ctx);
+  assert.equal(counters.newSessions, 1, "declining the own-tab ask starts nothing");
+  assert.equal(selectCalls, 1);
+  ctx.ui.select = async () => {
+    selectCalls++;
+    return "Start a fresh builder anyway";
   };
   await build("", ctx);
   assert.equal(counters.newSessions, 2);
-  assert.equal(selectCalls, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1615,7 +1623,10 @@ test("/c:commit binds the PASS to its tree, and the editor list is the whole lis
     },
   };
   await commit("", ctx2);
-  assert.equal(selects.length, 0, "a bound PASS needs no anyway-ask");
+  // Removing a file in the editor commits a subset never gated as a tree:
+  // the bound PASS downgrades to one explicit commit-anyway naming the subset.
+  assert.equal(selects.length, 1, "a bound PASS with files removed needs the subset anyway-ask");
+  assert.match(selects[0].message, /removed 1 file/);
   assert.ok(prefills.some((p) => p.includes("test/add.test.mjs")), "the editor shows the full list, not the first 20");
   const committed = git("show", "--name-only", "--pretty=format:", "HEAD");
   assert.ok(committed.includes("src/app.mjs"), committed);

@@ -590,7 +590,7 @@ function varRefs(text: string): string[] {
  * Segment-wise and case-insensitive, so `~/.SSH/ID_RSA` matches while
  * `process.env.NODE_ENV` and `.env.example` do not.
  */
-function isCredentialWord(word: string): boolean {
+export function isCredentialWord(word: string): boolean {
   const lower = word.toLowerCase();
   const segments = lower.split(/[/\s'";:]+/).filter(Boolean);
   for (const s of segments) {

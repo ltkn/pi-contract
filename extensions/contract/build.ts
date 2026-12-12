@@ -14,7 +14,7 @@ import { askRunCommand, forgetDecidedCommands } from "./dialog.ts";
 import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
-import { sessionKey } from "./plan.ts";
+import { isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
@@ -319,12 +319,16 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   });
 
   pi.registerCommand("c:check", {
-    description: "Run Contract's gate now on the active change (format runs in the real tree; build, tests, lint and fail-before run in a private copy).",
+    description: "Run Contract's gate now on the active change (build, tests, lint and fail-before run in a private copy; format runs in the real tree except from a planning session, where the check is ephemeral and writes nothing).",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
       const { config } = readConfig(ctx.cwd);
       const notifyGateError = (err: unknown) =>
         ctx.ui.notify(`Contract: the gate did not run (${err instanceof Error ? err.message : String(err)}).`, "error");
+      // Every exit refreshes the footer: the adhoc path, gate errors and
+      // early returns must not strand the last progress string (set below)
+      // as the standing status line.
+      const done = (): void => onPhaseChange?.(ctx);
       // Phase-boundary narration in the footer line (restored by the refresh
       // below): a gate can run for many minutes with nothing to show.
       const gateProgress = (message: string): void => {
@@ -342,6 +346,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         } catch (err) {
           notifyGateError(err);
         }
+        done();
         return;
       }
       // Gating a live build from a session that does not own it races the
@@ -350,13 +355,17 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       if (active.phase === "building" && active.builderSession && active.builderSession !== sessionKey(ctx)) {
         if (!ctx.hasUI) {
           ctx.ui.notify(`Contract: "${active.name}" is building in another session; refusing to gate its tree from here without anyone to ask.`, "warning");
+          done();
           return;
         }
         const choice = await ctx.ui.select(
           `Contract "${active.name}" is building in another session. Run the gate here anyway? It formats the real tree the builder is editing; the builder's own ct_done gate still runs afterwards.`,
           ["Gate it anyway", "Leave it running"],
         );
-        if (choice !== "Gate it anyway") return;
+        if (choice !== "Gate it anyway") {
+          done();
+          return;
+        }
       }
       const change = readChange(ctx.cwd, active.name);
       // Snapshot the state this verdict will judge, before the long gate
@@ -372,18 +381,25 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         generation: change?.specGeneration ?? 0,
       };
       ctx.ui.notify("Contract: gate running…", "info");
+      // From a planning session the check is read-only w.r.t. the real tree:
+      // ephemeral (format skipped, no verdict written) — planning's promise
+      // is that nothing is written here. Only ct_done gates the builder's tree.
+      const ephemeral = isPlanningSession(ctx);
       let gate: Awaited<ReturnType<typeof runGate>>;
       try {
-        gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [], onProgress: gateProgress });
+        gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [], ephemeral, onProgress: gateProgress });
       } catch (err) {
         notifyGateError(err);
+        done();
         return;
       }
-      // A check is a verdict either way: move the phase so the footer and
-      // the commit step agree with it — pass advances to done, a fail on a
-      // done contract drops it back to paused (the built tree no longer
-      // matches the verdict that closed it). Only when the record is still
-      // exactly the one judged.
+      // A check moves the phase only where that cannot lie: pass advances a
+      // paused contract to done, a fail on a done contract drops it back to
+      // paused. A live build (`building`) never advances from someone else's
+      // check — marking it done would let commit close the contract under
+      // its builder; the owning builder's ct_done is the sole arbiter of
+      // done. A planning contract never advances either. Only when the
+      // record is still exactly the one judged.
       const now = readActive(ctx.cwd);
       const unchanged =
         now !== undefined &&
@@ -391,11 +407,11 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         now.phase === snapshot.phase &&
         now.builderSession === snapshot.builderSession &&
         (readChange(ctx.cwd, now.name)?.specGeneration ?? 0) === snapshot.generation;
-      if (unchanged) {
-        if (gate.ok && now.phase !== "done" && now.phase !== "planning") writeActive(ctx.cwd, { ...now, phase: "done" });
+      if (unchanged && !ephemeral) {
+        if (gate.ok && now.phase === "paused") writeActive(ctx.cwd, { ...now, phase: "done" });
         else if (!gate.ok && now.phase === "done") writeActive(ctx.cwd, { ...now, phase: "paused" });
       }
-      onPhaseChange?.(ctx);
+      done();
       ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
     },
   });

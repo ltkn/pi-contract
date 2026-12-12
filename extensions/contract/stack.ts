@@ -33,13 +33,27 @@ function scriptCommand(cwd: string, names: string[]): string | undefined {
   const pkg = readJson(path.join(cwd, "package.json"));
   const scripts = (pkg?.scripts ?? {}) as Record<string, unknown>;
   for (const name of names) {
-    if (usableScript(scripts, name)) return `npm run ${name}`;
+    if (!usableScript(scripts, name)) continue;
+    const body = String(scripts[name]);
+    // One-shot normalization for auto-detected scripts only (user overrides
+    // pass through untouched): runners whose bare/script form watches by
+    // default would hang the gate for a full timeout per run. `CI=true` in
+    // the gate env covers the rest.
+    let suffix = "";
+    if (/\bvitest\b/.test(body) && !/\brun\b/.test(body) && !/--run\b/.test(body)) suffix = " -- run";
+    else if (/\bng\s+test\b/.test(body) && !/--watch=false/.test(body)) suffix = " -- --watch=false";
+    else if (/\bkarma\s+start\b/.test(body) && !/--single-run/.test(body)) suffix = " -- --single-run";
+    else if (/--watch(All)?\b(?!false)/.test(body) && !/--watch=false|--watchAll=false/.test(body)) suffix = " -- --watch=false";
+    return `npm run ${name}${suffix}`;
   }
   return undefined;
 }
 
 function subpackageRels(cwd: string): string[] {
-  const out: string[] = [];
+  const out = new Set<string>();
+  const add = (rel: string): void => {
+    if (fs.existsSync(path.join(cwd, rel, "package.json"))) out.add(rel);
+  };
   for (const base of ["apps", "packages"]) {
     let entries: string[] = [];
     try {
@@ -48,11 +62,43 @@ function subpackageRels(cwd: string): string[] {
       continue;
     }
     for (const name of entries) {
-      const rel = `${base}/${name}`;
-      if (fs.existsSync(path.join(cwd, rel, "package.json"))) out.push(rel);
+      if (name !== "node_modules") add(`${base}/${name}`);
     }
   }
-  return out;
+  // Declared workspace globs ("libs/*", explicit paths) are subpackages too —
+  // scanning only apps/packages made a `libs/*` monorepo look suite-less.
+  const declared = readJson(path.join(cwd, "package.json"))?.workspaces;
+  const patterns = Array.isArray(declared) ? declared : typeof declared === "object" && declared !== null ? (declared as { packages?: unknown }).packages : undefined;
+  if (Array.isArray(patterns)) {
+    for (const pat of patterns) {
+      if (typeof pat !== "string") continue;
+      if (pat.endsWith("/*")) {
+        const base = pat.slice(0, -2);
+        try {
+          for (const name of fs.readdirSync(path.join(cwd, base)).sort()) {
+            if (name !== "node_modules") add(`${base}/${name}`);
+          }
+        } catch {
+          /* declared but absent */
+        }
+      } else if (!pat.includes("*")) add(pat);
+    }
+  }
+  return [...out].sort();
+}
+
+/** Python test files in the conventional places — detection for projects with no pyproject/pytest.ini (requirements.txt-era layouts). */
+function hasPythonTests(cwd: string): boolean {
+  for (const dir of ["tests", "test", "src/tests", "src/test", "."]) {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(path.join(cwd, dir));
+    } catch {
+      continue;
+    }
+    if (entries.some((e) => /^test_.*\.py$/.test(e) || /_test\.py$/.test(e))) return true;
+  }
+  return false;
 }
 
 function workspaceCommand(cwd: string, script: string): string {
@@ -94,7 +140,7 @@ export function detectCommands(cwd: string, overrides: CommandOverrides = {}, ch
     found.build ??= `${gradle} build -x test`;
     found.test ??= `${gradle} test`;
   }
-  if (has("pyproject.toml") || has("pytest.ini") || has("setup.cfg")) {
+  if (has("pyproject.toml") || has("pytest.ini") || has("setup.cfg") || hasPythonTests(cwd)) {
     // The project's own venv interpreter when one stands in the tree —
     // gate copies link it whole (linkInstalls), so its packages are the
     // project's, unlike the host interpreter's.
@@ -125,7 +171,9 @@ export function detectCommands(cwd: string, overrides: CommandOverrides = {}, ch
     for (const key of ["format", "build", "test", "lint"] as const) {
       if (found[key]) continue;
       const anySub = subs.some((rel) => usableScript(((readJson(path.join(cwd, rel, "package.json"))?.scripts ?? {}) as Record<string, unknown>), key));
-      if (subs.length === 0 || anySub) found[key] = workspaceCommand(cwd, key);
+      // Only when some scanned subpackage actually declares the script: a
+      // workspace-wide command matching nothing exits 0 having run no tests.
+      if (anySub) found[key] = workspaceCommand(cwd, key);
     }
   } else if (subs.length > 0) {
     const selected = subs.filter((rel) => changedPaths.some((p) => p === rel || p.startsWith(`${rel}/`)));

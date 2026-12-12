@@ -9,6 +9,7 @@
 import path from "node:path";
 import { landingPath, realPathOrSelf } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
+import { isCredentialWord } from "./risk.ts";
 import { runFreshSession, type TrySdk } from "./try.ts";
 
 export interface ExploreResult {
@@ -25,16 +26,28 @@ export interface ExploreResult {
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 /** Keep an explore session's reads inside the given roots — and nowhere else (shared temp holds other sessions' copies). */
-export function exploreGuardFactory(roots: readonly string[]) {
+export function exploreGuardFactory(roots: readonly string[], maxSteps?: number) {
   const home = roots[0] ?? "";
   const allowedRoots = [...roots].map(realPathOrSelf);
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
+    let toolCalls = 0;
     pi.on("tool_call", (e: any) => {
+      if (maxSteps && maxSteps > 0) {
+        toolCalls++;
+        if (toolCalls > maxSteps) {
+          return { block: true, reason: `Budget spent (${maxSteps} tool calls). Answer now, in the Answer / Files / Uncertainties form, from what you have.` };
+        }
+      }
       if (!READ_TOOLS.has(String(e.toolName ?? ""))) return { block: true, reason: "ct_explore is read-only." };
       const target = String((e.input as Record<string, unknown> | undefined)?.path ?? "");
       if (!target) return undefined;
+      // The same credential rule the shell path enforces: a real-tree read
+      // must not quote secret values into the asking session's transcript.
+      if (isCredentialWord(target)) {
+        return { block: true, reason: `Refused in ct_explore: ${target} names a credential file. Answer without it — say the configuration lives there, not its values.` };
+      }
       const absolute = landingPath(home, target);
       const inside = allowedRoots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
       if (!inside) {
@@ -62,7 +75,7 @@ export async function runExplore(options: {
     cwd: options.cwd,
     systemPrompt: EXPLORER_SYSTEM,
     guardName: "contract-explore-guard",
-    guardFactory: exploreGuardFactory(options.roots),
+    guardFactory: exploreGuardFactory(options.roots, options.maxSteps),
     tools: ["read", "grep", "find", "ls"],
     modelRef: options.modelRef,
     promptText: exploreBrief(options.question, options.maxSteps),
