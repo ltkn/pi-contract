@@ -17,12 +17,14 @@ programmatic gate decide "done" (`ct_done`).
   over building/paused/done; refuses when the tree cannot be snapshotted;
   re-proves owner + active record after the snapshot loop; mints fresh
   build evidence and stamps `frozenBy`; clears the old verdict),
-  `/contract:build` dispatch (fresh session via `ctx.newSession`, or
+  `/c:build` dispatch (fresh session via `ctx.newSession`, or
   `--here` in-session; builder claim is compare-and-swap, a frozen spec
   builds from any session — owner-aware routing, so a displaced planner
   builds directly; pending dispatches arm only their own session's freeze
-  generation and expire with their contract; `/contract:plan` refuses
-  inside the live builder session).
+  generation and expire with their contract; `/c:plan` refuses
+  inside the live builder session; one intent table (`buildIntentFor`) routes
+  `/c:build` — freeze vs resume vs build-frozen vs close-first, so a new-topic
+  plan over a paused contract closes it first instead of resuming it).
   Planning ownership is reconciled on session restore (fork/resume).
   Persisted session keys prefer the session file, then Pi's session id —
   never the per-process ephemeral counter.
@@ -32,7 +34,9 @@ programmatic gate decide "done" (`ct_done`).
   verdict), `ct_done` (gate + weighted-score stall attempts; paused-phase
   calls record tests without gating; a red gate after PASS drops to
   paused; reported tests normalized/deduped, drops named; an aborted gate
-  records nothing; PASS/pause ping via `notify.ts`), `/contract:check`
+  records nothing; PASS/pause ping via `notify.ts`; file guard also refuses
+  installed-dependency trees (`node_modules`/.venv/site-packages) the gate links
+  rather than copies), `/c:check`
   (asks before gating another session's build; verdict moves the phase
   both ways, only for the exact record snapshot).
 - `gate.ts` — per contract repository: format in the real tree (sandboxed,
@@ -43,7 +47,9 @@ programmatic gate decide "done" (`ct_done`).
   parametrize/`@RepeatedTest` rows counted; oversize test/harness files are
   named failures), format re-listing so
   format-created files are judged and named (`formatChanged`), and
-  per-file fail-before proof (each new test
+  per-file fail-before proof (delta-based obligation — a file owes proof only
+  where its case count grew, byte-identical moves excepted, so refactors pass
+  on the existing suite; each obligated test
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
   and rebuilt after overlay, today's harness (config, test files,
@@ -75,11 +81,14 @@ programmatic gate decide "done" (`ct_done`).
   loader and session alike so a scratch copy's `.pi/settings.json` cannot
   configure shells or installs. Runs are step-budgeted, not time-capped
   (Esc still stops them, races the prompt, and salvages partial answers);
-  at most two scratch copies run at once. Known gap: no env scrub (shared process).
+  at most two scratch copies run at once; the guard defaults every bash
+  call's timeout (600s) so one hung step cannot hold the asking turn. Known
+  gap: no env scrub (shared process).
 - `explore.ts` — `ct_explore`: read-only SDK session in the real project
   (tools `read/grep/find/ls` only, reads guarded to the contract's repos —
-  shared temp excluded — usage recorded with `pi.appendUsage`; step-budgeted,
-  not time-capped).
+  shared temp excluded). Both fresh tools run through the one
+  `runFreshSession` runner in `try.ts` (deadline, step budget, salvage, usage
+  recorded with `pi.appendUsage` for both).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule, a shell lexer (quote removal and
@@ -87,7 +96,13 @@ programmatic gate decide "done" (`ct_done`).
   redirects, heredoc bodies as data unless fed to a shell, substitutions
   judged recursively, per-verb destination operands, assignment-tracked
   env printing, mutating-git verbs askable even sandboxed — exempt only in
-  a disposable temp copy); `sandbox.ts` — proven OS sandbox (seatbelt/bwrap
+  a disposable temp copy; sandbox-first policy: where a sandbox wraps the
+  command it is the write boundary, unsandboxed write judging is frozen
+  degraded mode, and the lexer grows only for risks a sandbox cannot
+  contain); `dialog.ts` — the one shell-dialog policy shared by plan/build
+  (hard classes remembered per exact command, mutating git/installs per kind
+  when the human picks "Always this kind this session"); `sandbox.ts` —
+  proven OS sandbox (seatbelt/bwrap
   probe; `.git`/`.pi` denied whether or not they exist yet, env-derived
   cache roots incl. lock files, `unprotectTemp` for disposable copies);
   `git.ts` — git listing/copying (`repoProblem` names missing/non-git roots

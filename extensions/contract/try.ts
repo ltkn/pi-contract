@@ -23,7 +23,15 @@ export interface TryResult {
   filesChanged: string[];
   stoppedBy?: "steps" | "time" | "aborted";
   ms: number;
+  provider?: string;
+  model?: string;
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  costs: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  cost: number;
 }
+
+/** Default per-bash-call timeout for trier shells that set none: a hung step dies inside the run (partial answers salvage) instead of hanging the asking turn until Esc. */
+export const DEFAULT_BASH_TIMEOUT_SEC = 600;
 
 interface TrySdkSession {
   prompt(text: string): Promise<void>;
@@ -186,6 +194,135 @@ export async function createFreshSession(
   return { session: created.session };
 }
 
+export interface FreshRunResult {
+  answer: string;
+  stoppedBy?: "steps" | "time" | "aborted";
+  ms: number;
+  provider?: string;
+  model?: string;
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  costs: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  cost: number;
+  commandsRun: string[];
+}
+
+/**
+ * The one fresh-session runner behind ct_try and ct_explore: deadline,
+ * step budget with one steering nudge, post-tool-only answer salvage, and
+ * usage capture. Both tools differ only in prompt, tools, and guard — the
+ * lifecycle (and its accounting) lives here once so the two cannot drift.
+ */
+export async function runFreshSession(options: {
+  sdk?: TrySdk;
+  cwd: string;
+  systemPrompt: string;
+  guardName: string;
+  guardFactory: FreshLoaderOptions["guardFactory"];
+  tools: string[];
+  modelRef?: string;
+  promptText: string;
+  label: string;
+  steerText: string;
+  maxSteps: number;
+  timeoutSec?: number;
+  signal?: AbortSignal;
+  onActivity?: (text: string) => void;
+}): Promise<FreshRunResult> {
+  const started = Date.now();
+  const result: FreshRunResult = {
+    answer: "",
+    ms: 0,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: 0,
+    commandsRun: [],
+  };
+  let session: TrySdkSession | undefined;
+  let stoppedBy: FreshRunResult["stoppedBy"];
+  let toolCalls = 0;
+  let steered = false;
+  const texts: string[] = [];
+  const stop = (by: NonNullable<FreshRunResult["stoppedBy"]>): void => {
+    stoppedBy ??= by;
+    void Promise.resolve(session?.abort()).catch(() => {});
+  };
+  // No time cap unless a caller sets one (the step budget bounds the run;
+  // Esc still stops it): the deadline races the prompt so an unsettled
+  // session after abort cannot hang the asking turn, and partial answers
+  // are salvaged either way.
+  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : undefined;
+  const deadline = sessionDeadline(options.signal, timeoutSec, stop);
+  try {
+    const sdk = options.sdk ?? (await loadSdk());
+    const created = await createFreshSession(sdk, {
+      cwd: options.cwd,
+      systemPrompt: options.systemPrompt,
+      guardName: options.guardName,
+      guardFactory: options.guardFactory,
+      tools: options.tools,
+      modelRef: options.modelRef,
+    });
+    session = created.session;
+    if (stoppedBy) void Promise.resolve(session.abort()).catch(() => {});
+    const unsubscribe = session.subscribe((ev: any) => {
+      if (ev.type === "tool_execution_start") {
+        // Text before a tool call is narration ("let me check…"), not the
+        // answer: only what follows the last tool call goes back.
+        texts.length = 0;
+        toolCalls++;
+        options.onActivity?.(`${toolCalls}/${options.maxSteps} tool calls`);
+        if (toolCalls >= options.maxSteps && !steered) {
+          steered = true;
+          void Promise.resolve(session?.steer(options.steerText)).catch(() => {});
+        } else if (toolCalls >= options.maxSteps + 5) {
+          stop("steps");
+        }
+      }
+      if (ev.type === "message_end" && ev.message?.role === "assistant") {
+        const u = ev.message.usage ?? {};
+        result.tokens.input += Number(u.input ?? 0);
+        result.tokens.output += Number(u.output ?? 0);
+        result.tokens.cacheRead += Number(u.cacheRead ?? 0);
+        result.tokens.cacheWrite += Number(u.cacheWrite ?? 0);
+        result.cost += Number(u.cost?.total ?? (typeof u.cost === "number" ? u.cost : 0));
+        result.costs.input += Number(u.cost?.input ?? 0);
+        result.costs.output += Number(u.cost?.output ?? 0);
+        result.costs.cacheRead += Number(u.cost?.cacheRead ?? 0);
+        result.costs.cacheWrite += Number(u.cost?.cacheWrite ?? 0);
+        if (typeof ev.message.provider === "string") result.provider = ev.message.provider;
+        if (typeof ev.message.model === "string") result.model = ev.message.model;
+        for (const part of ev.message.content ?? []) {
+          if (part.type === "text" && typeof part.text === "string" && part.text.trim()) texts.push(part.text);
+          if (part.type === "toolCall" && part.name === "bash") {
+            const cmd = String(part.arguments?.command ?? "").replace(/\s+/g, " ").trim();
+            if (cmd) result.commandsRun.push(cmd.slice(0, 160));
+          }
+        }
+      }
+    });
+    try {
+      await Promise.race([session.prompt(options.promptText), deadline.expired]);
+    } finally {
+      unsubscribe();
+    }
+    result.answer = texts.join("\n").trim();
+    if (stoppedBy) result.stoppedBy = stoppedBy;
+  } catch (e) {
+    // Salvage whatever the sub-session managed to say before the failure/stop.
+    result.answer = result.answer || texts.join("\n").trim() || `${options.label} failed: ${e instanceof Error ? e.message : String(e)}`;
+    if (stoppedBy) result.stoppedBy = stoppedBy;
+  } finally {
+    deadline.cancel();
+    try {
+      session?.dispose?.();
+    } catch {
+      /* already gone */
+    }
+  }
+  result.ms = Date.now() - started;
+  return result;
+}
+
 /**
  * The guard loaded into every ct_try session: refuse risky shells and
  * confine every tool the trier has — reads included — to the scratch roots
@@ -206,6 +343,9 @@ export function tryGuardFactory(
       const tool = String(e.toolName ?? "");
       const input = (e.input ?? {}) as Record<string, unknown>;
       if (tool === "bash") {
+        if (typeof input.timeout !== "number" || !Number.isFinite(input.timeout) || input.timeout <= 0) {
+          input.timeout = DEFAULT_BASH_TIMEOUT_SEC;
+        }
         const command = String(input.command ?? "");
         const sandboxed = workingSandbox() !== undefined;
         const risk = commandRisk(command, { cwd: home, writableRoots: roots, sandboxed });
@@ -268,7 +408,7 @@ export interface RunTryOptions {
 let activeTryRuns = 0;
 const tryWaiters: { wake: () => void }[] = [];
 
-function acquireTrySlot(signal?: AbortSignal): Promise<() => void> {
+function acquireTrySlot(signal?: AbortSignal, onQueued?: () => void): Promise<() => void> {
   const release = (): void => {
     activeTryRuns--;
     const next = tryWaiters.shift();
@@ -281,6 +421,7 @@ function acquireTrySlot(signal?: AbortSignal): Promise<() => void> {
     activeTryRuns++;
     return Promise.resolve(release);
   }
+  onQueued?.();
   return new Promise<() => void>((resolve, reject) => {
     const onAbort = (): void => {
       const at = tryWaiters.findIndex((w) => w.wake === wake);
@@ -302,9 +443,20 @@ function acquireTrySlot(signal?: AbortSignal): Promise<() => void> {
 export async function runTry(options: RunTryOptions): Promise<TryResult> {
   let release: (() => void) | undefined;
   try {
-    release = await acquireTrySlot(options.signal);
+    release = await acquireTrySlot(options.signal, () =>
+      options.onActivity?.("waiting for a free scratch slot — 2 scratch copies already running…"),
+    );
   } catch {
-    return { answer: "", commandsRun: [], filesChanged: [], stoppedBy: "aborted", ms: 0 };
+    return {
+      answer: "",
+      commandsRun: [],
+      filesChanged: [],
+      stoppedBy: "aborted",
+      ms: 0,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      cost: 0,
+    };
   }
   try {
     return await runTryInner(options);
@@ -315,7 +467,15 @@ export async function runTry(options: RunTryOptions): Promise<TryResult> {
 
 async function runTryInner(options: RunTryOptions): Promise<TryResult> {
   const started = Date.now();
-  const result: TryResult = { answer: "", commandsRun: [], filesChanged: [], ms: 0 };
+  const result: TryResult = {
+    answer: "",
+    commandsRun: [],
+    filesChanged: [],
+    ms: 0,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: 0,
+  };
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
   // Mirror the real layout (project and siblings keep their basenames
   // under one parent) so relative cross-repo references — `../core` path
@@ -355,24 +515,15 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
   };
   for (const dir of Object.values(cacheEnv)) fs.mkdirSync(dir, { recursive: true });
-  let session: TrySdkSession | undefined;
-  let stoppedBy: TryResult["stoppedBy"];
-  let toolCalls = 0;
-  let steered = false;
-  const texts: string[] = [];
-  const stop = (by: NonNullable<TryResult["stoppedBy"]>): void => {
-    stoppedBy ??= by;
-    void Promise.resolve(session?.abort()).catch(() => {});
-  };
-  // No time cap on a fresh run (the step budget bounds it; Esc still
-  // stops it): the controller is the signal every long step checks, so an
-  // abort is never decorative during the heaviest phase.
+  // The controller is the signal every long copy step checks, so an abort
+  // is never decorative during the heaviest phase. (The session run's own
+  // deadline — steps, optional time cap, Esc — lives in runFreshSession.)
   const ctl = new AbortController();
-  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : undefined;
-  const deadline = sessionDeadline(options.signal, timeoutSec, (by) => {
-    stop(by);
-    ctl.abort();
-  });
+  const onAbort = (): void => ctl.abort();
+  if (options.signal) {
+    if (options.signal.aborted) ctl.abort();
+    else options.signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     // A non-git folder or a missing/typo'd sibling copies empty through
     // listedFiles' swallowed git failure — refuse by name up front instead
@@ -397,6 +548,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       return result;
     }
     throwIfAborted(ctl.signal);
+    options.onActivity?.("copying workspace into scratch…");
     await copyWorktree(options.cwd, scratch, mainFiles, 0, { signal: ctl.signal, remap });
     for (let idx = 0; idx < siblingScratches.length; idx++) {
       throwIfAborted(ctl.signal);
@@ -407,52 +559,32 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       await initSnapshotRepo(dir, ctl.signal);
     }
 
+    options.onActivity?.("scratch ready — starting trier…");
     const sdk = options.sdk ?? (await loadSdk());
-    const created = await createFreshSession(sdk, {
+    const fresh = await runFreshSession({
+      sdk,
       cwd: scratch,
       systemPrompt: trierSystem(workingSandbox() !== undefined),
       guardName: "contract-try-guard",
       guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv }),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
       modelRef: options.modelRef,
+      promptText: tryBrief(options.question, options.maxSteps),
+      label: "ct_try",
+      steerText: "Budget spent: answer now, in the Commands / Result / Conclusion form, from what you have.",
+      maxSteps: options.maxSteps,
+      timeoutSec: options.timeoutSec,
+      signal: options.signal,
+      onActivity: options.onActivity,
     });
-    session = created.session;
-    if (stoppedBy) void Promise.resolve(session.abort()).catch(() => {});
-    const unsubscribe = session.subscribe((ev: any) => {
-      if (ev.type === "tool_execution_start") {
-        // Text before a tool call is narration ("let me check…"), not the
-        // answer: only what follows the last tool call goes back.
-        texts.length = 0;
-        toolCalls++;
-        options.onActivity?.(`${toolCalls}/${options.maxSteps} tool calls`);
-        if (toolCalls >= options.maxSteps && !steered) {
-          steered = true;
-          void Promise.resolve(
-            session?.steer("Budget spent: answer now, in the Commands / Result / Conclusion form, from what you have."),
-          ).catch(() => {});
-        } else if (toolCalls >= options.maxSteps + 5) {
-          stop("steps");
-        }
-      }
-      if (ev.type === "message_end" && ev.message?.role === "assistant") {
-        for (const part of ev.message.content ?? []) {
-          if (part.type === "text" && typeof part.text === "string" && part.text.trim()) texts.push(part.text);
-          if (part.type === "toolCall" && part.name === "bash") {
-            const cmd = String(part.arguments?.command ?? "").replace(/\s+/g, " ").trim();
-            if (cmd) result.commandsRun.push(cmd.slice(0, 160));
-          }
-        }
-      }
-    });
-    try {
-      // Race the prompt against the deadline: a session that never settles
-      // after abort must not hang the asking turn with it.
-      await Promise.race([session.prompt(tryBrief(options.question, options.maxSteps)), deadline.expired]);
-    } finally {
-      unsubscribe();
-    }
-    result.answer = texts.join("\n").trim();
-    if (stoppedBy) result.stoppedBy = stoppedBy;
+    result.answer = fresh.answer;
+    result.commandsRun = fresh.commandsRun;
+    result.stoppedBy = fresh.stoppedBy;
+    result.provider = fresh.provider;
+    result.model = fresh.model;
+    result.tokens = fresh.tokens;
+    result.costs = fresh.costs;
+    result.cost = fresh.cost;
 
     const statusOf = async (dir: string, rel: string): Promise<string[]> => {
       const status = await runShell("git status --porcelain", dir, { timeoutSec: 30 });
@@ -467,16 +599,10 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       ...(await Promise.all(siblingScratches.map((s) => statusOf(s.dest, s.rel)))).flat(),
     ].slice(0, 40);
   } catch (e) {
-    // Salvage whatever the trier managed to say before the failure/stop.
-    result.answer = result.answer || texts.join("\n").trim() || `ct_try failed: ${e instanceof Error ? e.message : String(e)}`;
-    if (stoppedBy) result.stoppedBy = stoppedBy;
+    result.answer = result.answer || `ct_try failed: ${e instanceof Error ? e.message : String(e)}`;
+    if ((e as { name?: string })?.name === "AbortError") result.stoppedBy ??= "aborted";
   } finally {
-    deadline.cancel();
-    try {
-      session?.dispose?.();
-    } catch {
-      /* already gone */
-    }
+    options.signal?.removeEventListener("abort", onAbort);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
   result.ms = Date.now() - started;

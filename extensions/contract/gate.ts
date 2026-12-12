@@ -957,6 +957,8 @@ export interface RunGateOptions {
   baseSha?: string | null;
   /** Ad-hoc run: write no gate.json and claim no contract proof. */
   ephemeral?: boolean;
+  /** Phase-boundary narration for long gates (format/copy/build/tests/fail-before); callers surface it in a tool update or the status line. */
+  onProgress?: (message: string) => void;
 }
 
 function gateLockPath(cwd: string): string {
@@ -1049,6 +1051,7 @@ async function runGateInner(
   const baseFor = (rel: string): string | null => state.baseShas?.[rel] ?? (rel === "." ? (state.baseSha ?? null) : null);
   const timeoutSec = config.gateTimeoutSec > 0 ? config.gateTimeoutSec : undefined;
   const signal = options.signal;
+  const progress = options.onProgress;
   const previous = options.ephemeral ? undefined : readGate(cwd, name);
   const proofKeys: Record<string, string> = { ...(previous?.failBeforeProofKeys ?? {}) };
 
@@ -1119,6 +1122,7 @@ async function runGateInner(
     const commands = detectCommands(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
     if (commands.format) {
       const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
+      progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
       const r = await runShell(sandboxCommand(commands.format, repo.root, [repo.root]), repo.root, {
         timeoutSec,
         signal,
@@ -1192,6 +1196,7 @@ async function runGateInner(
       // enter as negative deltas, and only a net loss is weakening.
       let dCases = 0;
       let dAsserts = 0;
+      let curAssertsTotal = 0;
       const shrank: string[] = [];
       const deletedNames: string[] = [];
       for (const rel of changed.filter(isTestPath)) {
@@ -1203,6 +1208,7 @@ async function runGateInner(
           if (current !== undefined) {
             dCases += countTestCases(current);
             dAsserts += countAssertions(current);
+            curAssertsTotal += countAssertions(current);
           }
           continue;
         }
@@ -1221,9 +1227,14 @@ async function runGateInner(
         const da = countAssertions(current) - countAssertions(base);
         dCases += dc;
         dAsserts += da;
+        curAssertsTotal += countAssertions(current);
         if (dc < 0 || da < 0) shrank.push(shown);
       }
-      if (dCases < 0 || dAsserts < 0) {
+      // Assertion-count drops alone are consolidation-shaped (a surviving
+      // assert inside a row/loop body executes many times but counts once):
+      // hard-fail on case loss, or when every assertion left the changed
+      // test files. The fail-before delta and the prompt carry the rest.
+      if (dCases < 0 || (dAsserts < 0 && curAssertsTotal === 0)) {
         const issue = `test cases fell across changed test files (${deletedNames.length ? `deleted: ${deletedNames.join(", ")}; ` : ""}net ${dCases} case(s), ${dAsserts} assertion(s); shrank: ${[...new Set(shrank)].join(", ")})`;
         weakening.push(issue);
         failures.push(`weakened test: ${issue}`);
@@ -1242,6 +1253,7 @@ async function runGateInner(
       continue;
     }
 
+    progress?.(`gate: copying ${repo.rel === "." ? "the project" : repo.rel} and running checks…`);
     const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
     try {
       try {
@@ -1261,6 +1273,7 @@ async function runGateInner(
           checks.push({ check, repo: repo.rel, status: "not configured" });
           return true;
         }
+        progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}…`);
         const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
         const ok = r.exitCode === 0;
         checks.push({ check, repo: repo.rel, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail: tail(r.output) }) });
@@ -1282,17 +1295,44 @@ async function runGateInner(
       // content, so an unchanged test reuses its proof instead of
       // rebuilding the base.
       const reportedHere = reportedFor(repo.rel);
-      // The proof obligation is *new* tests only: files absent at the base,
-      // plus whatever the builder reported. A pre-existing test file the
-      // change (or this gate's own format step) merely touched owes no
-      // fail-before — it cannot fail on the base for being reformatted, so
-      // obligating it loops forever; the weakening ledger above judges
-      // changed existing files. Deleted files are not provable (absent).
+      // Coverage counts cases in every changed/reported test file. The
+      // fail-before obligation is delta-based: a file owes proof only when
+      // it carries *new* cases — absent at the base, or more cases than it
+      // had there. A pre-existing file the change (or this gate's format
+      // step) merely touched, renamed byte-identically, or refactored under
+      // owes nothing: preservation cases pass on the base by definition, so
+      // obligating them loops forever (the suite staying green is their
+      // proof, and the weakening ledger above judges the delta). Deleted
+      // files are not provable (absent).
       const baseFiles = baseSha ? await filesAt(repo.root, baseSha) : new Set<string>();
-      const toProve = [...new Set([...changed.filter((rel) => isTestPath(rel) && !baseFiles.has(rel)), ...reportedHere])]
+      const counted = [...new Set([...changed.filter(isTestPath), ...reportedHere])]
         .filter((rel) => fs.existsSync(path.join(repo.root, rel)))
         .sort();
-      for (const rel of toProve) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
+      for (const rel of counted) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
+      const deletedBaseTexts = new Set<string>();
+      if (baseSha) {
+        for (const rel of changed.filter(isTestPath)) {
+          if (!fs.existsSync(path.join(repo.root, rel))) {
+            const gone = await readAt(repo.root, baseSha, rel);
+            if (gone !== null) deletedBaseTexts.add(gone);
+          }
+        }
+      }
+      const toProve: string[] = [];
+      for (const rel of counted) {
+        if (!baseFiles.has(rel)) {
+          const text = readTextFile(repo.root, rel);
+          if (text !== undefined && deletedBaseTexts.has(text)) continue; // a move, not new behaviour
+          toProve.push(rel);
+          continue;
+        }
+        if (!baseSha) {
+          toProve.push(rel);
+          continue;
+        }
+        const baseText = await readAt(repo.root, baseSha, rel);
+        if (countTestCases(readTextFile(repo.root, rel) ?? "") > countTestCases(baseText ?? "")) toProve.push(rel);
+      }
       if (baseSha && commands.test && toProve.length > 0) {
         const testCommand = commands.test;
         const buildCommand = commands.build;
@@ -1335,6 +1375,7 @@ async function runGateInner(
             uncached.push(rel);
           }
         }
+        if (uncached.length === 0 && toProve.length > 0) progress?.(`gate: fail-before proof cached for ${toProve.length} file(s)…`);
         if (uncached.length > 0) {
           const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
           try {
@@ -1390,6 +1431,7 @@ async function runGateInner(
                 const baseline = await runSuite();
                 for (const rel of uncached) {
                   const shown = shownRepoPath(repo.rel, rel);
+                  progress?.(`gate: fail-before proof for ${shown} on the base code…`);
                   const source = path.join(repo.root, rel);
                   const content = readTextFile(repo.root, rel);
                   if (!fs.existsSync(source)) {

@@ -38,7 +38,7 @@ function fakePi() {
 test("the extension registers the Contract commands and tools, with no pb names", () => {
   const { pi, commands, tools } = fakePi();
   contract(pi);
-  for (const name of ["contract:plan", "contract:build", "contract:check", "contract:commit", "contract:status", "contract:abandon"]) {
+  for (const name of ["c:plan", "c:build", "c:check", "c:commit", "c:status", "c:abandon"]) {
     assert.ok(commands.has(name), `missing command ${name}`);
   }
   for (const name of ["ct_try", "ct_explore", "ct_spec", "ct_done"]) {
@@ -78,6 +78,14 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
   if (useKey.input.command !== 'curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/') {
     assert.ok(!useKey.input.command.includes(".m2/repository"), "ct_try's sandbox must not grant the real build caches");
   }
+  // A bash call that sets no timeout gets the guard's default, so one hung
+  // step cannot hold the asking turn until Esc; an explicit timeout stands.
+  const untimed = { command: "sleep 9999" } as { command: string; timeout?: number };
+  handler({ toolName: "bash", input: untimed });
+  assert.equal(untimed.timeout, 600);
+  const timed = { command: "sleep 5", timeout: 30 } as { command: string; timeout?: number };
+  handler({ toolName: "bash", input: timed });
+  assert.equal(timed.timeout, 30);
 });
 
 test("ct_try runs a scratch SDK session and returns its answer", async () => {
@@ -158,6 +166,12 @@ test("the builder guard refuses .git and .pi writes, judged where they land", as
   assert.equal((await write(".pi/extensions/evil.ts"))?.block, true);
   assert.equal(await write("notes.txt"), undefined);
   assert.equal(await handler({ toolName: "edit", input: { path: "src/code.mjs" } }, ctx), undefined);
+  // Installed dependencies are linked into gate copies: editing them would
+  // prove the gate against edited library code that never ships.
+  assert.equal((await write("node_modules/pkg/index.js"))?.block, true);
+  assert.match((await write("node_modules/pkg/index.js"))?.reason ?? "", /installed dependencies/);
+  assert.equal((await write(".venv/lib/python3.12/site-packages/x.py"))?.block, true);
+  assert.equal(await write("src/node_modules-notes.txt"), undefined, "only exact install segments block");
 });
 
 test("ct_spec refuses a contract with no Done-when lines, then freezes a real one", async () => {
@@ -180,7 +194,7 @@ test("ct_spec refuses a contract with no Done-when lines, then freezes a real on
     ui: { notify: () => {}, select: async () => "Refuse it" },
     model: undefined,
   };
-  const planHandler = (commands.get("contract:plan") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
+  const planHandler = (commands.get("c:plan") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
   await planHandler("", ctx);
   const specTool = tools.get("ct_spec") as unknown as {
     execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<{ content: { text: string }[] }>;
@@ -255,7 +269,7 @@ test("ct_try refuses an oversized copy before running anything", async () => {
   assert.match(result.answer, /ct_try refused/);
 });
 
-test("/contract:check with no active contract gates the tree instead of dead-ending", async () => {
+test("/c:check with no active contract gates the tree instead of dead-ending", async () => {
   const { execFileSync } = await import("node:child_process");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-check-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
@@ -278,7 +292,7 @@ test("/contract:check with no active contract gates the tree instead of dead-end
     ui: { notify: (text: string) => notes.push(text), select: async () => "Refuse it", setStatus: () => {} },
     model: undefined,
   };
-  const handler = (commands.get("contract:check") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
+  const handler = (commands.get("c:check") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
   await handler("", ctx);
   assert.ok(notes.some((n) => n.includes("no active contract")), notes.join("\n"));
   assert.ok(notes.some((n) => n.includes("Contract gate PASS")), notes.join("\n"));
@@ -301,7 +315,7 @@ test("the footer status line carries the next step for the phase", async () => {
   for (const handler of handlers.get("session_start") ?? []) {
     await (handler as (e: unknown, c: unknown) => Promise<void>)({}, ctx);
   }
-  assert.ok(statuses.some((s) => s === "contract · cancel-order · paused · next: /contract:build <direction>"), statuses.join("\n"));
+  assert.ok(statuses.some((s) => s === "contract · cancel-order · paused · next: /c:build <direction>"), statuses.join("\n"));
 });
 
 /** A repo whose previous contract finished (`done`, spec frozen at generation 1). */
@@ -350,14 +364,14 @@ function lifecycleCtx(dir: string, sessionFile: string, counters: { newSessions:
   return ctx;
 }
 
-test("/contract:build while planning over a done contract says commit or abandon it first, and arms nothing", async () => {
+test("/c:build while planning over a done contract says commit or abandon it first, and arms nothing", async () => {
   const { dir } = repoWithDoneContract();
   const { pi, commands, tools, handlers, sent } = fakePi();
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.equal(counters.newSessions, 0, "the old done contract must not be rebuilt");
   assert.ok(!sent.some((t) => t.includes("[contract:freeze]")), `no freeze prompt may be sent over a done contract, got: ${sent.join("\n")}`);
   // And nothing stays armed: closing the done contract and freezing the
@@ -377,14 +391,37 @@ test("/contract:build while planning over a done contract says commit or abandon
   for (const handler of handlers.get("agent_settled") ?? []) {
     await (handler as (e: unknown, c: unknown) => unknown)({ aborted: false }, ctx);
   }
-  assert.ok(!sent.some((t) => t.startsWith("/contract:build")), "a voluntary freeze after close must not dispatch a build");
+  assert.ok(!sent.some((t) => t.startsWith("/c:build")), "a voluntary freeze after close must not dispatch a build");
   assert.equal(counters.newSessions, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("the build dispatches only on the freeze this /contract:build asked for, not a stale frozen spec", async () => {
+test("/c:build over a paused contract refuses to resume it when this conversation named a new topic, and resumes after /c:plan off", async () => {
   const { dir } = repoWithDoneContract();
-  // The done contract is closed (as /contract:commit leaves it): only then
+  // Same fixture, paused instead of done.
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string };
+  active.phase = "paused";
+  fs.writeFileSync(activePath, JSON.stringify(active));
+  const { pi, commands, sent } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("brand new topic", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.equal(counters.newSessions, 0, "the paused contract must not silently resume over a new-topic plan");
+  assert.ok(!sent.some((t) => t.includes("[contract:freeze]")), "no freeze may be dispatched over the paused contract");
+  assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "paused");
+  // Leaving the new topic restores the resume reading of the same command.
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("off", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.equal(counters.newSessions, 1, "bare /c:build after /c:plan off resumes the paused build");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the build dispatches only on the freeze this /c:build asked for, not a stale frozen spec", async () => {
+  const { dir } = repoWithDoneContract();
+  // The done contract is closed (as /c:commit leaves it): only then
   // may a new plan freeze — over a done contract ct_spec now refuses.
   fs.rmSync(path.join(dir, ".pi/contract/active.json"));
   const { pi, commands, tools, handlers, sent } = fakePi();
@@ -396,13 +433,13 @@ test("the build dispatches only on the freeze this /contract:build asked for, no
       await (handler as (e: unknown, c: unknown) => unknown)({ aborted }, ctx);
     }
   };
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
 
   // The planner asks a clarifying question instead of freezing: settling must not dispatch the old spec.
   await runSettled(false);
   assert.equal(counters.newSessions, 0);
-  assert.ok(!sent.some((t) => t.startsWith("/contract:build")), "no build may be dispatched on the stale spec");
+  assert.ok(!sent.some((t) => t.startsWith("/c:build")), "no build may be dispatched on the stale spec");
 
   // The planner now freezes the new contract; settling arms exactly that build.
   const specTool = tools.get("ct_spec") as unknown as {
@@ -417,10 +454,10 @@ test("the build dispatches only on the freeze this /contract:build asked for, no
   );
   sent.length = 0;
   await runSettled(false);
-  assert.ok(sent.some((t) => t.startsWith("/contract:build")), `expected the build redispatch, got: ${sent.join("\n")}`);
+  assert.ok(sent.some((t) => t.startsWith("/c:build")), `expected the build redispatch, got: ${sent.join("\n")}`);
 
   // The redispatched command starts the build of the new contract, once.
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.equal(counters.newSessions, 1);
   assert.ok(counters.builderSent.some((t) => t.includes("New change")), counters.builderSent.join("\n"));
   const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { name: string; phase: string };
@@ -429,7 +466,7 @@ test("the build dispatches only on the freeze this /contract:build asked for, no
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit offers only uncommitted files and ends the contract", async () => {
+test("/c:commit offers only uncommitted files and ends the contract", async () => {
   const { dir } = repoWithDoneContract();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
   // The builder's change to a.txt was already committed by hand; b.txt is still uncommitted.
@@ -455,7 +492,7 @@ test("/contract:commit offers only uncommitted files and ends the contract", asy
     },
     model: undefined,
   };
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(shown[0]?.includes("no gate run yet"), shown[0]);
   assert.ok(shown[0]?.includes("b.txt"), shown[0]);
   assert.ok(!(shown[0]?.includes("a.txt") ?? true), `already-committed a.txt must not be offered again:\n${shown[0]}`);
@@ -632,7 +669,7 @@ test("a resumed pass resets the stall budget and hands the new builder the last 
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("keep going", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("keep going", ctx);
   assert.equal(counters.newSessions, 1);
   const prompt = counters.builderSent.join("\n");
   assert.match(prompt, /MARKER_FAILURE/);
@@ -661,7 +698,7 @@ test("starting a builder over a running build asks first; the owning session nev
     selectCalls++;
     return "Leave it running";
   };
-  const build = (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const build = (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   await build("", ctx);
   assert.equal(counters.newSessions, 0, "declining must not start a second builder");
   assert.equal(selectCalls, 1);
@@ -693,7 +730,7 @@ test("ct_spec refuses to freeze over a running build", async () => {
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
   const result = await spec.execute(
     "1",
@@ -709,11 +746,11 @@ test("ct_spec refuses to freeze over a running build", async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:abandon ends tracking after confirmation and leaves the files alone", async () => {
+test("/c:abandon ends tracking after confirmation and leaves the files alone", async () => {
   const { dir } = repoWithDoneContract();
   const { pi, commands } = fakePi();
   contract(pi);
-  const abandon = (commands.get("contract:abandon") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const abandon = (commands.get("c:abandon") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   const mkCtx = (choice: string) => ({
     cwd: dir,
     hasUI: true,
@@ -730,7 +767,7 @@ test("/contract:abandon ends tracking after confirmation and leaves the files al
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:check PASS moves a paused contract to done", async () => {
+test("/c:check PASS moves a paused contract to done", async () => {
   const { dir, builderFile } = builderRepo();
   const activePath = path.join(dir, ".pi/contract/active.json");
   const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
@@ -740,18 +777,18 @@ test("/contract:check PASS moves a paused contract to done", async () => {
   const notes: string[] = [];
   const ctx = builderCtx(dir, path.join(dir, "check.jsonl"));
   (ctx.ui as { notify: (t: string) => void }).notify = (t) => notes.push(t);
-  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(notes.some((n) => n.includes("Contract gate PASS")), notes.join("\n"));
   assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "done");
   assert.equal(builderFile.endsWith("builder.jsonl"), true);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:check asks before gating a build owned by another session; the owner never asks", async () => {
+test("/c:check asks before gating a build owned by another session; the owner never asks", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands } = fakePi();
   contract(pi);
-  const check = (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const check = (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   const asked: string[] = [];
   const stranger = builderCtx(dir, path.join(dir, "stranger.jsonl"));
   (stranger.ui as { select: (m: string, c: string[]) => Promise<string> }).select = async (m) => {
@@ -775,7 +812,7 @@ test("/contract:check asks before gating a build owned by another session; the o
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:check FAIL on a done contract drops it back to paused", async () => {
+test("/c:check FAIL on a done contract drops it back to paused", async () => {
   const { dir, builderFile } = builderRepo();
   // Break the build again after its pass: the tree no longer matches the verdict.
   fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
@@ -787,31 +824,31 @@ test("/contract:check FAIL on a done contract drops it back to paused", async ()
   const notes: string[] = [];
   const ctx = builderCtx(dir, builderFile);
   (ctx.ui as { notify: (t: string) => void }).notify = (t) => notes.push(t);
-  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(notes.some((n) => n.includes("Contract gate FAIL")), notes.join("\n"));
   assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "paused");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:check passing from the planning phase does not mark it done", async () => {
+test("/c:check passing from the planning phase does not mark it done", async () => {
   const { dir, builderFile } = builderRepo();
   const activePath = path.join(dir, ".pi/contract/active.json");
   const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
   fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "planning", builderSession: undefined }));
   const { pi, commands } = fakePi();
   contract(pi);
-  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", builderCtx(dir, builderFile));
+  await (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", builderCtx(dir, builderFile));
   const after = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string };
   assert.equal(after.phase, "planning", "no builder ran, so a green gate must not call this done");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:check verdict does not move a successor build that started while it ran", async () => {
+test("/c:check verdict does not move a successor build that started while it ran", async () => {
   const { dir, builderFile } = builderRepo({ sleepSec: 3 });
   const activePath = path.join(dir, ".pi/contract/active.json");
   const { pi, commands } = fakePi();
   contract(pi);
-  const check = (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const check = (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   const pending = check("", builderCtx(dir, builderFile));
   // While the gate runs, another session starts its own builder pass.
   await new Promise((r) => setTimeout(r, 1200));
@@ -852,14 +889,14 @@ test("a paused build's ct_done records tests without gating; a red gate after PA
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("two racing /contract:build starts claim exactly one builder", async () => {
+test("two racing /c:build starts claim exactly one builder", async () => {
   const { dir } = builderRepo();
   const activePath = path.join(dir, ".pi/contract/active.json");
   const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
   fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "paused" }));
   const { pi, commands } = fakePi();
   contract(pi);
-  const build = (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const build = (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   let release!: () => void;
   const gate = new Promise<void>((r) => {
     release = r;
@@ -937,16 +974,16 @@ test("planning restore reconciles ownership: forked sessions stay out, resumed o
   for (const h of startHandlers) await (h as (e: unknown, c: unknown) => unknown)({}, resumed.ctx);
   assert.equal(isPlanningSession(resumed.ctx as never), true);
   assert.equal(JSON.parse(fs.readFileSync(ownerPath, "utf8")).session, resumedFile, "the resumed planner reclaims ownership");
-  // Displaced while live: bare /contract:plan must reach the takeover dialog.
+  // Displaced while live: bare /c:plan must reach the takeover dialog.
   fs.writeFileSync(ownerPath, JSON.stringify({ session: path.join(dir, "someone-else.jsonl"), startedAt: 2 }));
   const displaced = mkCtx(resumedFile, "Take over planning here");
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", displaced.ctx as never);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", displaced.ctx as never);
   assert.ok(displaced.selects.some((m) => m.includes("Another session started planning")), displaced.selects.join("\n"));
   assert.equal(JSON.parse(fs.readFileSync(ownerPath, "utf8")).session, resumedFile);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:build builds a frozen planning-phase spec directly from a non-planning session", async () => {
+test("/c:build builds a frozen planning-phase spec directly from a non-planning session", async () => {
   const { dir } = repoWithDoneContract();
   const activePath = path.join(dir, ".pi/contract/active.json");
   const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
@@ -955,12 +992,12 @@ test("/contract:build builds a frozen planning-phase spec directly from a non-pl
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "fresh-window.jsonl"), counters);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.equal(counters.newSessions, 1, "the frozen spec builds without re-planning in an empty conversation");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit on a paused contract with nothing left offers to close it", async () => {
+test("/c:commit on a paused contract with nothing left offers to close it", async () => {
   const { dir } = repoWithDoneContract();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
   git("add", "-A");
@@ -985,13 +1022,13 @@ test("/contract:commit on a paused contract with nothing left offers to close it
     },
     model: undefined,
   };
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(asked.some((m) => m.includes("already committed or discarded")), asked.join("\n"));
   assert.equal(fs.existsSync(activePath), false, "closing clears the active contract instead of trapping it");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit aborts when the tree changes while the editor is open on a bound PASS", async () => {
+test("/c:commit aborts when the tree changes while the editor is open on a bound PASS", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands, tools } = fakePi();
   contract(pi);
@@ -1017,7 +1054,7 @@ test("/contract:commit aborts when the tree changes while the editor is open on 
     },
     model: undefined,
   };
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(notes.some((n) => n.includes("changed while the commit editor was open")), notes.join("\n"));
   assert.equal(git("rev-parse", "HEAD").trim(), headBefore, "nothing may be committed");
   assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), true, "the contract stays active for a rerun");
@@ -1033,20 +1070,20 @@ test("a displaced planner builds the frozen spec directly instead of looping int
   contract(pi);
   const countersA = { newSessions: 0, builderSent: [] as string[] };
   const ctxA = lifecycleCtx(dir, path.join(dir, "planA.jsonl"), countersA);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
   // B takes planning over; A stays locally in planning mode but displaced.
   const countersB = { newSessions: 0, builderSent: [] as string[] };
   const ctxB = lifecycleCtx(dir, path.join(dir, "planB.jsonl"), countersB);
   (ctxB.ui as { select: unknown }).select = async () => "Take over planning here";
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
   sent.length = 0;
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
   assert.equal(countersA.newSessions, 1, "the displaced planner builds the frozen spec directly");
   assert.ok(!sent.some((t) => t.includes("[contract:freeze]")), "no freeze prompt loop in the displaced session");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:plan refuses inside the live builder session", async () => {
+test("/c:plan refuses inside the live builder session", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands } = fakePi();
   contract(pi);
@@ -1059,7 +1096,7 @@ test("/contract:plan refuses inside the live builder session", async () => {
     model: undefined,
     getContextUsage: () => undefined,
   };
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("next feature", ctx as never);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("next feature", ctx as never);
   assert.ok(notes.some((n) => n.includes("building")), notes.join("\n"));
   assert.equal(isPlanningSession(ctx as never), false, "the builder's writes stay unblocked");
   fs.rmSync(dir, { recursive: true, force: true });
@@ -1085,12 +1122,12 @@ test("Esc after the freeze still dispatches the build", async () => {
   };
   const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
   const md = "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n";
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
   await spec("1", { name: "alpha", title: "Alpha", contract: md }, undefined, undefined, ctxA);
   sent.length = 0;
   await runSettled(true, ctxA);
-  assert.ok(sent.some((t) => t.startsWith("/contract:build")), `Esc after the freeze must still dispatch, got: ${sent.join("\n")}`);
+  assert.ok(sent.some((t) => t.startsWith("/c:build")), `Esc after the freeze must still dispatch, got: ${sent.join("\n")}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1116,18 +1153,18 @@ test("another session's freeze does not arm this session's pending build", async
   const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
   const md = "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n";
   // A asks to build; its planner asks a question instead of freezing.
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
   await runSettled(false, ctxA);
   // B takes over planning and freezes.
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
-  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
   await spec("1", { name: "beta", title: "Beta", contract: md }, undefined, undefined, ctxB);
   sent.length = 0;
   await runSettled(false, ctxA);
-  assert.ok(!sent.some((t) => t.startsWith("/contract:build")), "A's settle must not arm on B's freeze");
+  assert.ok(!sent.some((t) => t.startsWith("/c:build")), "A's settle must not arm on B's freeze");
   await runSettled(false, ctxB);
-  assert.ok(sent.some((t) => t.startsWith("/contract:build")), `B's own settle arms B's build, got: ${sent.join("\n")}`);
+  assert.ok(sent.some((t) => t.startsWith("/c:build")), `B's own settle arms B's build, got: ${sent.join("\n")}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1149,7 +1186,7 @@ test("re-freezing a reused name mints fresh build evidence, not the dead contrac
   const { pi, commands, tools } = fakePi();
   contract(pi);
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), { newSessions: 0, builderSent: [] });
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
   await spec(
     "1",
@@ -1166,7 +1203,7 @@ test("re-freezing a reused name mints fresh build evidence, not the dead contrac
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:check refreshes the footer to the verdict it just wrote", async () => {
+test("/c:check refreshes the footer to the verdict it just wrote", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands } = fakePi();
   contract(pi);
@@ -1179,7 +1216,7 @@ test("/contract:check refreshes the footer to the verdict it just wrote", async 
     model: undefined,
     getContextUsage: () => undefined,
   };
-  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  await (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
   assert.ok(statuses.some((s) => s.includes("done")), statuses.join("\n"));
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -1275,7 +1312,7 @@ test("planning measurement names approved-command changes in siblings and dirty 
     model: undefined,
     getContextUsage: () => undefined,
   };
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
   const toolCall = (handlers.get("tool_call") ?? [])[0] as (e: unknown, c: unknown) => Promise<unknown>;
   const toolResult = (handlers.get("tool_result") ?? [])[0] as (e: unknown, c: unknown) => { content: { text: string }[] } | undefined;
   const judged = await toolCall({ toolName: "bash", toolCallId: "t1", input: { command: "npm install" } }, ctx);
@@ -1318,7 +1355,7 @@ test("a refused or dismissed planning dialog is remembered, not re-prompted", as
     model: undefined,
     getContextUsage: () => undefined,
   };
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
   const toolCall = (handlers.get("tool_call") ?? [])[0] as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
   const first = await toolCall({ toolName: "bash", toolCallId: "d1", input: { command: "npm install" } }, ctx);
   assert.equal(first?.block, true);
@@ -1335,7 +1372,7 @@ test("a refused or dismissed planning dialog is remembered, not re-prompted", as
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit aborts when files change under the editor on a commit-anyway", async () => {
+test("/c:commit aborts when files change under the editor on a commit-anyway", async () => {
   const { dir } = builderRepo();
   const { pi, commands } = fakePi();
   contract(pi);
@@ -1357,7 +1394,7 @@ test("/contract:commit aborts when files change under the editor on a commit-any
     },
     model: undefined,
   };
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(notes.some((n) => n.includes("never confirmed")), notes.join("\n"));
   assert.equal(git("rev-parse", "HEAD").trim(), headBefore, "nothing may be committed");
   fs.rmSync(dir, { recursive: true, force: true });
@@ -1391,13 +1428,13 @@ test("ct_spec refuses when ownership moved during its snapshot loop", async () =
   });
   const ctxA = mkCtx(fileA);
   const ctxB = mkCtx(fileB);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA as never);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA as never);
   const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
   const contractMd = "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n";
   const pendingA = spec("1", { name: "alpha-change", title: "Alpha", contract: contractMd, repos: [`../${path.basename(sibRoot)}`] }, undefined, undefined, ctxA);
   // While A snapshots the sibling, B takes over planning and freezes fast.
   await new Promise((r) => setTimeout(r, 300));
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB as never);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB as never);
   const resultB = await spec("1", { name: "beta-change", title: "Beta", contract: contractMd }, undefined, undefined, ctxB);
   assert.match(resultB.content[0].text, /frozen/, resultB.content[0].text);
   const resultA = await pendingA;
@@ -1418,7 +1455,7 @@ test("ct_spec refuses to freeze over a paused or done contract until it is close
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
   const result = await spec.execute(
     "1",
@@ -1442,7 +1479,7 @@ test("one session owns planning: takeover is the human's choice, and the displac
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctxA = lifecycleCtx(dir, path.join(dir, "a.jsonl"), counters);
   const ctxB = lifecycleCtx(dir, path.join(dir, "b.jsonl"), counters);
-  const plan = (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const plan = (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   await plan("", ctxA);
   assert.equal(isPlanningSession(ctxA as never), true);
 
@@ -1472,7 +1509,7 @@ test("ct_spec refuses when the tree cannot be snapshotted, and freezes nothing",
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
   const result = await spec.execute(
     "1",
@@ -1487,7 +1524,7 @@ test("ct_spec refuses when the tree cannot be snapshotted, and freezes nothing",
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit shows the last gate verdict and needs an explicit commit-anyway on red", async () => {
+test("/c:commit shows the last gate verdict and needs an explicit commit-anyway on red", async () => {
   const { dir } = repoWithDoneContract();
   fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
   fs.writeFileSync(
@@ -1512,7 +1549,7 @@ test("/contract:commit shows the last gate verdict and needs an explicit commit-
     model: undefined,
   };
   const headBefore = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.match(shown[0]?.message ?? "", /Last gate: FAIL/);
   assert.equal(shown[0]?.choices[0], "Commit anyway");
   assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim(), headBefore, "declining commits nothing");
@@ -1520,7 +1557,7 @@ test("/contract:commit shows the last gate verdict and needs an explicit commit-
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit binds the PASS to its tree, and the editor list is the whole list", async () => {
+test("/c:commit binds the PASS to its tree, and the editor list is the whole list", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands, tools } = fakePi();
   contract(pi);
@@ -1533,7 +1570,7 @@ test("/contract:commit binds the PASS to its tree, and the editor list is the wh
   fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b + 1;\n");
   const selects: { message: string; choices: string[] }[] = [];
   const prefills: string[] = [];
-  const commit = (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const commit = (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   const ctx = {
     cwd: dir,
     hasUI: true,
@@ -1588,7 +1625,7 @@ test("/contract:commit binds the PASS to its tree, and the editor list is the wh
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit on a done contract with nothing left offers to close it", async () => {
+test("/c:commit on a done contract with nothing left offers to close it", async () => {
   const { dir } = repoWithDoneContract();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
   git("add", "-A");
@@ -1610,13 +1647,13 @@ test("/contract:commit on a done contract with nothing left offers to close it",
     },
     model: undefined,
   };
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(asked.some((m) => m.includes("already committed")), asked.join("\n"));
   assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false, "closing clears the active contract instead of trapping it");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:commit warns that the files are mid-work while the build is still running", async () => {
+test("/c:commit warns that the files are mid-work while the build is still running", async () => {
   const { dir } = repoWithDoneContract();
   fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
   const activePath = path.join(dir, ".pi/contract/active.json");
@@ -1639,7 +1676,7 @@ test("/contract:commit warns that the files are mid-work while the build is stil
     },
     model: undefined,
   };
-  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.match(shown[0]?.message ?? "", /still running in another session/);
   assert.equal(shown[0]?.choices[0], "Commit anyway");
   fs.rmSync(dir, { recursive: true, force: true });
@@ -1655,7 +1692,7 @@ test("a freeze clears the previous incarnation's gate verdict under the same nam
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
   const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
-  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
   const result = await spec.execute(
     "1",
@@ -1669,7 +1706,7 @@ test("a freeze clears the previous incarnation's gate verdict under the same nam
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("/contract:status reports the last gate and attempts, not just the phase", async () => {
+test("/c:status reports the last gate and attempts, not just the phase", async () => {
   const { dir } = repoWithDoneContract();
   const chDir = path.join(dir, ".pi/contract/changes/old-change");
   const state = JSON.parse(fs.readFileSync(path.join(chDir, "state.json"), "utf8")) as Record<string, unknown>;
@@ -1688,16 +1725,16 @@ test("/contract:status reports the last gate and attempts, not just the phase", 
     ui: { notify: (t: string) => notes.push(t), select: async () => "Refuse it", setStatus: () => {} },
     model: undefined,
   };
-  await (commands.get("contract:status") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  await (commands.get("c:status") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const text = notes.join("\n");
   assert.match(text, /last gate PASS/);
   assert.match(text, /stalls 2/);
   assert.match(text, /2 changed file\(s\)/);
-  assert.match(text, /next:.*\/contract:commit/);
+  assert.match(text, /next:.*\/c:commit/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("the footer follows /contract:plan toggles immediately", async () => {
+test("the footer follows /c:plan toggles immediately", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-toggle-"));
   const { pi, commands } = fakePi();
   contract(pi);
@@ -1710,11 +1747,11 @@ test("the footer follows /contract:plan toggles immediately", async () => {
     model: undefined,
     getContextUsage: () => undefined,
   };
-  const plan = (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const plan = (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
   await plan("", ctx);
-  assert.ok(statuses.includes("contract · planning · next: /contract:build"), statuses.join("\n"));
+  assert.ok(statuses.includes("contract · planning · next: /c:build"), statuses.join("\n"));
   await plan("off", ctx);
-  assert.equal(statuses[statuses.length - 1], "contract · idle · next: /contract:plan <what>");
+  assert.equal(statuses[statuses.length - 1], "contract · idle · next: /c:plan <what>");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

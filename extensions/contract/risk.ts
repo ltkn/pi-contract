@@ -15,6 +15,13 @@
  * commands of their own. This is still a heuristic over shell text, never a
  * sandbox; where an OS sandbox wraps the command, only what a sandbox
  * cannot contain is named.
+ *
+ * Sandbox-first policy: where a sandbox wraps the command it is the write
+ * boundary, and this module judges only the non-write risks above. The
+ * write-target judging below is the frozen, degraded unsandboxed mode —
+ * new shell spellings there are wontfix by policy (an unreadable write
+ * target simply asks). Extend the lexer for risks a sandbox cannot
+ * contain, never for unsandboxed write variants.
  */
 import fs from "node:fs";
 import os from "node:os";

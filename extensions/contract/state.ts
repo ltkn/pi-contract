@@ -105,7 +105,7 @@ export function readActive(cwd: string): Active | undefined {
 }
 
 /**
- * Which session owns planning in this project, recorded when `/contract:plan`
+ * Which session owns planning in this project, recorded when `/c:plan`
  * turns planning on and cleared when it turns off. One active contract means
  * one planning conversation may freeze it: a second session taking over is
  * the human's explicit choice, never a silent overwrite of the first's

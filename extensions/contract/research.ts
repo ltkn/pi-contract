@@ -13,6 +13,34 @@ import { readActive, readChange, resolveRepos } from "./state.ts";
 import { runTry } from "./try.ts";
 
 export function registerTry(pi: ExtensionAPI): void {
+  /** Both sub-sessions spend the asking session's model budget; record either, or the usage view undercounts ct_try. */
+  const recordUsage = (
+    result: {
+      provider?: string;
+      model?: string;
+      tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
+      costs: { input: number; output: number; cacheRead: number; cacheWrite: number };
+      cost: number;
+    },
+    note: string,
+  ): void => {
+    if (result.provider && result.model) {
+      pi.appendUsage?.({
+        kind: "contract",
+        provider: result.provider,
+        model: result.model,
+        usage: {
+          input: result.tokens.input,
+          output: result.tokens.output,
+          cacheRead: result.tokens.cacheRead,
+          cacheWrite: result.tokens.cacheWrite,
+          totalTokens: result.tokens.input + result.tokens.output + result.tokens.cacheRead + result.tokens.cacheWrite,
+          cost: { ...result.costs, total: result.cost },
+        },
+        note,
+      });
+    }
+  };
   pi.registerTool({
     name: "ct_explore",
     label: "Explore",
@@ -44,22 +72,7 @@ export function registerTry(pi: ExtensionAPI): void {
         modelRef,
         onActivity: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
-      if (result.provider && result.model) {
-        pi.appendUsage?.({
-          kind: "contract",
-          provider: result.provider,
-          model: result.model,
-          usage: {
-            input: result.tokens.input,
-            output: result.tokens.output,
-            cacheRead: result.tokens.cacheRead,
-            cacheWrite: result.tokens.cacheWrite,
-            totalTokens: result.tokens.input + result.tokens.output + result.tokens.cacheRead + result.tokens.cacheWrite,
-            cost: { ...result.costs, total: result.cost },
-          },
-          note: "ct_explore",
-        });
-      }
+      recordUsage(result, "ct_explore");
       const suffix = result.stoppedBy ? `\n\n(Stopped by ${result.stoppedBy}.)` : "";
       return { content: [{ type: "text", text: `${result.answer || "(no answer produced)"}${suffix}`.slice(0, 16_000) }], details: {} };
     },
@@ -96,6 +109,7 @@ export function registerTry(pi: ExtensionAPI): void {
         siblings,
         onActivity: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
+      recordUsage(result, "ct_try");
       const suffix = [
         result.filesChanged.length ? `\n\n(Changed in the scratch copy, discarded: ${result.filesChanged.join(", ")})` : "",
         result.stoppedBy ? `\n\n(Stopped by ${result.stoppedBy}.)` : "",

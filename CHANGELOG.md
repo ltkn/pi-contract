@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Commands are `/c:plan`, `/c:build`, `/c:check`, `/c:commit`, `/c:abandon`,
+  `/c:status` (renamed from `/contract:*`).
+- One build-intent table routes `/c:build` (`buildIntentFor`): a conversation that
+  named a new topic over a paused contract closes that contract first instead of
+  silently resuming it, `/c:plan` warns about a paused/done contract up front, and
+  a wrong-session `ct_done` names the `/c:build --here` recovery.
+- Fail-before obligation is delta-based: a test file owes proof only where its
+  case count grew (new files, and byte-identical moves, excepted by content), so
+  refactor/preservation contracts pass on the existing suite staying green.
+  Assertion net-loss alone no longer reads as weakening when cases grow and
+  assertions remain. Planner/builder prompts say where preservation belongs.
+- Long work narrates: the gate reports phase boundaries (format/copy/build/
+  tests/fail-before per file) through `ct_done` updates and the `/c:check`
+  status line; `ct_try` narrates slot waits and the scratch copy.
+- `ct_try` shells get a default per-call bash timeout (600s, or the model's own),
+  so one hung step salvages instead of holding the asking turn until Esc.
+  `ct_try` usage is recorded like `ct_explore`'s; both run through the one
+  `runFreshSession` runner.
+- Shell dialogs are one policy (`dialog.ts`): hard risk classes remember per
+  exact command; mutating git and installs can be allowed per kind for the
+  session ("Always this kind this session") instead of re-asking per variant.
+- The builder may not edit installed dependencies (`node_modules/`, `.venv/`,
+  `site-packages/`): gate copies link the real installs, so an edit would hide
+  from the verdict and never ship.
+- Sandbox-first policy, stated in `risk.ts`: where an OS sandbox wraps a
+  command it is the write boundary; unsandboxed write-target judging is frozen
+  degraded mode (new spellings wontfix by policy), and the lexer grows only for
+  risks a sandbox cannot contain.
 - Fresh `ct_try`/`ct_explore` sessions now actually load their guard and
   prompt: the loader is reloaded and verified before the session starts
   (Pi does not reload a caller-supplied loader, so earlier builds ran

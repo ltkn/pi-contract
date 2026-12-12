@@ -1,5 +1,5 @@
 /**
- * `/contract:commit`: commit exactly the contract's as-yet-uncommitted
+ * `/c:commit`: commit exactly the contract's as-yet-uncommitted
  * changed files, per repository, after the human confirms the full list —
  * in an editor, every offered file visible and removable, never anything
  * Contract did not offer. The last gate verdict rides along, bound to the
@@ -30,7 +30,7 @@ async function uncommittedFiles(root: string): Promise<Set<string>> {
 }
 
 export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
-  pi.registerCommand("contract:commit", {
+  pi.registerCommand("c:commit", {
     description: "Commit the contract's changed files (per repository, when the contract spans several), after you confirm the list and message.",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
@@ -58,17 +58,17 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       if (total === 0) {
         if (active.phase === "done" || active.phase === "paused") {
           const choice = await ctx.ui.select(
-            `Contract "${active.name}" is ${active.phase} and nothing of its is left uncommitted — its files are already committed or discarded (by you, or by an earlier /contract:commit). Close the contract?`,
+            `Contract "${active.name}" is ${active.phase} and nothing of its is left uncommitted — its files are already committed or discarded (by you, or by an earlier /c:commit). Close the contract?`,
             ["Close the contract", "Leave it active"],
           );
           if (choice === "Close the contract") {
             writeActive(ctx.cwd, undefined);
             onPhaseChange?.(ctx);
-            ctx.ui.notify(`Contract: "${active.name}" closed. /contract:plan starts the next one.`, "info");
+            ctx.ui.notify(`Contract: "${active.name}" closed. /c:plan starts the next one.`, "info");
           }
         } else {
           ctx.ui.notify(
-            `Contract: nothing changed against the contract's bases. Nothing to commit. Contract "${active.name}" is still ${active.phase} — /contract:abandon closes it without committing.`,
+            `Contract: nothing changed against the contract's bases. Nothing to commit. Contract "${active.name}" is still ${active.phase} — /c:abandon closes it without committing.`,
             "info",
           );
         }
@@ -147,7 +147,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
         for (const repo of chosen) {
           for (const file of repo.files) {
             if ((await hashFileContent(path.join(repo.root, file))) !== offeredHashes.get(shownRepoPath(repo.rel, file))) {
-              ctx.ui.notify("Contract: a file changed while the commit editor was open, so committing would land bytes you never confirmed. Nothing was committed — rerun /contract:commit.", "warning");
+              ctx.ui.notify("Contract: a file changed while the commit editor was open, so committing would land bytes you never confirmed. Nothing was committed — rerun /c:commit.", "warning");
               return;
             }
           }
@@ -158,7 +158,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       // minutes-long editor window, or the commit would land bytes the
       // PASS never judged under a plain confirmation.
       if (plainPass && (await computeTreeHash(ctx.cwd, active.name)) !== gate?.treeHash) {
-        ctx.ui.notify("Contract: the tree changed while the commit editor was open, so the PASS no longer describes it. Nothing was committed — rerun /contract:commit.", "warning");
+        ctx.ui.notify("Contract: the tree changed while the commit editor was open, so the PASS no longer describes it. Nothing was committed — rerun /c:commit.", "warning");
         return;
       }
       const chosenTotal = chosen.reduce((n, r) => n + r.files.length, 0);
@@ -179,7 +179,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       for (const repo of repos) await sweepBaseRefs(repo.root, []);
       writeActive(ctx.cwd, undefined);
       onPhaseChange?.(ctx);
-      ctx.ui.notify(`Contract: committed ${chosenTotal} file(s)${chosen.length > 1 ? ` across ${chosen.length} repositories` : ""}: ${subject}. The contract is closed — /contract:plan starts the next one.`, "info");
+      ctx.ui.notify(`Contract: committed ${chosenTotal} file(s)${chosen.length > 1 ? ` across ${chosen.length} repositories` : ""}: ${subject}. The contract is closed — /c:plan starts the next one.`, "info");
     },
   });
 
@@ -187,7 +187,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
   // stops, the tree stays exactly as it is. A running builder loses its
   // ownership (ct_done and its guards follow the active pointer) — that is
   // the point, and the confirmation says so.
-  pi.registerCommand("contract:abandon", {
+  pi.registerCommand("c:abandon", {
     description: "Abandon the active contract: Contract stops tracking it (files stay as they are).",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
@@ -207,7 +207,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       for (const repo of resolveRepos(ctx.cwd, active.repos ?? [])) await sweepBaseRefs(repo.root, []);
       writeActive(ctx.cwd, undefined);
       onPhaseChange?.(ctx);
-      ctx.ui.notify(`Contract: "${active.name}" abandoned. Its files are untouched; /contract:plan starts the next one.`, "info");
+      ctx.ui.notify(`Contract: "${active.name}" abandoned. Its files are untouched; /c:plan starts the next one.`, "info");
     },
   });
 }

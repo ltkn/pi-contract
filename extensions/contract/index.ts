@@ -1,17 +1,17 @@
 /**
  * Contract for Pi: plan it, contract it, build it fresh, prove it at the gate.
  *
- *   /contract:plan [what]   plan in this conversation (planner prompt, no
+ *   /c:plan [what]   plan in this conversation (planner prompt, no
  *                           file writes, ct_try for experiments)
- *   /contract:build         freeze the spec (ct_spec) and build it in a
+ *   /c:build         freeze the spec (ct_spec) and build it in a
  *                           fresh session from contract.md alone (--here
  *                           builds in this session instead)
  *   ct_done                 the builder's end: Contract runs the gate —
  *                           format, build, tests, lint, hygiene, weakened
  *                           tests, fail-before proof — and returns failures
- *   /contract:check         run the gate now
- *   /contract:commit        commit the contract's files, after you confirm
- *   /contract:abandon       stop tracking the active contract (files stay)
+ *   /c:check         run the gate now
+ *   /c:commit        commit the contract's files, after you confirm
+ *   /c:abandon       stop tracking the active contract (files stay)
  *   ct_try                  settle a question by running code in a scratch
  *                           copy; only the answer comes back
  *   ct_explore              answer a broad question about the code from a
@@ -30,7 +30,7 @@ import { workingSandbox } from "./sandbox.ts";
 import { readActive, readChange, readPlanningOwner } from "./state.ts";
 
 /**
- * The one next-step derivation: the footer line and `/contract:status` both
+ * The one next-step derivation: the footer line and `/c:status` both
  * read it, so they can never disagree about what to type next. `footer` is
  * the short token for the status line; `status` is the full sentence with a
  * concrete example for the command.
@@ -46,7 +46,7 @@ export function roleOf(ctx: ExtensionContext, active: { builderSession?: string 
   const key = sessionKey(ctx);
   // Ownership-aware: a displaced planner session is still in planning mode
   // locally, but it is not the session that can freeze — the footer must
-  // not promise /contract:build will freeze from here.
+  // not promise /c:build will freeze from here.
   const owner = readPlanningOwner(ctx.cwd);
   return {
     planning: isPlanningSession(ctx) && (!owner || owner.session === key),
@@ -58,24 +58,24 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
   if (!active) {
     return session.planning
       ? {
-          footer: "next: /contract:build",
-          status: "keep planning, then `/contract:build` freezes the spec — e.g. `/contract:build --here` builds in this session instead of a fresh one",
+          footer: "next: /c:build",
+          status: "keep planning, then `/c:build` freezes the spec — e.g. `/c:build --here` builds in this session instead of a fresh one",
         }
       : {
-          footer: "next: /contract:plan <what>",
-          status: "`/contract:plan let admins cancel a pending order` starts planning in this conversation",
+          footer: "next: /c:plan <what>",
+          status: "`/c:plan let admins cancel a pending order` starts planning in this conversation",
         };
   }
   switch (active.phase) {
     case "planning":
       return session.planning
         ? {
-            footer: "next: /contract:build",
-            status: "keep planning, then `/contract:build` freezes the spec and starts the fresh build — e.g. `/contract:build keep the public API`",
+            footer: "next: /c:build",
+            status: "keep planning, then `/c:build` freezes the spec and starts the fresh build — e.g. `/c:build keep the public API`",
           }
         : {
-            footer: "next: /contract:build",
-            status: "the spec is frozen — `/contract:build` starts the build from it, no planning needed in this conversation",
+            footer: "next: /c:build",
+            status: "the spec is frozen — `/c:build` starts the build from it, no planning needed in this conversation",
           };
     case "building":
       return session.builder
@@ -85,17 +85,17 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
           }
         : {
             footer: "next: builder in another session",
-            status: "a build is already running in another session — `/contract:build` here asks before starting another builder; `ct_done` belongs to that session",
+            status: "a build is already running in another session — `/c:build` here asks before starting another builder; `ct_done` belongs to that session",
           };
     case "paused":
       return {
-        footer: "next: /contract:build <direction>",
-        status: "`/contract:build keep the public API` sends one more pass with your direction",
+        footer: "next: /c:build <direction>",
+        status: "`/c:build keep the public API` sends one more pass with your direction",
       };
     default: // done
       return {
-        footer: "next: /contract:commit",
-        status: "gate green — `/contract:commit` commits the proven files when you're ready",
+        footer: "next: /c:commit",
+        status: "gate green — `/c:commit` commits the proven files when you're ready",
       };
   }
 }
@@ -145,7 +145,7 @@ export default function contract(pi: ExtensionAPI): void {
   // One refresh path for every phase write a command makes (plan toggle,
   // check verdict, commit, abandon): commands run at idle, so no turn_end
   // follows to redraw the footer — without this the footer and
-  // /contract:status disagree on the same screen. Config notes ride along,
+  // /c:status disagree on the same screen. Config notes ride along,
   // so a config edited mid-session is named at its next use, not only at
   // session start.
   const refresh = (ctx: ExtensionContext): void => {
@@ -157,7 +157,7 @@ export default function contract(pi: ExtensionAPI): void {
   registerTry(pi);
   registerCommit(pi, refresh);
 
-  pi.registerCommand("contract:status", {
+  pi.registerCommand("c:status", {
     description: "Where the active contract stands, and what to do next.",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);

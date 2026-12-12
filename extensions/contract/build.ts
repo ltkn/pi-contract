@@ -10,6 +10,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
+import { askRunCommand, forgetDecidedCommands } from "./dialog.ts";
 import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
@@ -18,15 +19,8 @@ import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
 
-/** Every dialog outcome (approved/refused/dismissed) per session+reason+command: a refusal is remembered too, or the model retries and re-prompts in a loop. */
-type DialogOutcome = "approved" | "refused" | "dismissed";
-const decidedCommands = new Map<string, DialogOutcome>();
-
 export function forgetBuildSession(ctx: ExtensionContext): void {
-  const key = sessionKey(ctx);
-  for (const entry of [...decidedCommands.keys()]) {
-    if (entry.startsWith(`${key}\0`)) decidedCommands.delete(entry);
-  }
+  forgetDecidedCommands(sessionKey(ctx));
 }
 
 function isBuilderSession(ctx: ExtensionContext): boolean {
@@ -70,19 +64,8 @@ function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; 
   return { tests, dropped };
 }
 
-async function askRunCommand(ctx: ExtensionContext, reason: string, command: string): Promise<DialogOutcome> {
-  const key = `${sessionKey(ctx)}\0${reason}\0${command}`;
-  const decided = decidedCommands.get(key);
-  if (decided) return decided;
-  if (!ctx.hasUI) return "refused";
-  const choice = await ctx.ui.select(`Contract's builder wants to run ${reason}:\n\n${JSON.stringify(command)}`, [
-    "Run it",
-    "Refuse it",
-  ]);
-  const outcome: DialogOutcome = choice === "Run it" ? "approved" : choice === "Refuse it" ? "refused" : "dismissed";
-  decidedCommands.set(key, outcome);
-  return outcome;
-}
+/** Directory segments that hold installed dependencies, never contract source. */
+const INSTALL_SEGMENTS = new Set(["node_modules", ".venv", "venv", "site-packages"]);
 
 export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
   pi.on("tool_call", async (e, ctx) => {
@@ -112,6 +95,16 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
             reason: `${target} lands inside a repository's .git or .pi, which are never the builder's to edit (hooks, git config and Contract's state). Build the contract in the repositories; report problems in ct_done.`,
           };
         }
+        // Installed dependencies are linked (not copied) into gate copies,
+        // so an edit there would prove the gate against edited library code
+        // and then never ship — installs are gitignored. Source only.
+        const relSegments = path.relative(repoRoot, absolute).split(path.sep).map((s) => s.toLowerCase());
+        if (relSegments.some((s) => INSTALL_SEGMENTS.has(s))) {
+          return {
+            block: true,
+            reason: `${target} lands inside installed dependencies, which are never the builder's to edit: the gate links the real installs into its copy, so an edit there would hide from the verdict and never ship. Fix the contract's source instead; report library problems in ct_done.`,
+          };
+        }
         return undefined;
       }
       const inTemp = tempRoots().map(realPathOrSelf).some(under);
@@ -129,7 +122,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, risk.reason, command);
+      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run");
       if (outcome === "refused") {
         return {
           block: true,
@@ -158,9 +151,17 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       assumptions: Type.Optional(Type.Array(Type.String({ description: "judgement calls where the contract was silent" }))),
       notes: Type.Optional(Type.String({ description: "anything the human should look at" })),
     }),
-    async execute(_id, params, signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, onUpdate, ctx) {
       if (!isBuilderSession(ctx)) {
-        return { content: [{ type: "text", text: "ct_done belongs to the contract's build session. Nothing was gated." }], details: {} };
+        return {
+          content: [
+            {
+              type: "text",
+              text: "ct_done belongs to the contract's build session. Nothing was gated. To adopt this session as the builder (e.g. after a fork or resume under a new session file), type /c:build --here — Contract asks before displacing the recorded builder.",
+            },
+          ],
+          details: {},
+        };
       }
       const active = readActive(ctx.cwd);
       if (!active) return { content: [{ type: "text", text: "No contract is active. Nothing was gated." }], details: {} };
@@ -183,14 +184,14 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       // not gate (the fresh pass resets the stall budget — gating here
       // would re-pause instantly on stale attempts). Record what it
       // reported so the resumed pass's prompt lists those tests, and send
-      // the human to /contract:build.
+      // the human to /c:build.
       if (active.phase === "paused") {
         if (change) writeChange(ctx.cwd, { ...change, tests, assumptions });
         return {
           content: [
             {
               type: "text",
-              text: `Contract "${active.name}" is paused for the human; nothing was gated. Your reported tests are recorded for the next pass. The human resumes with /contract:build <direction> (add --here to stay in this session).${dropNote}`,
+              text: `Contract "${active.name}" is paused for the human; nothing was gated. Your reported tests are recorded for the next pass. The human resumes with /c:build <direction> (add --here to stay in this session).${dropNote}`,
             },
           ],
           details: { ok: false, paused: true },
@@ -212,7 +213,11 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       const { config } = readConfig(ctx.cwd);
       let gate: Awaited<ReturnType<typeof runGate>>;
       try {
-        gate = await runGate(ctx.cwd, active.name, config, { signal, reportedTests: tests });
+        gate = await runGate(ctx.cwd, active.name, config, {
+          signal,
+          reportedTests: tests,
+          onProgress: (message) => onUpdate?.({ content: [{ type: "text", text: message }], details: {} }),
+        });
       } catch (err) {
         return {
           content: [{ type: "text", text: `The gate did not run: ${err instanceof Error ? err.message : String(err)}. Nothing was recorded; call ct_done again once it has finished.` }],
@@ -275,7 +280,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           assumptions.length ? `\nAssumptions recorded:\n${assumptions.map((a) => `- ${a}`).join("\n")}` : "",
           params.notes?.trim() ? `\nBuilder notes: ${params.notes.trim().slice(0, 1_000)}` : "",
           dropNote,
-          `\nTell the human in one or two lines what shipped and how each behaviour is proven. The human commits with /contract:commit when ready.`,
+          `\nTell the human in one or two lines what shipped and how each behaviour is proven. The human commits with /c:commit when ready.`,
         ]
           .filter(Boolean)
           .join("\n");
@@ -284,7 +289,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
 
       // A red gate on a done contract un-does it: the verdict that closed
       // the build no longer describes this tree, so the phase follows the
-      // last completed verdict back to paused (mirroring /contract:check).
+      // last completed verdict back to paused (mirroring /c:check).
       const wasDone = currentActive.phase === "done";
       if (wasDone) writeActive(ctx.cwd, { ...currentActive, phase: "paused" });
 
@@ -295,7 +300,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes with /contract:build <direction>.${dropNote}`,
+              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes with /c:build <direction>.${dropNote}`,
             },
           ],
           details: { ok: false },
@@ -305,7 +310,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         content: [
           {
             type: "text",
-            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${wasDone ? "\n\nContract has moved back to paused (this gate is red after a pass); the human resumes with /contract:build <direction>." : ""}${dropNote}`,
+            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${wasDone ? "\n\nContract has moved back to paused (this gate is red after a pass); the human resumes with /c:build <direction>." : ""}${dropNote}`,
           },
         ],
         details: { ok: false },
@@ -313,17 +318,26 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     },
   });
 
-  pi.registerCommand("contract:check", {
+  pi.registerCommand("c:check", {
     description: "Run Contract's gate now on the active change (format runs in the real tree; build, tests, lint and fail-before run in a private copy).",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
       const { config } = readConfig(ctx.cwd);
       const notifyGateError = (err: unknown) =>
         ctx.ui.notify(`Contract: the gate did not run (${err instanceof Error ? err.message : String(err)}).`, "error");
+      // Phase-boundary narration in the footer line (restored by the refresh
+      // below): a gate can run for many minutes with nothing to show.
+      const gateProgress = (message: string): void => {
+        try {
+          ctx.ui.setStatus("contract", message);
+        } catch {
+          /* diagnostics must never break the check */
+        }
+      };
       if (!active) {
         ctx.ui.notify("Contract: no active contract — gating the tree against HEAD (no contract proof).", "info");
         try {
-          const gate = await runGate(ctx.cwd, "adhoc-check", config, { baseSha: await headSha(ctx.cwd), ephemeral: true });
+          const gate = await runGate(ctx.cwd, "adhoc-check", config, { baseSha: await headSha(ctx.cwd), ephemeral: true, onProgress: gateProgress });
           ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
         } catch (err) {
           notifyGateError(err);
@@ -360,7 +374,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       ctx.ui.notify("Contract: gate running…", "info");
       let gate: Awaited<ReturnType<typeof runGate>>;
       try {
-        gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [] });
+        gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [], onProgress: gateProgress });
       } catch (err) {
         notifyGateError(err);
         return;

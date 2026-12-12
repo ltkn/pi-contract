@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
 import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
-import { sessionKey } from "../extensions/contract/plan.ts";
+import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
+import { askRunCommand, forgetDecidedCommands } from "../extensions/contract/dialog.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand, tempRoots } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
@@ -448,7 +449,7 @@ test("prompts carry the planner's role, ct_try, and no pb leftovers", () => {
   const section = plannerSection(undefined, "/tmp");
   assert.match(section, /ct_try/);
   assert.match(section, /ct_explore/);
-  assert.match(section, /\/contract:build/);
+  assert.match(section, /\/c:build/);
   assert.match(section, /## Done when/);
   assert.doesNotMatch(section, /pb_try|pb_lock|pb_done/);
   const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n", doneWhen: ["x"] });
@@ -1573,6 +1574,104 @@ test("a staged rename with stripped assertions is weakening, and consolidation a
   assert.equal(consolidated.ok, true, consolidated.failures.join("\n"));
 });
 
+test("the build-intent table separates resume from freeze-new-topic", () => {
+  const base = { specReady: true, ownerPlanner: false, planningSession: false, planningNewTopic: false };
+  assert.equal(buildIntentFor({ ...base, phase: "paused" }), "resume");
+  assert.equal(buildIntentFor({ ...base, phase: "paused", planningSession: true, ownerPlanner: true, planningNewTopic: true }), "close-first");
+  assert.equal(buildIntentFor({ ...base, phase: "done", planningSession: true, ownerPlanner: true, planningNewTopic: true }), "close-first");
+  assert.equal(buildIntentFor({ ...base, phase: "planning", planningSession: true, ownerPlanner: true }), "freeze");
+  assert.equal(buildIntentFor({ ...base, phase: "planning", planningSession: true }), "build-frozen");
+  assert.equal(buildIntentFor({ ...base, phase: "building" }), "resume");
+  assert.equal(buildIntentFor({ ...base, phase: undefined, specReady: false }), "not-planning");
+  assert.equal(buildIntentFor({ ...base, phase: undefined, specReady: false, planningSession: true, ownerPlanner: true, planningNewTopic: true }), "freeze");
+});
+
+test("the shell dialog remembers soft kinds wholesale and hard commands exactly", async () => {
+  let selects = 0;
+  let choice: string | undefined = "Always this kind this session";
+  const ctx = {
+    hasUI: true,
+    ui: {
+      select: async () => {
+        selects++;
+        return choice;
+      },
+    },
+  } as never;
+  const gitReason = "modifies git state in the repository (git add)";
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", gitReason, "git add -A", "While planning, Pi wants to run"), "approved");
+  assert.equal(selects, 1);
+  choice = "Refuse it"; // would refuse, but the kind is already allowed wholesale
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", gitReason, "git add src/", "While planning, Pi wants to run"), "approved");
+  assert.equal(selects, 1, "a variant of an allowed kind does not re-ask");
+  choice = "Run it";
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", "uses sudo", "sudo true", "While planning, Pi wants to run"), "approved");
+  assert.equal(selects, 2);
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", "uses sudo", "sudo true", "While planning, Pi wants to run"), "approved");
+  assert.equal(selects, 2, "the exact hard command is remembered");
+  choice = "Refuse it";
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", "uses sudo", "sudo rm x", "While planning, Pi wants to run"), "refused");
+  assert.equal(selects, 3, "a hard variant is a new decision and asks");
+  forgetDecidedCommands("sess-dialog-test");
+  choice = "Run it";
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", gitReason, "git add -A", "While planning, Pi wants to run"), "approved");
+  assert.equal(selects, 4, "forgetting the session clears kind-level approvals too");
+});
+
+test("a refactor contract passes on the existing suite, and the gate narrates its phases", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('a', () => assert.equal(add(1, 2), 3));\ntest('b', () => assert.equal(add(2, 2), 4));\n",
+  );
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add still adds\n");
+  // The refactor: same behaviour, reformatted source. No new test cases.
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => {\n  return a + b;\n};\n");
+  const progress: string[] = [];
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/legacy.test.mjs"], onProgress: (m) => progress.push(m) });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.equal(gate.failBefore.length, 0, "a reported file with no new cases owes no fail-before proof");
+  assert.ok(progress.some((m) => m.startsWith("gate: copying")), progress.join("\n"));
+  assert.ok(progress.some((m) => m.startsWith("gate: tests")), progress.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("assertion consolidation is not weakening when cases grow and assertions remain", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('a', () => assert.equal(add(1, 2), 3));\ntest('b', () => assert.equal(add(2, 2), 4));\n",
+  );
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add works\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  // The legacy asserts fold into the new proving file; cases grow net.
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    "import { test } from 'node:test';\nimport { add } from '../src/app.mjs';\ntest('a', () => { add(1, 2); });\ntest('b', () => { add(2, 2); });\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "test", "new.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => assert.equal(add(1, 2), 3));\n",
+  );
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/new.test.mjs", "test/legacy.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("an oversize changed test file is named as unverifiable, not quietly skipped", async () => {
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
@@ -1759,24 +1858,24 @@ test("an ephemeral gate run proves changed tests against HEAD and writes no stat
 test("nextStepFor gives footer and status the same next step, with examples", () => {
   const role = (planning: boolean, builder = false) => ({ planning, builder });
   assert.deepEqual(nextStepFor(undefined, role(false)), {
-    footer: "next: /contract:plan <what>",
-    status: "`/contract:plan let admins cancel a pending order` starts planning in this conversation",
+    footer: "next: /c:plan <what>",
+    status: "`/c:plan let admins cancel a pending order` starts planning in this conversation",
   });
-  assert.equal(nextStepFor(undefined, role(true)).footer, "next: /contract:build");
+  assert.equal(nextStepFor(undefined, role(true)).footer, "next: /c:build");
   assert.match(nextStepFor(undefined, role(true)).status, /--here/);
-  assert.equal(nextStepFor({ phase: "planning" }, role(true)).footer, "next: /contract:build");
+  assert.equal(nextStepFor({ phase: "planning" }, role(true)).footer, "next: /c:build");
   assert.match(nextStepFor({ phase: "planning" }, role(true)).status, /keep the public API/);
   // A frozen spec seen from a session that is not planning: build it directly.
-  assert.equal(nextStepFor({ phase: "planning" }, role(false)).footer, "next: /contract:build");
+  assert.equal(nextStepFor({ phase: "planning" }, role(false)).footer, "next: /c:build");
   assert.match(nextStepFor({ phase: "planning" }, role(false)).status, /no planning needed/);
   assert.equal(nextStepFor({ phase: "building" }, role(false, true)).footer, "next: gate at ct_done");
   assert.match(nextStepFor({ phase: "building" }, role(false, true)).status, /nothing to type/);
   // Building seen from the wrong session: say so, and that starting a build here asks first.
   assert.equal(nextStepFor({ phase: "building" }, role(false, false)).footer, "next: builder in another session");
   assert.match(nextStepFor({ phase: "building" }, role(false, false)).status, /another session/);
-  assert.equal(nextStepFor({ phase: "paused" }, role(false)).footer, "next: /contract:build <direction>");
-  assert.match(nextStepFor({ phase: "paused" }, role(false)).status, /\/contract:build keep the public API/);
-  assert.equal(nextStepFor({ phase: "done" }, role(false)).footer, "next: /contract:commit");
+  assert.equal(nextStepFor({ phase: "paused" }, role(false)).footer, "next: /c:build <direction>");
+  assert.match(nextStepFor({ phase: "paused" }, role(false)).status, /\/c:build keep the public API/);
+  assert.equal(nextStepFor({ phase: "done" }, role(false)).footer, "next: /c:commit");
   assert.match(nextStepFor({ phase: "done" }, role(false)).status, /commits the proven files/);
 });
 

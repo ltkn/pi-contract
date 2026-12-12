@@ -9,7 +9,7 @@ A plain "implement this" prompt mixes planning, coding and debugging in one
 ever-growing context, and the agent grades its own work. Contract keeps the
 parts that actually buy quality and drops the ceremony:
 
-1. **Plan in the conversation you're already in.** `/contract:plan` switches
+1. **Plan in the conversation you're already in.** `/c:plan` switches
    this session into planning mode: the planner's role (push back with
    evidence, recommend the cleanest design, keep a living ledger) joins every
    turn, file writes are refused, and experiments go to `ct_try` — a scratch
@@ -17,7 +17,7 @@ parts that actually buy quality and drops the ceremony:
    so a better idea costs least now. One session owns planning at a time —
    a second session takes over only when you say so, and only the owner can
    freeze.
-2. **Freeze the spec.** When you're happy you type `/contract:build` — only
+2. **Freeze the spec.** When you're happy you type `/c:build` — only
    that ends planning. The planner records the contract (`contract.md`):
    Goal, Decisions, Out of scope, a **Done when** checklist (one observable
    line per behaviour, abuse cases included), Pointers, Facts.
@@ -35,9 +35,9 @@ parts that actually buy quality and drops the ceremony:
    compile on the old code — importing a file this change adds, an export it
    adds to an existing file, or a name that doesn't exist there — proves
    nothing and fails the gate: test through an entry point that already
-   existed.) Failures come back to the builder in its
+   existed.) Preservation is proved differently: a test file owes fail-before only where its case count grew, so a refactor reports its existing suite and passes on it staying green. Failures come back to the builder in its
    session; a build that stops getting less red pauses for you.
-5. **Commit when ready.** `/contract:commit` commits exactly the contract's
+5. **Commit when ready.** `/c:commit` commits exactly the contract's
    files, after you confirm.
 
 One approval per change (ending planning), one gate that is a program, and no
@@ -57,12 +57,12 @@ Add `.pi/` to your `.gitignore`; Contract keeps its state in `.pi/contract/`.
 
 | Command | What it does |
 |---|---|
-| `/contract:plan [what]` | planning mode in this conversation (file edits refused, shell changes named); `/contract:plan off` leaves it |
-| `/contract:build [--here] [direction]` | freeze the contract and build it in a fresh session (`--here`: this session); on a paused build, one more pass with your direction |
-| `/contract:check` | run the gate now on the active change (a pass marks it done) |
-| `/contract:commit` | commit the contract's files: full list in an editor (remove lines to leave files out), last gate verdict shown and bound to the tree it judged |
-| `/contract:abandon` | stop tracking the active contract; its files stay as they are |
-| `/contract:status` | where the active contract stands |
+| `/c:plan [what]` | planning mode in this conversation (file edits refused, shell changes named); `/c:plan off` leaves it |
+| `/c:build [--here] [direction]` | freeze the contract and build it in a fresh session (`--here`: this session); on a paused build, one more pass with your direction |
+| `/c:check` | run the gate now on the active change (a pass marks it done) |
+| `/c:commit` | commit the contract's files: full list in an editor (remove lines to leave files out), last gate verdict shown and bound to the tree it judged |
+| `/c:abandon` | stop tracking the active contract; its files stay as they are |
+| `/c:status` | where the active contract stands |
 
 Tools: **`ct_explore`** — answer a broad question about the code from a fresh
 read-only context and get back only the conclusion, so the asking session
@@ -100,7 +100,7 @@ in this project — the planner names the siblings in `ct_spec` (`repos`).
 Freeze records a base revision per repository; the builder may edit exactly
 those repositories; the gate copies and checks each one (its own format,
 build, tests, lint, fail-before proof); `ct_try` copies them into its
-scratch; `/contract:commit` commits each repo after one confirmation. An
+scratch; `/c:commit` commits each repo after one confirmation. An
 undeclared repository stays locked to the builder and unmeasured — declare it
 in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
 
@@ -124,7 +124,7 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
   shared contract-fixture file (provider asserts it matches, consumer tests
   against its copy) is future work.
 - **No spec revision flow.** To change a frozen contract before it builds,
-  keep planning and type `/contract:build` again: the planner re-freezes the
+  keep planning and type `/c:build` again: the planner re-freezes the
   plan as it stands (`contract.md` overwritten, bases re-snapshotted) and
   exactly that generation builds. Once a contract is paused or done it must
   be committed or abandoned before another freeze — freezing over it would
