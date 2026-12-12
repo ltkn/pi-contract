@@ -658,7 +658,9 @@ export function venvRootRels(src: string): string[] {
     }
   };
   walk(src, "", 0);
-  return out;
+  // A direct-leaf symlink and its real path enumerate the same venv
+  // twice under one canonical name — dedupe so consumers see it once.
+  return [...new Set(out)];
 }
 
 export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<string, string>): void {

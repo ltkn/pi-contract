@@ -452,10 +452,20 @@ function peelVerb(rawWords: string[]): Peeled {
         let j = i + 1;
         let spliced = false;
         let sawZero = false;
+        let sawAssignment = false;
         while (j < words.length) {
           const a = words[j];
           if (ASSIGNMENT.test(a)) {
             envOps.push({ set: a });
+            sawAssignment = true;
+            j++;
+          } else if (sawAssignment && a.startsWith("-") && a.length > 1) {
+            // Options precede assignments in env's grammar: a dash word
+            // after the first assignment IS the command (and env then
+            // fails to exec it, e.g. `env K=hello -i sudo …` runs nothing).
+            break;
+          } else if (a === "-") {
+            // Lone `-` ends option parsing (the next word is the command).
             j++;
           } else if (a === "-i" || a === "--ignore-environment" || a === "--") {
             j++;
@@ -484,7 +494,7 @@ function peelVerb(rawWords: string[]): Peeled {
             words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
             spliced = true;
             break;
-          } else if (a.length > 1 && a[0] === "-" && a[1] !== "-" && /[a-zA-Z]/.test(a[1])) {
+          } else if ((a.length > 1 && a[0] === "-" && a[1] !== "-" && /[a-zA-Z]/.test(a[1])) || /^-[0-9][a-zA-Z0-9]*$/.test(a)) {
             // Short-option cluster (`-iu`, `-v`, `-P`): walk the chars;
             // u/C/P consume the rest of the cluster or the next word,
             // S splices like the standalone form. Stopping at the
@@ -514,15 +524,30 @@ function peelVerb(rawWords: string[]): Peeled {
                 if (k === a.length - 1) consumedNext = true;
                 break;
               } else if (ch === "S") {
-                const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
-                words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
+                // `-S<rest>`: the rest of this word is the split string
+                // (`-Sgit` runs git); only a trailing bare S takes the
+                // next word as its string.
+                const rest = a.slice(k + 1);
+                if (rest) {
+                  const parts = rest.split(/\s+/).filter(Boolean);
+                  words = [...words.slice(0, j), ...parts, ...words.slice(j + 1)];
+                } else {
+                  const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
+                  words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
+                }
                 spliced = true;
                 break;
               } else {
+                // Unknown option char: real env rejects the whole
+                // invocation before anything runs (`env -ix sudo …`
+                // executes nothing) — consuming past it and judging the
+                // tail manufactured false asks. Same suppression as -0.
+                envInvalid = true;
                 break;
               }
             }
             if (spliced) break;
+            if (envInvalid) break;
             j += consumedNext ? 2 : 1;
           } else {
             break;
@@ -752,12 +777,25 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
     const derived = varRefs(m[2]).some((name) => isCredentialVar(name) || state.env.get(name) === true);
     state.env.set(m[1], derived);
   };
+  // Pre-segment snapshot: caller-expansion derivations (env ops and
+  // export-family arguments) judge against it — the shell expands every
+  // word of this segment before any of its assignments apply, so
+  // `K=hello env K2=$K …` sees the caller's K, not the just-set one,
+  // and `export K=hello K2=$K` likewise. The leading-assignment loop
+  // above stays sequential: prefix assignments DO apply left-to-right
+  // for the command they prefix (verified against real bash).
+  const snapshot = new Map(state.env);
   for (const w of seg.words) {
     if (!ASSIGNMENT.test(w)) break;
     record(w);
   }
   if (["export", "declare", "local", "readonly", "typeset"].includes(peeled.verb)) {
-    for (const a of peeled.args) record(a);
+    const pending: Array<[string, boolean]> = [];
+    for (const a of peeled.args) {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(a);
+      if (m) pending.push([m[1], varRefs(m[2]).some((n) => isCredentialVar(n) || snapshot.get(n) === true)]);
+    }
+    for (const [name, derived] of pending) state.env.set(name, derived);
   }
   // `env` ops are a segment-local overlay in source order, derived-
   // checked against the pre-segment snapshot (the caller expands the
@@ -767,7 +805,6 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
   // next segment's `printenv K`.
   const ops = peeled.envOps ?? [];
   if (ops.length === 0) return;
-  const snapshot = new Map(state.env);
   const prior = new Map<string, boolean | undefined>();
   const touched = (name: string): void => {
     if (!prior.has(name)) prior.set(name, state.env.get(name));
@@ -894,7 +931,7 @@ export function envLeakReason(command: string): string | undefined {
         if (found) return found;
       }
       state.env = postEnv;
-      const payload = SHELL_VERBS.has(peeled.verb) ? shellPayload(peeled) : undefined;
+      const payload = !peeled.invalid && SHELL_VERBS.has(peeled.verb) ? shellPayload(peeled) : undefined;
       if (payload) {
         state.env = new Map(postEnv);
         const found = walk(parseSegments(payload));

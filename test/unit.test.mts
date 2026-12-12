@@ -3442,3 +3442,61 @@ test("aliased venv layouts report and mirror under the canonical real path", asy
   assert.ok(fs.existsSync(path.join(destB, "dist", ".venv", "bin", "python")), "detection and mirroring name the same path");
   for (const d of [a, b, destA, destB]) fs.rmSync(d, { recursive: true, force: true });
 });
+
+test("env-op and export derivations judge against the pre-segment snapshot", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Real bash: $K expands in the caller before leading K=hello applies.
+  assert.match(commandRisk("export K=$API_KEY; K=hello env K2=$K printenv K2", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("K=$API_KEY env K2=$K printenv K2", opts), undefined, "caller K unset: K2 expands empty");
+  // Same timing for export-family arguments (applied after expansion).
+  assert.match(commandRisk("export K=$API_KEY; export K=hello K2=$K; printenv K2", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("export K=hello K2=$K; printenv K2", opts), undefined);
+  // Leading assignments themselves stay sequential for the command they prefix.
+  assert.match(commandRisk("A=$API_KEY B=$A printenv B", opts)?.reason ?? "", /print the environment/);
+});
+
+test("the env peel rejects unknown cluster chars as invalid and splices attached -S", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.equal(commandRisk("env -ix sudo true", opts), undefined, "BSD env rejects -x before anything runs");
+  assert.equal(commandRisk("env -vx sudo true", opts), undefined);
+  assert.match(commandRisk("env -Sgit push", opts)?.reason ?? "", /remote/);
+  assert.match(commandRisk("env -iSgit push", opts)?.reason ?? "", /remote/);
+  assert.match(commandRisk("env -Ssudo true", opts)?.reason ?? "", /sudo/);
+  assert.match(commandRisk("env -iS 'sudo true'", opts)?.reason ?? "", /sudo/);
+  assert.match(commandRisk("env -0v", opts)?.reason ?? "", /print the environment/, "-0v alone prints the environment");
+  assert.match(commandRisk("env - sudo true", opts)?.reason ?? "", /sudo/, "lone - ends option parsing, sudo runs");
+  assert.equal(commandRisk("env K=hello -i sudo true", opts), undefined, "options after assignments are the command name (exec fails)");
+});
+
+test("envLeakReason does not recurse into payloads of invocations that never run", () => {
+  assert.equal(envLeakReason("env -0 bash -c 'printenv API_KEY'"), undefined);
+  assert.match(envLeakReason("env -0 echo $(printenv API_KEY)") ?? "", /print the environment/, "substitutions still expand in the caller");
+  assert.equal(commandRisk("env -0 bash -c 'printenv API_KEY'", { cwd: "/work/proj", writableRoots: ["/work/proj"] }), undefined);
+});
+
+test("direct-leaf venv symlinks detect, enumerate once, and copy under the canonical name", async () => {
+  const mkVenv = (root: string): void => {
+    fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, "pyvenv.cfg"), "home = /usr/bin\n");
+    fs.writeFileSync(path.join(root, "bin", "python"), "#!/bin/sh\n");
+    fs.writeFileSync(path.join(root, "bin", "pytest"), "#!/bin/sh\n");
+  };
+  for (const [leaf, target] of [[".venv", "shared/.venv"], ["backend/.venv", "../shared/.venv"]] as const) {
+    const src = tempRepo();
+    mkVenv(path.join(src, "shared", ".venv"));
+    fs.mkdirSync(path.join(src, path.dirname(leaf)), { recursive: true });
+    fs.symlinkSync(target, path.join(src, leaf), "dir");
+    fs.writeFileSync(path.join(src, "conftest.py"), "");
+    fs.writeFileSync(path.join(src, ".gitignore"), ".venv\nbackend/.venv\n");
+    fs.writeFileSync(path.join(src, "README.md"), "x\n");
+    assert.deepEqual(venvRootRels(src), ["shared/.venv"], `${leaf}: canonical once, no duplicate`);
+    const cmd = detectStacks(src, {}, []).find((s) => s.kind === "python")?.commands.test ?? "";
+    assert.match(cmd, /shared\/.venv\/bin\/python -m pytest/, `${leaf}: detection names the canonical path`);
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-leafdest-"));
+    await copyWorktree(src, dest, await listedFiles(src), 0, { remap: new Map([[src, dest]]) });
+    const interp = cmd.split(" -m pytest")[0];
+    assert.ok(fs.existsSync(path.join(dest, interp)), `${leaf}: detected interpreter exists in the copy`);
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dest, { recursive: true, force: true });
+  }
+});

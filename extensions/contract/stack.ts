@@ -235,7 +235,19 @@ function pythonInterpreterAt(cwd: string, dirRel: string): string | undefined {
     // A real venv carries pyvenv.cfg — the same marker copy mirroring
     // requires, so selection never names an interpreter no copy carries.
     if (!fs.existsSync(path.join(cwd, venvDir, "pyvenv.cfg"))) continue;
-    for (const rel of [`${venvDir}/bin/python`, `${venvDir}/Scripts/python.exe`]) {
+    // Name canonically, exactly as enumeration/mirroring do: a direct
+    // leaf symlink (`.venv -> shared/.venv`) is carried in copies under
+    // its real-relative path, so the logical name here would exec a
+    // path no copy contains. Outside-root targets keep the logical name.
+    let namedDir = venvDir;
+    try {
+      const rootReal = fs.realpathSync(cwd);
+      const rel = path.relative(rootReal, fs.realpathSync(path.join(cwd, venvDir)));
+      if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`)) namedDir = rel.split(path.sep).join("/");
+    } catch {
+      /* keep the logical name */
+    }
+    for (const rel of [`${namedDir}/bin/python`, `${namedDir}/Scripts/python.exe`]) {
       if (fs.existsSync(path.join(cwd, rel))) return rel;
     }
   }
