@@ -3587,3 +3587,74 @@ test("venvs under dist/ enumerate, detect, and copy like any other nesting", asy
   fs.rmSync(src, { recursive: true, force: true });
   fs.rmSync(dest, { recursive: true, force: true });
 });
+
+test("env -S follows BSD escape and comment grammar", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // \n becomes a real newline inside the payload word: sudo is a second command.
+  assert.match(commandRisk("env -S'bash -c \"echo hi\\nsudo true\"'", opts)?.reason ?? "", /sudo/);
+  // Comment-only splice: env runs with no command and dumps its environment.
+  assert.match(commandRisk("env -S'#x'", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("env -S'echo hi # there'", opts), undefined, "comment stripped: plain echo hi is clean");
+  // Invalid escape: BSD env errors before anything runs.
+  assert.equal(commandRisk("env -S'echo a\\qb'", opts), undefined);
+  assert.equal(commandRisk("env -S'echo \"abc'", opts), undefined, "unterminated quote: env errors");
+});
+
+test("declare-created variables expand sequentially; substitutions fork the export attribute", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Real bash: declare-created A is sequential (prints hello, clean).
+  assert.equal(commandRisk("declare A=$API_KEY; A=hello B=$A printenv B", opts), undefined);
+  assert.equal(commandRisk("typeset A=$API_KEY; A=hello B=$A printenv B", opts), undefined);
+  assert.match(commandRisk("declare A=$API_KEY; B=$A printenv B", opts)?.reason ?? "", /print the environment/);
+  // Substitution fork: exported A is visible inside $() sequentially.
+  assert.equal(commandRisk("export A=$API_KEY; X=$(A=hello B=$A printenv B); true", opts), undefined);
+  assert.match(commandRisk("A=$API_KEY; X=$(A=hello B=$A printenv B); true", opts)?.reason ?? "", /print the environment/);
+});
+
+test("envLeakReason parity at substitution and payload boundaries", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Substitution expands in the caller: env -i does not clear it.
+  assert.match(envLeakReason("env -i echo $(printenv API_KEY)") ?? "", /print the environment/);
+  assert.match(commandRisk("env -i echo $(printenv API_KEY)", opts)?.reason ?? "", /print the environment/);
+  // Payload exec-imports exported vars only: declare-created A is gone, caller value prints.
+  assert.match(envLeakReason("export A=$API_KEY; bash -c 'A=hello B=$A printenv B'") ?? "", /print the environment/);
+  assert.match(commandRisk("export A=$API_KEY; bash -c 'A=hello B=$A printenv B'", opts)?.reason ?? "", /print the environment/);
+});
+
+test("-i clearing survives clusters and payload states", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.equal(commandRisk("env -iv printenv API_KEY", opts), undefined);
+  assert.equal(commandRisk("env -iS'printenv API_KEY'", opts), undefined);
+  assert.equal(commandRisk("env -iu API_KEY printenv SECRET_TOKEN", opts), undefined);
+  assert.equal(commandRisk("env -i bash -c 'printenv API_KEY'", opts), undefined, "cleared state propagates into the payload");
+  assert.equal(commandRisk("env -i bash -c 'K=$API_KEY printenv K'", opts), undefined, "cleared credential refs expand empty in the payload");
+  assert.equal(envLeakReason("env -i bash -c 'printenv API_KEY'"), undefined);
+  if (process.platform === "darwin") {
+    assert.equal(commandRisk("env --ignore-environment sudo true", opts), undefined, "BSD env rejects long options");
+    assert.equal(commandRisk("env --unset=API_KEY printenv API_KEY", opts), undefined);
+    assert.equal(commandRisk("env --chdir=/tmp sudo true", opts), undefined);
+  }
+});
+
+test("Swift Dictionary/Set row identities are canonical across hash-seed orderings", () => {
+  const row = (v: string) => `\u2718 Test dictArg(d:) recorded an issue with 1 argument d \u2192 ${v} at ProbeTests.swift:17:34: Expectation failed`;
+  const id1 = failingTests(row('["d": 4, "b": 2, "c": 3, "a": 1]'))[0]?.id;
+  const id2 = failingTests(row('["b": 2, "c": 3, "a": 1, "d": 4]'))[0]?.id;
+  assert.equal(id1, id2);
+  assert.equal(
+    failBeforeVerdict({
+      rel: "Tests/P.swift",
+      declaredNames: new Set(["dictArg"]),
+      baseDeclaredNames: new Set(["dictArg"]),
+      addedFiles: [],
+      changedFiles: ["Tests/P.swift"],
+      run: { exitCode: 1, output: row('["b": 2, "c": 3, "a": 1, "d": 4]') + "\n" },
+      baseline: { exitCode: 1, output: row('["d": 4, "b": 2, "c": 3, "a": 1]') + "\n" },
+    }).proved,
+    false,
+    "the same row in different print order is not a fresh row",
+  );
+  // A string argument containing a location-shaped substring stays one row value.
+  const sRow = (v: string) => `\u2718 Test stringArg(s:) recorded an issue with 1 argument s \u2192 "${v}" at ProbeTests.swift:9:9: Expectation failed`;
+  assert.notEqual(failingTests(sRow("a at f.swift:1:2: X"))[0]?.id, failingTests(sRow("Y"))[0]?.id);
+});

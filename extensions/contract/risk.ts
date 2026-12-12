@@ -395,7 +395,16 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
  * whitespace splitting truncates quoted payloads into harmless words
  * and lets the command behind them sail through unjudged.
  */
-function splitShellWords(text: string): string[] {
+/**
+ * BSD env -S grammar (verified against /usr/bin/env): quotes group;
+ * `\n \t \r \f \v` become control characters and `\\ \' \" \$ \` \<space>`
+ * become the literal char — outside single quotes, double quotes
+ * included; any other escape sequence, a trailing backslash, or an
+ * unterminated quote is an invalid invocation (null: env errors before
+ * anything runs). `#` at a word boundary comments out the rest.
+ */
+function splitShellWords(text: string): string[] | null {
+  const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", f: "\f", v: "\v", "\\": "\\", "'": "'", '"': '"', $: "$", "`": "`", " ": " " };
   const words: string[] = [];
   let cur = "";
   let quote: string | undefined;
@@ -407,9 +416,16 @@ function splitShellWords(text: string): string[] {
       else cur += ch;
       continue;
     }
+    if (ch === "\\") {
+      const rep = ESCAPES[text[i + 1] ?? ""];
+      if (rep === undefined) return null;
+      cur += rep;
+      has = true;
+      i++;
+      continue;
+    }
     if (quote === '"') {
       if (ch === '"') quote = undefined;
-      else if (ch === "\\" && i + 1 < text.length && ['"', "\\", "$", "`"].includes(text[i + 1])) cur += text[++i];
       else cur += ch;
       continue;
     }
@@ -418,11 +434,7 @@ function splitShellWords(text: string): string[] {
       has = true;
       continue;
     }
-    if (ch === "\\" && i + 1 < text.length) {
-      cur += text[++i];
-      has = true;
-      continue;
-    }
+    if (ch === "#" && !has) break;
     if (/\s/.test(ch)) {
       if (has) {
         words.push(cur);
@@ -434,6 +446,7 @@ function splitShellWords(text: string): string[] {
     cur += ch;
     has = true;
   }
+  if (quote) return null;
   if (has) words.push(cur);
   return words;
 }
@@ -558,6 +571,10 @@ function peelVerb(rawWords: string[]): Peeled {
             j++;
           } else if (a === "-S" || a === "--split-string") {
             const parts = splitShellWords(words[j + 1] ?? "");
+            if (parts === null) {
+              envInvalid = true;
+              break;
+            }
             words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
             spliced = true;
             break;
@@ -573,7 +590,7 @@ function peelVerb(rawWords: string[]): Peeled {
               if (ch === "0") {
                 envSawZero = true;
               } else if (ch === "i" || ch === "v") {
-                // flag chars: no argument
+                if (ch === "i") envOps.push({ clear: true });
               } else if (ch === "u") {
                 const rest = a.slice(k + 1);
                 if (rest) envOps.push({ unset: rest });
@@ -595,13 +612,12 @@ function peelVerb(rawWords: string[]): Peeled {
                 // (`-Sgit` runs git); only a trailing bare S takes the
                 // next word as its string.
                 const rest = a.slice(k + 1);
-                if (rest) {
-                  const parts = splitShellWords(rest);
-                  words = [...words.slice(0, j), ...parts, ...words.slice(j + 1)];
-                } else {
-                  const parts = splitShellWords(words[j + 1] ?? "");
-                  words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
+                const parts = splitShellWords(rest ? rest : (words[j + 1] ?? ""));
+                if (parts === null) {
+                  envInvalid = true;
+                  break;
                 }
+                words = [...words.slice(0, j), ...parts, ...(rest ? words.slice(j + 1) : words.slice(j + 2))];
                 spliced = true;
                 break;
               } else {
@@ -841,6 +857,12 @@ interface JudgeState {
    * the old A; with `export A` it prints hello).
    */
   exported?: Set<string>;
+  /**
+   * Variables created by declare/typeset/local: like exported ones for
+   * prefix-expansion timing (sequential), unlike them in the child env.
+   * `readonly` is NOT in this set — real bash expands it snapshot-style.
+   */
+  declared?: Set<string>;
   /** The segment's env overlay cleared the environment (`env -i`): names absent from `env` are unset for this segment, not unknown. */
   envCleared?: boolean;
   /** Segment-local env overlays to restore after the segment (and its substitutions) are judged. */
@@ -871,11 +893,21 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
   // leaves B empty in a real shell, `export A=$API_KEY; A=hello B=$A …`
   // gives B=hello.
   const snapshot = new Map(state.env);
+  const snapshotCleared = state.envCleared ?? false;
+  // Derivation of one $NAME reference against a given state view: a
+  // tracked entry decides; an untracked name derives only when it is
+  // credential-named AND that view's environment was not cleared
+  // (`env -i K=$API_KEY …` expands from the caller — snapshot view —
+  // while inside a cleared payload the same reference expands empty).
+  const derivesFrom = (name: string, map: Map<string, boolean>, cleared: boolean): boolean =>
+    map.has(name) ? map.get(name) === true : !cleared && isCredentialVar(name);
   const record = (word: string): void => {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word);
     if (!m) return;
-    const derived = varRefs(m[2]).some(
-      (name) => isCredentialVar(name) || (state.exported?.has(name) ? state.env.get(name) === true : snapshot.get(name) === true),
+    const derived = varRefs(m[2]).some((name) =>
+      state.exported?.has(name) || state.declared?.has(name)
+        ? derivesFrom(name, state.env, state.envCleared ?? false)
+        : derivesFrom(name, snapshot, snapshotCleared),
     );
     state.env.set(m[1], derived);
   };
@@ -887,9 +919,19 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
     const pending: Array<[string, boolean]> = [];
     for (const a of peeled.args) {
       const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(a);
-      if (m) pending.push([m[1], varRefs(m[2]).some((n) => isCredentialVar(n) || snapshot.get(n) === true)]);
+      if (m) pending.push([m[1], varRefs(m[2]).some((n) => derivesFrom(n, snapshot, snapshotCleared))]);
     }
     for (const [name, derived] of pending) state.env.set(name, derived);
+    if (peeled.verb === "declare" || peeled.verb === "typeset" || peeled.verb === "local") {
+      // declare/typeset/local-created vars expand sequentially like
+      // exported ones (verified: `declare A=$API_KEY; A=hello B=$A …`
+      // prints hello); readonly does not join this set.
+      state.declared ??= new Set();
+      for (const a of peeled.args) {
+        const name = /^([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/.exec(a)?.[1];
+        if (name) state.declared.add(name);
+      }
+    }
     if (peeled.verb === "export") {
       state.exported ??= new Set();
       for (const a of peeled.args) {
@@ -929,7 +971,7 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
       touched(m[1]);
       state.env.set(
         m[1],
-        varRefs(m[2]).some((n) => isCredentialVar(n) || snapshot.get(n) === true),
+        varRefs(m[2]).some((n) => derivesFrom(n, snapshot, snapshotCleared)),
       );
     }
   }
@@ -1034,25 +1076,45 @@ export function envLeakReason(command: string): string | undefined {
     for (const seg of segs) {
       const peeled = peelVerb(seg.words);
       const preEnv = new Map(state.env);
+      const preExported = state.exported ? new Set(state.exported) : undefined;
+      const preDeclared = state.declared ? new Set(state.declared) : undefined;
+      const preCleared = state.envCleared;
       trackAssignments(seg, peeled, state);
       if (!peeled.invalid) {
         const leak = envLeakForSegment(seg, peeled, state);
         if (leak) return leak;
       }
       const postEnv = state.env;
-      state.env = preEnv;
+      const postExported = state.exported ? new Set(state.exported) : undefined;
+      const postDeclared = state.declared ? new Set(state.declared) : undefined;
+      const postCleared = state.envCleared;
+      // Substitutions fork the caller: pre-segment env/exported/declared/
+      // cleared. Payloads exec-import: post-overlay env and cleared,
+      // exported/declared dropped. Swapping only env (the previous
+      // shape) leaked the other three dimensions across the boundary.
       for (const sub of seg.subs) {
         state.env = new Map(preEnv);
+        state.exported = preExported ? new Set(preExported) : undefined;
+        state.declared = preDeclared ? new Set(preDeclared) : undefined;
+        state.envCleared = preCleared;
         const found = walk(sub);
         if (found) return found;
       }
       state.env = postEnv;
+      state.exported = postExported;
+      state.declared = postDeclared;
+      state.envCleared = postCleared;
       const payload = !peeled.invalid && SHELL_VERBS.has(peeled.verb) ? shellPayload(peeled) : undefined;
       if (payload) {
         state.env = new Map(postEnv);
+        state.exported = undefined;
+        state.declared = undefined;
         const found = walk(parseSegments(payload));
         if (found) return found;
         state.env = postEnv;
+        state.exported = postExported;
+        state.declared = postDeclared;
+        state.envCleared = postCleared;
       }
       restoreOverlay(state);
     }
@@ -1422,7 +1484,7 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
     // sails through a wrapper word.
     const payload = shellPayload(peeled);
     if (payload) {
-      const inner = judgeList(parseSegments(payload), { dirKnown: true, env: new Map(state.env) }, ctx);
+      const inner = judgeList(parseSegments(payload), { dirKnown: true, env: new Map(state.env), envCleared: state.envCleared }, ctx);
       if (inner) return inner;
     }
   }
@@ -1476,15 +1538,21 @@ function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext)
       risks.push({ reason: "pipes a downloaded script into a shell" });
     }
     const preEnv = new Map(state.env);
+    const preExported = state.exported ? new Set(state.exported) : undefined;
+    const preDeclared = state.declared ? new Set(state.declared) : undefined;
     const risk = judgeSegment(seg, peeled, state, ctx);
     if (risk) risks.push(risk);
     if (peeled.chdir || ["cd", "pushd", "popd"].includes(peeled.verb)) state.dirKnown = false;
     // Substitutions expand in the caller — before this segment's
     // leading assignments and env overlay apply — so they judge from
-    // the pre-segment snapshot. (Payloads are different: child
-    // processes that DO see the overlay, judged inside judgeSegment.)
+    // the pre-segment snapshot, exported/declared sets included (a
+    // forked subshell keeps both attributes; verified against bash).
+    // (Payloads are different: child processes that DO see the overlay
+    // but import only exported vars, judged inside judgeSegment.)
     for (const sub of seg.subs) {
-      risks.push(...collectRisks(sub, { dirKnown: true, env: new Map(preEnv) }, ctx));
+      risks.push(
+        ...collectRisks(sub, { dirKnown: true, env: new Map(preEnv), exported: preExported ? new Set(preExported) : undefined, declared: preDeclared ? new Set(preDeclared) : undefined }, ctx),
+      );
     }
     // The segment's env overlay ends here: later segments see the
     // shell state as it was before this segment's `env` wrapper ran.

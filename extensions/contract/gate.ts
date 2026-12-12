@@ -993,7 +993,23 @@ export function failingTests(output: string): FailingTest[] {
       // failing row on an already-red parent could never prove
       // (captured from real `swift test` output).
       const labels = m[2] && m[2] !== "()" ? m[2] : "";
-      const values = /arguments?\s+(.+?)\s+at\s+\S+:\d+:\d+:/.exec(t)?.[1];
+      // Greedy to the FINAL `at file:line:col:` (a string argument can
+      // itself contain a location-shaped substring), and canonicalized:
+      // Dictionary/Set arguments print in per-process hash-seed order,
+      // so verbatim values made one row's identity differ between the
+      // baseline and today runs — a false proof (verified: same dict
+      // row prints in different orders across two real swift runs).
+      const rawValues = /arguments?\s+(.+)\s+at\s+\S+:\d+:\d+:/.exec(t)?.[1];
+      const canonPart = (part: string): string => {
+        const bracket = part.indexOf("[");
+        if (bracket < 0) return part;
+        const end = balancedEnd(part, bracket);
+        const elems = topLevelParts(part.slice(bracket + 1, end - 1))
+          .map((e) => e.trim())
+          .sort();
+        return part.slice(0, bracket) + `[${elems.join(", ")}]` + part.slice(end);
+      };
+      const values = rawValues ? topLevelParts(rawValues).map((p) => canonPart(p.trim())).sort().join(", ") : undefined;
       add(`${m[1]}${labels}${values ? `[${values}]` : ""}`);
       continue;
     }
