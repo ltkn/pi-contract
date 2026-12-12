@@ -3451,8 +3451,11 @@ test("env-op and export derivations judge against the pre-segment snapshot", () 
   // Same timing for export-family arguments (applied after expansion).
   assert.match(commandRisk("export K=$API_KEY; export K=hello K2=$K; printenv K2", opts)?.reason ?? "", /print the environment/);
   assert.equal(commandRisk("export K=hello K2=$K; printenv K2", opts), undefined);
-  // Leading assignments themselves stay sequential for the command they prefix.
-  assert.match(commandRisk("A=$API_KEY B=$A printenv B", opts)?.reason ?? "", /print the environment/);
+  // Leading assignments are sequential only for exported variables (real
+  // bash, iteration-11 probe): unexported A expands B from the caller (empty).
+  assert.equal(commandRisk("A=$API_KEY B=$A printenv B", opts), undefined);
+  assert.equal(commandRisk("export A=$API_KEY; A=hello B=$A printenv B", opts), undefined, "exported A prints hello (clean) per real bash");
+  assert.match(commandRisk("export A=$API_KEY; B=$A printenv B", opts)?.reason ?? "", /print the environment/, "exported A reads live: B derives");
 });
 
 test("the env peel rejects unknown cluster chars as invalid and splices attached -S", () => {
@@ -3499,4 +3502,88 @@ test("direct-leaf venv symlinks detect, enumerate once, and copy under the canon
     fs.rmSync(src, { recursive: true, force: true });
     fs.rmSync(dest, { recursive: true, force: true });
   }
+});
+
+test("env -S splits shell-words: quoted payloads keep their arguments and are judged", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.match(commandRisk("env -S'bash -c \"git push\"'", opts)?.reason ?? "", /remote/);
+  assert.match(commandRisk("env -S 'bash -c \"git push\"'", opts)?.reason ?? "", /remote/);
+  assert.match(commandRisk("env -S'bash -c \"echo ${API_KEY}\"'", opts)?.reason ?? "", /credential variable/);
+  assert.match(commandRisk("env -iS'git push'", opts)?.reason ?? "", /remote/);
+});
+
+test("leading-assignment derivation depends on the export attribute (real bash)", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Unexported A: B expands from the caller, where A holds the credential.
+  assert.match(commandRisk("A=$API_KEY; A=hello B=$A printenv B", opts)?.reason ?? "", /print the environment/);
+  // Exported A: sequential — B sees the just-applied hello (real bash prints hello).
+  assert.equal(commandRisk("export A=$API_KEY; A=hello B=$A printenv B", opts), undefined);
+  // Same-segment prefix, A not previously exported: B expands empty.
+  assert.equal(commandRisk("A=$API_KEY B=$A printenv B", opts), undefined);
+  // Export-family arguments expand from the pre-segment snapshot (real bash
+  // prints the marker in both orders below — re-verified by execution).
+  assert.match(commandRisk("export K=$API_KEY; export K=hello K2=$K; printenv K2", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("export K=$API_KEY; export K2=$K K=hello; printenv K2", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("export K=hello K2=$K; printenv K2", opts), undefined);
+});
+
+test("Swift Testing row identities carry their argument values", () => {
+  const row = (v: number) => `\u2718 Test stParam(x:) recorded an issue with 1 argument x \u2192 ${v} at ProbeTests.swift:5:52: Expectation failed: x > 5`;
+  assert.deepEqual(failingTests(row(3)).map((f) => f.id), ["stParam(x:)[x \u2192 3]"]);
+  assert.equal(
+    failBeforeVerdict({
+      rel: "Tests/ProbeTests.swift",
+      declaredNames: new Set(["stParam"]),
+      baseDeclaredNames: new Set(["stParam"]),
+      addedFiles: [],
+      changedFiles: ["Tests/ProbeTests.swift"],
+      run: { exitCode: 1, output: row(3) + "\n" + row(1) + "\n" },
+      baseline: { exitCode: 1, output: row(3) + "\n" },
+    }).proved,
+    true,
+    "a genuinely new failing row proves over a red baseline, as dotnet theory rows do",
+  );
+});
+
+test("lone dash and -0 latch semantics in the env peel", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.equal(commandRisk("env K=hello - sudo true", opts), undefined, "dash word after an assignment is the (unexecable) command name");
+  assert.equal(commandRisk("env -- - sudo true", opts), undefined);
+  assert.equal(commandRisk("env -- -i sudo true", opts), undefined);
+  assert.match(commandRisk("env - sudo true", opts)?.reason ?? "", /sudo/, "lone dash before options is skipped and parsing continues");
+  assert.match(commandRisk("env -- K=$API_KEY printenv K", opts)?.reason ?? "", /print the environment/, "assignments after -- still apply");
+  assert.equal(commandRisk("env -0S'printenv'", opts), undefined, "-0 latched across the splice: nothing runs");
+  assert.equal(commandRisk("env -0S'sudo'", opts), undefined);
+  assert.equal(commandRisk("env -i0S'printenv'", opts), undefined);
+});
+
+test("-i clearing and credential-name unsets are tracked, not name-flagged", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.equal(commandRisk("env -i printenv API_KEY", opts), undefined, "cleared env prints nothing for it");
+  assert.equal(commandRisk("env -u API_KEY printenv API_KEY", opts), undefined);
+  assert.equal(commandRisk("export K=$API_KEY; env -i printenv K", opts), undefined);
+  assert.match(commandRisk("env -i K=$API_KEY printenv K", opts)?.reason ?? "", /print the environment/, "set after clearing derives again");
+  if (process.platform === "darwin") {
+    assert.equal(commandRisk("env --ignore-environment sudo true", opts), undefined, "BSD env rejects long options: nothing runs");
+    assert.equal(commandRisk("env --unset=API_KEY printenv API_KEY", opts), undefined);
+  }
+});
+
+test("venvs under dist/ enumerate, detect, and copy like any other nesting", async () => {
+  const src = tempRepo();
+  fs.mkdirSync(path.join(src, "dist", ".venv", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(src, "dist", ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+  fs.writeFileSync(path.join(src, "dist", ".venv", "bin", "python"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(src, "dist", ".venv", "bin", "pytest"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(src, "conftest.py"), "");
+  fs.writeFileSync(path.join(src, ".gitignore"), ".venv\n");
+  fs.writeFileSync(path.join(src, "test_app.py"), "def test_app():\n    assert True\n");
+  assert.deepEqual(venvRootRels(src), ["dist/.venv"]);
+  const cmd = detectStacks(src, {}, []).find((s) => s.kind === "python")?.commands.test ?? "";
+  assert.match(cmd, /dist\/.venv\/bin\/python -m pytest/);
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-distdest-"));
+  await copyWorktree(src, dest, await listedFiles(src), 0, { remap: new Map([[src, dest]]) });
+  assert.ok(fs.existsSync(path.join(dest, "dist", ".venv", "bin", "python")));
+  fs.rmSync(src, { recursive: true, force: true });
+  fs.rmSync(dest, { recursive: true, force: true });
 });

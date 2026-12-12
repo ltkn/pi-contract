@@ -388,6 +388,56 @@ function parseSegments(input: string): Segment[] {
 const basenameOf = (word: string): string => word.split("/").pop() ?? word;
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
+/**
+ * Split an `env -S` string into shell words: quotes group, backslash
+ * escapes outside single quotes. BSD env -S splits this way (verified:
+ * `-S'bash -c "git push"'` runs bash with the quoted payload intact);
+ * whitespace splitting truncates quoted payloads into harmless words
+ * and lets the command behind them sail through unjudged.
+ */
+function splitShellWords(text: string): string[] {
+  const words: string[] = [];
+  let cur = "";
+  let quote: string | undefined;
+  let has = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = undefined;
+      else if (ch === "\\" && i + 1 < text.length && ['"', "\\", "$", "`"].includes(text[i + 1])) cur += text[++i];
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      cur += text[++i];
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) {
+        words.push(cur);
+        cur = "";
+        has = false;
+      }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has) words.push(cur);
+  return words;
+}
+
 /** Advance past a wrapper option at index `i`, plus its separate value word when it is not attached with `=`. */
 function skipValue(_words: string[], i: number, attached: boolean): number {
   return attached ? i + 1 : i + 2;
@@ -408,7 +458,7 @@ interface Peeled {
    * both directions (`env K=hello true` hid an exported credential from
    * a later `printenv K`; applied-before-unsets flipped `-u` + assign).
    */
-  envOps?: Array<{ set: string } | { unset: string }>;
+  envOps?: Array<{ set: string } | { unset: string } | { clear: true }>;
   /** The invocation cannot run at all (`env -0 <cmd>` errors before anything executes) — nothing behind it is judged because nothing runs. */
   invalid?: boolean;
 }
@@ -427,8 +477,12 @@ function peelVerb(rawWords: string[]): Peeled {
   let i = 0;
   let elevation = false;
   let chdir = false;
-  let envOps: Array<{ set: string } | { unset: string }> = [];
+  let envOps: Array<{ set: string } | { unset: string } | { clear: true }> = [];
   let envInvalid = false;
+  // Hoisted across splice re-peels: `-0S…` loses the cluster word to the
+  // splice, and with it any case-local sawZero — the re-peel must still
+  // know -0 was seen (real env errors on the combination).
+  let envSawZero = false;
   while (i < words.length && ASSIGNMENT.test(words[i])) i++;
   for (let guard = 0; guard < 24; guard++) {
     const w = words[i];
@@ -451,26 +505,39 @@ function peelVerb(rawWords: string[]): Peeled {
       case "env": {
         let j = i + 1;
         let spliced = false;
-        let sawZero = false;
         let sawAssignment = false;
+        let optionsEnded = false;
         while (j < words.length) {
           const a = words[j];
           if (ASSIGNMENT.test(a)) {
             envOps.push({ set: a });
             sawAssignment = true;
             j++;
-          } else if (sawAssignment && a.startsWith("-") && a.length > 1) {
-            // Options precede assignments in env's grammar: a dash word
-            // after the first assignment IS the command (and env then
-            // fails to exec it, e.g. `env K=hello -i sudo …` runs nothing).
+          } else if ((sawAssignment || optionsEnded) && a.startsWith("-")) {
+            // Options precede assignments in env's grammar, and `--`
+            // ends them: a dash word after either IS the command (env
+            // then fails to exec it — `env K=hello -i …`, `env -- - …`
+            // and `env -- -i …` all run nothing on BSD env).
             break;
           } else if (a === "-") {
-            // Lone `-` ends option parsing (the next word is the command).
+            // Lone `-` before any assignment/`--` is skipped by BSD env
+            // (option parsing continues past it).
             j++;
-          } else if (a === "-i" || a === "--ignore-environment" || a === "--") {
+          } else if (a === "--") {
+            optionsEnded = true;
+            j++;
+          } else if (process.platform === "darwin" && a.startsWith("--")) {
+            // BSD env has no long options (verified: --ignore-environment,
+            // --chdir=, --unset=, --split-string all reject): the invocation
+            // errors and nothing behind it runs. GNU spellings judge
+            // normally on Linux. Must precede the long-option branches below.
+            envInvalid = true;
+            break;
+          } else if (a === "-i" || a === "--ignore-environment") {
+            if (a === "-i") envOps.push({ clear: true });
             j++;
           } else if (a === "-0") {
-            sawZero = true;
+            envSawZero = true;
             j++;
           } else if (a.startsWith("-u") && a.length > 2 && !a.startsWith("--")) {
             // Attached `-uNAME`: exact-match only left the verb at `-uK`
@@ -490,7 +557,7 @@ function peelVerb(rawWords: string[]): Peeled {
           } else if (a.startsWith("-P") && a.length > 2) {
             j++;
           } else if (a === "-S" || a === "--split-string") {
-            const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
+            const parts = splitShellWords(words[j + 1] ?? "");
             words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
             spliced = true;
             break;
@@ -504,7 +571,7 @@ function peelVerb(rawWords: string[]): Peeled {
             for (let k = 1; k < a.length; k++) {
               const ch = a[k];
               if (ch === "0") {
-                sawZero = true;
+                envSawZero = true;
               } else if (ch === "i" || ch === "v") {
                 // flag chars: no argument
               } else if (ch === "u") {
@@ -529,10 +596,10 @@ function peelVerb(rawWords: string[]): Peeled {
                 // next word as its string.
                 const rest = a.slice(k + 1);
                 if (rest) {
-                  const parts = rest.split(/\s+/).filter(Boolean);
+                  const parts = splitShellWords(rest);
                   words = [...words.slice(0, j), ...parts, ...words.slice(j + 1)];
                 } else {
-                  const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
+                  const parts = splitShellWords(words[j + 1] ?? "");
                   words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
                 }
                 spliced = true;
@@ -556,7 +623,7 @@ function peelVerb(rawWords: string[]): Peeled {
         if (spliced) continue;
         // BSD/GNU env refuse `-0` with a command: nothing runs, so
         // nothing behind it is judged (and no false ask for the error).
-        if (sawZero) envInvalid = j < words.length;
+        if (envSawZero) envInvalid = j < words.length;
         if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false, envOps };
         i = j;
         continue;
@@ -765,26 +832,53 @@ interface JudgeState {
   dirKnown: boolean;
   /** Variable name → its value derives from a credential-named variable. */
   env: Map<string, boolean>;
+  /**
+   * Variables the shell has exported (the `export` builtin). Prefix
+   * assignment expansion differs for them: real bash resolves a later
+   * prefix word's `$VAR` against the just-applied value only when VAR
+   * is exported; an unexported var expands from the pre-segment state.
+   * Verified against real bash 3.2 (`A=$API_KEY; A=hello B=$A …` leaks
+   * the old A; with `export A` it prints hello).
+   */
+  exported?: Set<string>;
+  /** The segment's env overlay cleared the environment (`env -i`): names absent from `env` are unset for this segment, not unknown. */
+  envCleared?: boolean;
   /** Segment-local env overlays to restore after the segment (and its substitutions) are judged. */
-  envRestore?: Array<Map<string, boolean | undefined>>;
+  envRestore?: Array<{ prior: Map<string, boolean | undefined>; cleared: boolean }>;
+}
+
+/** Undo the most recent segment-local env overlay (shared by the main judge and the env-leak walker). */
+function restoreOverlay(state: JudgeState): void {
+  const entry = state.envRestore?.pop();
+  if (!entry) return;
+  for (const [name, value] of entry.prior) {
+    if (value === undefined) state.env.delete(name);
+    else state.env.set(name, value);
+  }
+  state.envCleared = entry.cleared;
 }
 
 /** Record leading `NAME=value` assignments (and `export NAME=value` forms) into the tracked env. */
 function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void {
-  const record = (word: string): void => {
-    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word);
-    if (!m) return;
-    const derived = varRefs(m[2]).some((name) => isCredentialVar(name) || state.env.get(name) === true);
-    state.env.set(m[1], derived);
-  };
   // Pre-segment snapshot: caller-expansion derivations (env ops and
   // export-family arguments) judge against it — the shell expands every
   // word of this segment before any of its assignments apply, so
   // `K=hello env K2=$K …` sees the caller's K, not the just-set one,
   // and `export K=hello K2=$K` likewise. The leading-assignment loop
-  // above stays sequential: prefix assignments DO apply left-to-right
-  // for the command they prefix (verified against real bash).
+  // below is sequential ONLY for exported variables (bash resolves a
+  // later prefix word's $VAR against the just-applied value then);
+  // unexported names expand from this snapshot — `A=$API_KEY B=$A …`
+  // leaves B empty in a real shell, `export A=$API_KEY; A=hello B=$A …`
+  // gives B=hello.
   const snapshot = new Map(state.env);
+  const record = (word: string): void => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word);
+    if (!m) return;
+    const derived = varRefs(m[2]).some(
+      (name) => isCredentialVar(name) || (state.exported?.has(name) ? state.env.get(name) === true : snapshot.get(name) === true),
+    );
+    state.env.set(m[1], derived);
+  };
   for (const w of seg.words) {
     if (!ASSIGNMENT.test(w)) break;
     record(w);
@@ -796,23 +890,39 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
       if (m) pending.push([m[1], varRefs(m[2]).some((n) => isCredentialVar(n) || snapshot.get(n) === true)]);
     }
     for (const [name, derived] of pending) state.env.set(name, derived);
+    if (peeled.verb === "export") {
+      state.exported ??= new Set();
+      for (const a of peeled.args) {
+        const name = /^([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/.exec(a)?.[1];
+        if (name) state.exported.add(name);
+      }
+    }
   }
   // `env` ops are a segment-local overlay in source order, derived-
   // checked against the pre-segment snapshot (the caller expands the
   // values before env sets anything): `env A=$API_KEY B=$A …` derives
   // A only, and the overlay is restored after the segment so an
   // `env K=hello true` cannot hide an exported credential from the
-  // next segment's `printenv K`.
+  // next segment's `printenv K`. Unsets record an explicit false (not
+  // a delete) so same-segment name checks see "tracked, unset" rather
+  // than "unknown"; `-i` additionally marks the overlay cleared.
   const ops = peeled.envOps ?? [];
   if (ops.length === 0) return;
   const prior = new Map<string, boolean | undefined>();
+  const clearedBefore = state.envCleared ?? false;
   const touched = (name: string): void => {
     if (!prior.has(name)) prior.set(name, state.env.get(name));
   };
   for (const op of ops) {
-    if ("unset" in op) {
+    if ("clear" in op) {
+      for (const key of [...state.env.keys()]) {
+        touched(key);
+        state.env.set(key, false);
+      }
+      state.envCleared = true;
+    } else if ("unset" in op) {
       touched(op.unset);
-      state.env.delete(op.unset);
+      state.env.set(op.unset, false);
     } else {
       const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(op.set);
       if (!m) continue;
@@ -823,7 +933,7 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
       );
     }
   }
-  (state.envRestore ??= []).push(prior);
+  (state.envRestore ??= []).push({ prior, cleared: clearedBefore });
 }
 
 /**
@@ -844,8 +954,18 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
   // prints the credential under an ordinary name — the same derived
   // state the print-verb branch consults.
   if (verb === "printenv") {
+    // A named variable prints its credential value unless the tracked
+    // state says otherwise: derived-tracked, or credential-named and
+    // not explicitly unset/cleared (`env -u API_KEY …`, `env -i …` print
+    // nothing for it — verified against BSD env).
     const namedOnly =
-      args.length > 0 && args.every((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a) && !isCredentialVar(a) && state.env.get(a) !== true);
+      args.length > 0 &&
+      args.every((a) => {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(a)) return false;
+        if (state.env.has(a)) return state.env.get(a) !== true;
+        if (state.envCleared) return true;
+        return !isCredentialVar(a);
+      });
     if (!namedOnly) return "would print the environment (which may include credentials)";
   }
   if (verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
@@ -881,7 +1001,11 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
   }
   if (verb && PRINT_VERBS.has(verb)) {
     for (const a of args) {
-      if (varRefs(a).some((name) => isCredentialVar(name) || state.env.get(name) === true)) {
+      if (
+        varRefs(a).some((name) =>
+          state.env.has(name) ? state.env.get(name) === true : !state.envCleared && isCredentialVar(name),
+        )
+      ) {
         return "would print a credential variable's value";
       }
     }
@@ -906,14 +1030,6 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
  */
 export function envLeakReason(command: string): string | undefined {
   const state: JudgeState = { dirKnown: true, env: new Map() };
-  const restoreOverlay = (): void => {
-    const prior = state.envRestore?.pop();
-    if (!prior) return;
-    for (const [name, value] of prior) {
-      if (value === undefined) state.env.delete(name);
-      else state.env.set(name, value);
-    }
-  };
   const walk = (segs: Segment[]): string | undefined => {
     for (const seg of segs) {
       const peeled = peelVerb(seg.words);
@@ -938,7 +1054,7 @@ export function envLeakReason(command: string): string | undefined {
         if (found) return found;
         state.env = postEnv;
       }
-      restoreOverlay();
+      restoreOverlay(state);
     }
     return undefined;
   };
@@ -1372,13 +1488,7 @@ function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext)
     }
     // The segment's env overlay ends here: later segments see the
     // shell state as it was before this segment's `env` wrapper ran.
-    const prior = state.envRestore?.pop();
-    if (prior) {
-      for (const [name, value] of prior) {
-        if (value === undefined) state.env.delete(name);
-        else state.env.set(name, value);
-      }
-    }
+    restoreOverlay(state);
     prevVerb = peeled.verb;
     prevPipe = seg.pipeToNext;
   }

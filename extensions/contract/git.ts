@@ -624,7 +624,11 @@ export function isVenvDir(dir: string): boolean {
  * mirroring must never carry a venv detection cannot name.
  */
 export function venvRootRels(src: string): string[] {
-  const skip = new Set(["node_modules", ".git", "__pycache__", ".tox", "build", "dist", ".mypy_cache", ".pytest_cache"]);
+  // No dist/build skip: a venv there is real (mirroring carries it), and
+  // skipping it here made detection fall back to system python3 while
+  // copies carried the venv — four columns disagreeing. The evidence
+  // walk in stack.ts keeps its own skip set for conftest discovery.
+  const skip = new Set(["node_modules", ".git", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"]);
   const out: string[] = [];
   const seen = new Set<string>();
   const rootReal = realPathOrSelf(src);

@@ -987,8 +987,14 @@ export function failingTests(output: string): FailingTest[] {
     // the Node-spec set below.
     if ((m = /^[✘✗×✖]\s+Test\s+"?(\w+)(\([^)]*\))?"?\s+(?:recorded|failed)\b/.exec(t))) {
       // Empty `()` is the plain spelling (identity is the bare name);
-      // parameterized arguments stay so rows are fresh identities.
-      add(m[1] + (m[2] && m[2] !== "()" ? m[2] : ""));
+      // parameterized labels stay, and the row VALUES from
+      // `with N arguments x → 3` join the identity after them —
+      // label-only identities collapse every row into one, so a new
+      // failing row on an already-red parent could never prove
+      // (captured from real `swift test` output).
+      const labels = m[2] && m[2] !== "()" ? m[2] : "";
+      const values = /arguments?\s+(.+?)\s+at\s+\S+:\d+:\d+:/.exec(t)?.[1];
+      add(`${m[1]}${labels}${values ? `[${values}]` : ""}`);
       continue;
     }
     if ((m = /^test\s+(\S+)\s+\.\.\.\s+FAILED$/.exec(t))) {
