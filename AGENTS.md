@@ -85,5 +85,5 @@ programmatic gate decide "done" (`ct_done`).
 - `prompts.ts` — every prompt Contract sends.
 
 Tests: `npm run check` (strict typecheck + `node --test`). `test/fake-sdk.mjs`
-stands in for Pi's SDK, injected via the `sdk` option. CI
-(`.github/workflows/check.yml`) runs Node 22/24/26 plus a latest-Pi job.
+stands in for Pi's SDK, injected via the `sdk` option. No CI is configured;
+run the check locally.

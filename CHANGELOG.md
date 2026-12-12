@@ -80,7 +80,7 @@
 - No working OS sandbox is surfaced (session note, footer marker,
   `ct_try` result suffix) instead of silently falling back to text
   judging, and `/tmp`'s canonical path joins the sandbox temp roots.
-  CI runs the suite on Node 22/24/26 and against the latest Pi 1.x.
+  The suite is also verified against the latest Pi 1.x (1.10.0).
 - Initial release of the spec-first flow: planning mode in the current
   conversation (planner prompt carried over from pi-plan-build, file writes
   refused, shell sandboxed or asked about), `ct_try` experiments in a scratch
