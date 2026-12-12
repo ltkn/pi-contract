@@ -3,7 +3,7 @@
  * `ct_done` onwards. Its file tools cannot touch Contract's own state; its
  * shell is asked about before anything `commandRisk` names. `ct_done` runs
  * the gate; failures go back to the builder in this session, and only a
- * build that stops making progress (no fewer failures) spends an attempt —
+ * build that stops making progress (no lower gate score) spends an attempt —
  * after `maxAttempts` such stalls it pauses for the human.
  */
 import path from "node:path";
@@ -11,7 +11,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
-import { gateSummary, runGate } from "./gate.ts";
+import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
@@ -33,6 +33,40 @@ function isBuilderSession(ctx: ExtensionContext): boolean {
 }
 
 export { gateSummary } from "./gate.ts";
+
+/**
+ * Canonicalise reported test paths before they are stored or gated:
+ * `./test/a` ≡ `test/a`, an absolute path inside the project becomes
+ * relative, duplicates collapse (so coverage can never count one file
+ * twice under two spellings), and paths outside the project are dropped
+ * and counted so the drop can be named back to the builder.
+ */
+function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; dropped: number } {
+  const seen = new Set<string>();
+  const tests: string[] = [];
+  let dropped = 0;
+  for (const entry of raw) {
+    let t = entry.trim();
+    if (!t) continue;
+    if (path.isAbsolute(t)) {
+      const rel = path.relative(cwd, t);
+      if (rel.startsWith("..")) {
+        dropped++;
+        continue;
+      }
+      t = rel;
+    }
+    t = path.posix.normalize(t.split(path.sep).join("/"));
+    if (t === "." || t === "..") {
+      dropped++;
+      continue;
+    }
+    if (seen.has(t)) continue;
+    seen.add(t);
+    tests.push(t);
+  }
+  return { tests, dropped };
+}
 
 async function askRunCommand(ctx: ExtensionContext, reason: string, command: string): Promise<boolean> {
   const key = `${sessionKey(ctx)}\0${reason}\0${command}`;
@@ -126,15 +160,42 @@ export function registerBuild(pi: ExtensionAPI): void {
       const change = readChange(ctx.cwd, active.name);
       const contract = readContract(ctx.cwd, active.name) ?? "";
       const doneWhen = doneWhenItems(contract);
-      const tests = (params.tests ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 40);
-      const assumptions = (params.assumptions ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 20);
+      const rawTests = (params.tests ?? []).map((t) => t.trim()).filter(Boolean);
+      const normalized = normalizeReportedTests(rawTests, ctx.cwd);
+      const tests = normalized.tests.slice(0, 40);
+      const rawAssumptions = (params.assumptions ?? []).map((t) => t.trim()).filter(Boolean);
+      const assumptions = rawAssumptions.slice(0, 20);
+      const droppedReports =
+        normalized.dropped + Math.max(0, normalized.tests.length - tests.length) + Math.max(0, rawAssumptions.length - assumptions.length);
+      const dropNote =
+        droppedReports > 0
+          ? `\nNote: ${droppedReports} reported item(s) were duplicates, outside the project, or past Contract's caps (40 tests / 20 assumptions) and were dropped — report distinct paths inside the repositories.`
+          : "";
+
+      // A paused build's old session is a zombie builder: its ct_done must
+      // not gate (the fresh pass resets the stall budget — gating here
+      // would re-pause instantly on stale attempts). Record what it
+      // reported so the resumed pass's prompt lists those tests, and send
+      // the human to /contract:build.
+      if (active.phase === "paused") {
+        if (change) writeChange(ctx.cwd, { ...change, tests, assumptions });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Contract "${active.name}" is paused for the human; nothing was gated. Your reported tests are recorded for the next pass. The human resumes with /contract:build <direction> (add --here to stay in this session).${dropNote}`,
+            },
+          ],
+          details: { ok: false, paused: true },
+        };
+      }
 
       if (doneWhen.length > 0 && tests.length === 0) {
         return {
           content: [
             {
               type: "text",
-              text: `The contract has ${doneWhen.length} "Done when" behaviour(s) but you reported no tests. Write one test per behaviour (through the real entry point), watch each fail on the missing behaviour, then call ct_done again with their paths.`,
+              text: `The contract has ${doneWhen.length} "Done when" behaviour(s) but you reported no tests. Write one test per behaviour (through the real entry point), watch each fail on the missing behaviour, then call ct_done again with their paths.${dropNote}`,
             },
           ],
           details: {},
@@ -176,8 +237,10 @@ export function registerBuild(pi: ExtensionAPI): void {
         };
       }
       const freshChange = readChange(ctx.cwd, active.name) ?? change;
-      const failures = gate.failures.length;
-      const progressed = freshChange?.bestFailures === null || freshChange?.bestFailures === undefined || failures < freshChange.bestFailures;
+      // Stall accounting on the weighted score (bestFailures stores the
+      // best score seen): breaking the build scores worse, never better.
+      const score = gateProgressScore(gate);
+      const progressed = freshChange?.bestFailures === null || freshChange?.bestFailures === undefined || score < freshChange.bestFailures;
       const attempts = (freshChange?.attempts ?? 0) + (gate.ok ? 0 : progressed ? 0 : 1);
       writeChange(ctx.cwd, {
         ...(freshChange ?? {
@@ -192,7 +255,7 @@ export function registerBuild(pi: ExtensionAPI): void {
         tests,
         assumptions,
         attempts,
-        bestFailures: gate.ok ? 0 : Math.min(freshChange?.bestFailures ?? Number.POSITIVE_INFINITY, failures),
+        bestFailures: gate.ok ? 0 : Math.min(freshChange?.bestFailures ?? Number.POSITIVE_INFINITY, score),
       });
 
       if (gate.ok) {
@@ -204,12 +267,19 @@ export function registerBuild(pi: ExtensionAPI): void {
           gateSummary(gate),
           assumptions.length ? `\nAssumptions recorded:\n${assumptions.map((a) => `- ${a}`).join("\n")}` : "",
           params.notes?.trim() ? `\nBuilder notes: ${params.notes.trim().slice(0, 1_000)}` : "",
+          dropNote,
           `\nTell the human in one or two lines what shipped and how each behaviour is proven. The human commits with /contract:commit when ready.`,
         ]
           .filter(Boolean)
           .join("\n");
         return { content: [{ type: "text", text: report }], details: { ok: true } };
       }
+
+      // A red gate on a done contract un-does it: the verdict that closed
+      // the build no longer describes this tree, so the phase follows the
+      // last completed verdict back to paused (mirroring /contract:check).
+      const wasDone = currentActive.phase === "done";
+      if (wasDone) writeActive(ctx.cwd, { ...currentActive, phase: "paused" });
 
       if (attempts >= config.maxAttempts) {
         writeActive(ctx.cwd, { ...currentActive, phase: "paused" });
@@ -218,7 +288,7 @@ export function registerBuild(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes with /contract:build <direction>.`,
+              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes with /contract:build <direction>.${dropNote}`,
             },
           ],
           details: { ok: false },
@@ -228,7 +298,7 @@ export function registerBuild(pi: ExtensionAPI): void {
         content: [
           {
             type: "text",
-            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalled attempts: ${attempts}/${config.maxAttempts} — a gate with fewer failures is progress and spends none.)`,
+            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalled attempts: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${wasDone ? "\n\nContract has moved back to paused (this gate is red after a pass); the human resumes with /contract:build <direction>." : ""}${dropNote}`,
           },
         ],
         details: { ok: false },

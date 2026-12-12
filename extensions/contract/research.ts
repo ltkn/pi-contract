@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { runExplore } from "./explore.ts";
+import { workingSandbox } from "./sandbox.ts";
 import { readActive, readChange, resolveRepos } from "./state.ts";
 import { runTry } from "./try.ts";
 
@@ -98,6 +99,7 @@ export function registerTry(pi: ExtensionAPI): void {
       const suffix = [
         result.filesChanged.length ? `\n\n(Changed in the scratch copy, discarded: ${result.filesChanged.join(", ")})` : "",
         result.stoppedBy ? `\n\n(Stopped by ${result.stoppedBy}.)` : "",
+        workingSandbox() === undefined ? "\n\n(ran without an OS sandbox — writes were text-judged, not kernel-confined)" : "",
       ].join("");
       return { content: [{ type: "text", text: `${result.answer || "(no answer produced)"}${suffix}`.slice(0, 16_000) }], details: {} };
     },

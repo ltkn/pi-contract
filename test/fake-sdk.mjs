@@ -1,6 +1,8 @@
-// A stand-in for @earendil-works/pi-coding-agent's SDK surface that
-// extensions/contract/try.ts loads via CONTRACT_SDK_MODULE. Records what it
+// A stand-in for @earendil-works/pi-coding-agent's SDK surface, injected
+// into runTry/runExplore by tests via their `sdk` option. Records what it
 // was given on globalThis and answers with one canned assistant message.
+// Questions containing "hang" never settle their prompt (deadline tests);
+// "slow" prompts delay 250ms while tracking peak concurrency (semaphore tests).
 //
 // The loader mimics the real SDK's contract: extension factories and the
 // system prompt materialise only on reload(), and createAgentSession does
@@ -58,6 +60,19 @@ export async function createAgentSession(options) {
   const listeners = new Set();
   const session = {
     async prompt(text = "") {
+      if (String(text).includes("hang")) {
+        const emitHang = (event) => {
+          for (const fn of listeners) fn(event);
+        };
+        emitHang({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial finding before the hang" }] } });
+        await new Promise(() => {});
+      }
+      if (String(text).includes("slow")) {
+        globalThis.__contractFakeActive = (globalThis.__contractFakeActive ?? 0) + 1;
+        globalThis.__contractFakeMax = Math.max(globalThis.__contractFakeMax ?? 0, globalThis.__contractFakeActive);
+        await new Promise((r) => setTimeout(r, 250));
+        globalThis.__contractFakeActive--;
+      }
       const emit = (event) => {
         for (const fn of listeners) fn(event);
       };

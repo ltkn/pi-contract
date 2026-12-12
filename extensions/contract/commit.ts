@@ -11,7 +11,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { computeTreeHash, readGate } from "./gate.ts";
-import { changedFiles, git, headSha, listedFiles } from "./git.ts";
+import { changedFiles, git, headSha, listedFiles, sweepBaseRefs } from "./git.ts";
 import { readActive, readChange, resolveRepos, shownRepoPath, writeActive } from "./state.ts";
 
 /** Paths with uncommitted changes against HEAD (untracked files included). */
@@ -21,7 +21,7 @@ async function uncommittedFiles(root: string): Promise<Set<string>> {
     for (const file of await listedFiles(root)) out.add(file);
     return out;
   }
-  const diff = await git(root, ["diff", "--name-only", "-z", "HEAD"], { allowFail: true });
+  const diff = await git(root, ["diff", "--name-only", "--no-renames", "-z", "HEAD"], { allowFail: true });
   for (const file of diff.stdout.split("\0").filter(Boolean)) out.add(file);
   const untracked = await git(root, ["ls-files", "--others", "--exclude-standard", "-z"], { allowFail: true });
   for (const file of untracked.stdout.split("\0").filter(Boolean)) out.add(file);
@@ -55,9 +55,9 @@ export function registerCommit(pi: ExtensionAPI): void {
       }
       const total = perRepo.reduce((n, r) => n + r.files.length, 0);
       if (total === 0) {
-        if (active.phase === "done") {
+        if (active.phase === "done" || active.phase === "paused") {
           const choice = await ctx.ui.select(
-            `Contract "${active.name}" is done and nothing of its is left uncommitted — its files are already committed (by you, or by an earlier /contract:commit). Close the contract?`,
+            `Contract "${active.name}" is ${active.phase} and nothing of its is left uncommitted — its files are already committed or discarded (by you, or by an earlier /contract:commit). Close the contract?`,
             ["Close the contract", "Leave it active"],
           );
           if (choice === "Close the contract") {
@@ -65,7 +65,10 @@ export function registerCommit(pi: ExtensionAPI): void {
             ctx.ui.notify(`Contract: "${active.name}" closed. /contract:plan starts the next one.`, "info");
           }
         } else {
-          ctx.ui.notify("Contract: nothing changed against the contract's bases. Nothing to commit.", "info");
+          ctx.ui.notify(
+            `Contract: nothing changed against the contract's bases. Nothing to commit. Contract "${active.name}" is still ${active.phase} — /contract:abandon closes it without committing.`,
+            "info",
+          );
         }
         return;
       }
@@ -132,6 +135,14 @@ export function registerCommit(pi: ExtensionAPI): void {
           return;
         }
       }
+      // A plain PASS skipped the commit-anyway ask on the strength of the
+      // binding checked before the editor — re-prove it now, after the
+      // minutes-long editor window, or the commit would land bytes the
+      // PASS never judged under a plain confirmation.
+      if (plainPass && (await computeTreeHash(ctx.cwd, active.name)) !== gate?.treeHash) {
+        ctx.ui.notify("Contract: the tree changed while the commit editor was open, so the PASS no longer describes it. Nothing was committed — rerun /contract:commit.", "warning");
+        return;
+      }
       const chosenTotal = chosen.reduce((n, r) => n + r.files.length, 0);
       for (const repo of chosen) {
         const added = await git(repo.root, ["add", "--", ...repo.files], { allowFail: true });
@@ -147,6 +158,7 @@ export function registerCommit(pi: ExtensionAPI): void {
           return;
         }
       }
+      for (const repo of repos) await sweepBaseRefs(repo.root, []);
       writeActive(ctx.cwd, undefined);
       ctx.ui.notify(`Contract: committed ${chosenTotal} file(s)${chosen.length > 1 ? ` across ${chosen.length} repositories` : ""}: ${subject}. The contract is closed — /contract:plan starts the next one.`, "info");
     },
@@ -173,6 +185,7 @@ export function registerCommit(pi: ExtensionAPI): void {
         ["Abandon it", "Keep it"],
       );
       if (choice !== "Abandon it") return;
+      for (const repo of resolveRepos(ctx.cwd, active.repos ?? [])) await sweepBaseRefs(repo.root, []);
       writeActive(ctx.cwd, undefined);
       ctx.ui.notify(`Contract: "${active.name}" abandoned. Its files are untouched; /contract:plan starts the next one.`, "info");
     },

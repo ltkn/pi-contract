@@ -23,11 +23,17 @@ function readJson(file: string): Record<string, unknown> | undefined {
   }
 }
 
+/** A usable script: present, and not the scaffold placeholder npm ships (`echo "Error: no test specified" && exit 1`). */
+function usableScript(scripts: Record<string, unknown>, name: string): boolean {
+  const value = scripts[name];
+  return typeof value === "string" && !/no test specified/.test(value);
+}
+
 function scriptCommand(cwd: string, names: string[]): string | undefined {
   const pkg = readJson(path.join(cwd, "package.json"));
   const scripts = (pkg?.scripts ?? {}) as Record<string, unknown>;
   for (const name of names) {
-    if (typeof scripts[name] === "string") return `npm run ${name}`;
+    if (usableScript(scripts, name)) return `npm run ${name}`;
   }
   return undefined;
 }
@@ -50,8 +56,17 @@ export function detectCommands(cwd: string, overrides: CommandOverrides = {}): S
     found.build ??= "mvn -q -DskipTests compile";
     found.test ??= "mvn test";
   }
+  if (has("build.gradle") || has("build.gradle.kts")) {
+    const gradle = has("gradlew") ? "./gradlew" : "gradle";
+    found.build ??= `${gradle} build -x test`;
+    found.test ??= `${gradle} test`;
+  }
   if (has("pyproject.toml") || has("pytest.ini") || has("setup.cfg")) {
-    found.test ??= "python3 -m pytest -q";
+    // The project's own venv interpreter when one stands in the tree —
+    // gate copies link it whole (linkInstalls), so its packages are the
+    // project's, unlike the host interpreter's.
+    const venvPython = [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"].find((p) => has(p));
+    found.test ??= venvPython ? `${venvPython} -m pytest -q` : "python3 -m pytest -q";
   }
   if (has("go.mod")) {
     found.build ??= "go build ./...";
@@ -66,6 +81,30 @@ export function detectCommands(cwd: string, overrides: CommandOverrides = {}): S
     }
     for (const key of ["build", "test", "lint", "format"] as const) {
       if (found[key] === undefined && new RegExp(`^${key}:`, "m").test(makefile)) found[key] = `make ${key}`;
+    }
+  }
+  // A monorepo root with no suite of its own: the first subpackage under
+  // apps/ or packages/ that declares a usable test script is the suite.
+  if (!found.test) {
+    outer: for (const base of ["apps", "packages"]) {
+      let entries: string[] = [];
+      try {
+        entries = fs.readdirSync(path.join(cwd, base)).sort();
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        const rel = `${base}/${name}`;
+        const pkg = readJson(path.join(cwd, rel, "package.json"));
+        if (!pkg) continue;
+        const scripts = (pkg.scripts ?? {}) as Record<string, unknown>;
+        if (!usableScript(scripts, "test")) continue;
+        found.test = `npm --prefix ${rel} run test`;
+        if (!found.build && usableScript(scripts, "build")) found.build = `npm --prefix ${rel} run build`;
+        if (!found.lint && usableScript(scripts, "lint")) found.lint = `npm --prefix ${rel} run lint`;
+        if (!found.format && usableScript(scripts, "format")) found.format = `npm --prefix ${rel} run format`;
+        break outer;
+      }
     }
   }
 

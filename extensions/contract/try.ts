@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_COPY_BYTES, copyWorktree, landingPath, listedFiles, realPathOrSelf, runShell, worktreeBytes } from "./git.ts";
+import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
 import { TRIer_SYSTEM, tryBrief } from "./prompts.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, workingSandbox } from "./sandbox.ts";
@@ -39,7 +39,7 @@ export interface FreshLoader {
   getSystemPrompt(): string | undefined;
 }
 
-interface TrySdk {
+export interface TrySdk {
   createAgentSession(options: Record<string, unknown>): Promise<{ session: TrySdkSession }>;
   DefaultResourceLoader: new (options: Record<string, unknown>) => FreshLoader;
   SessionManager: { create(cwd: string, dir: string): unknown; inMemory(): unknown };
@@ -49,9 +49,44 @@ interface TrySdk {
 }
 
 export async function loadSdk(): Promise<TrySdk> {
-  const override = process.env.CONTRACT_SDK_MODULE;
-  const url = override ? new URL(`file://${path.resolve(override)}`).href : "@earendil-works/pi-coding-agent";
-  return (await import(url)) as TrySdk;
+  return (await import("@earendil-works/pi-coding-agent")) as unknown as TrySdk;
+}
+
+/**
+ * One deadline for a fresh session: fires once, on timeout or caller abort,
+ * whichever comes first. `expired` lets the caller race a prompt that may
+ * never settle against the deadline and salvage what was said before it.
+ */
+export function sessionDeadline(
+  signal: AbortSignal | undefined,
+  timeoutSec: number,
+  onExpire: (by: "time" | "aborted") => void,
+): { expired: Promise<void>; cancel: () => void } {
+  let settled = false;
+  let resolve!: () => void;
+  const expired = new Promise<void>((res) => {
+    resolve = res;
+  });
+  const fire = (by: "time" | "aborted"): void => {
+    if (settled) return;
+    settled = true;
+    onExpire(by);
+    resolve();
+  };
+  const timer = setTimeout(() => fire("time"), timeoutSec * 1_000);
+  const onAbort = (): void => fire("aborted");
+  if (signal) {
+    if (signal.aborted) fire("aborted");
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    expired,
+    cancel: () => {
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    },
+  };
 }
 
 export interface FreshLoaderOptions {
@@ -149,10 +184,16 @@ export async function createFreshSession(
   return { session: created.session };
 }
 
-/** The guard loaded into every ct_try session: refuse risky shells, keep writes in the scratch. */
+/**
+ * The guard loaded into every ct_try session: refuse risky shells and
+ * confine every tool the trier has — reads included — to the scratch roots
+ * plus this run's own temp folder. Anything else is default-denied.
+ */
 export function tryGuardFactory(scratch: string | readonly string[]) {
   const roots = ((Array.isArray(scratch) ? scratch : [scratch]) as readonly string[]).map(realPathOrSelf);
   const home = roots[0] ?? realPathOrSelf(scratch as string);
+  const allowed = [...roots, path.dirname(home)];
+  const insideAllowed = (absolute: string): boolean => allowed.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
@@ -177,19 +218,24 @@ export function tryGuardFactory(scratch: string | readonly string[]) {
       }
       if (tool === "write" || tool === "edit") {
         const target = String(input.path ?? "");
-        const absolute = landingPath(home, target);
-        const inScratch = roots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
-        const inTemp = absolute.startsWith(`${fs.realpathSync(os.tmpdir())}${path.sep}`);
-        if (!inScratch && !inTemp) {
+        if (!insideAllowed(landingPath(home, target))) {
           return { block: true, reason: `Refused in ct_try: ${target} is outside the scratch copy. Work in the copy instead.` };
         }
+        return undefined;
       }
-      return undefined;
+      if (tool === "read" || tool === "grep" || tool === "find" || tool === "ls") {
+        const target = String(input.path ?? ".");
+        if (!insideAllowed(landingPath(home, target))) {
+          return { block: true, reason: `Refused in ct_try: ${target} is outside the scratch copy.` };
+        }
+        return undefined;
+      }
+      return { block: true, reason: `Refused in ct_try: ${tool} is not available there.` };
     });
   };
 }
 
-export async function runTry(options: {
+export interface RunTryOptions {
   cwd: string;
   question: string;
   maxSteps: number;
@@ -199,7 +245,61 @@ export async function runTry(options: {
   siblings?: { rel: string; root: string }[];
   maxCopyBytes?: number;
   onActivity?: (text: string) => void;
-}): Promise<TryResult> {
+  /** Injectable SDK for tests; production always loads Pi's own. */
+  sdk?: TrySdk;
+}
+
+// At most two scratch copies at once: parallel ct_try calls are invited by
+// the tool description, and each copy is synchronous work up to gigabytes.
+let activeTryRuns = 0;
+const tryWaiters: { wake: () => void }[] = [];
+
+function acquireTrySlot(signal?: AbortSignal): Promise<() => void> {
+  const release = (): void => {
+    activeTryRuns--;
+    const next = tryWaiters.shift();
+    if (next) {
+      activeTryRuns++;
+      next.wake();
+    }
+  };
+  if (activeTryRuns < 2) {
+    activeTryRuns++;
+    return Promise.resolve(release);
+  }
+  return new Promise<() => void>((resolve, reject) => {
+    const onAbort = (): void => {
+      const at = tryWaiters.findIndex((w) => w.wake === wake);
+      if (at >= 0) tryWaiters.splice(at, 1);
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    const wake = (): void => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(release);
+    };
+    tryWaiters.push({ wake });
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function runTry(options: RunTryOptions): Promise<TryResult> {
+  let release: (() => void) | undefined;
+  try {
+    release = await acquireTrySlot(options.signal);
+  } catch {
+    return { answer: "", commandsRun: [], filesChanged: [], stoppedBy: "aborted", ms: 0 };
+  }
+  try {
+    return await runTryInner(options);
+  } finally {
+    release();
+  }
+}
+
+async function runTryInner(options: RunTryOptions): Promise<TryResult> {
   const started = Date.now();
   const result: TryResult = { answer: "", commandsRun: [], filesChanged: [], ms: 0 };
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
@@ -214,28 +314,44 @@ export async function runTry(options: {
   let stoppedBy: TryResult["stoppedBy"];
   let toolCalls = 0;
   let steered = false;
+  const texts: string[] = [];
+  const stop = (by: NonNullable<TryResult["stoppedBy"]>): void => {
+    stoppedBy ??= by;
+    void Promise.resolve(session?.abort()).catch(() => {});
+  };
+  // The deadline starts at entry — copy included — and its controller is
+  // the signal every long step checks, so Esc/timeout is never decorative
+  // during the heaviest phase.
+  const ctl = new AbortController();
+  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 600;
+  const deadline = sessionDeadline(options.signal, timeoutSec, (by) => {
+    stop(by);
+    ctl.abort();
+  });
   try {
     const mainFiles = await listedFiles(options.cwd);
     const siblingFiles = await Promise.all(siblingScratches.map((s) => listedFiles(s.root)));
     const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
     const copyBytes =
-      worktreeBytes(options.cwd, mainFiles, copyCap) +
-      siblingScratches.reduce((sum, s, i) => sum + worktreeBytes(s.root, siblingFiles[i], copyCap), 0);
+      (await worktreeBytes(options.cwd, mainFiles, copyCap)) +
+      (await Promise.all(siblingScratches.map((s, idx) => worktreeBytes(s.root, siblingFiles[idx], copyCap)))).reduce((a, b) => a + b, 0);
     if (copyBytes > copyCap) {
       result.answer = `ct_try refused: the workspace copy would be ${copyBytes} bytes (cap ${copyCap}). Narrow workspace or .gitignore the bulk, then try again.`;
       result.ms = Date.now() - started;
       return result;
     }
-    await copyWorktree(options.cwd, scratch, mainFiles);
-    for (let i = 0; i < siblingScratches.length; i++) {
-      await copyWorktree(siblingScratches[i].root, siblingScratches[i].dest, siblingFiles[i]);
+    throwIfAborted(ctl.signal);
+    await copyWorktree(options.cwd, scratch, mainFiles, 0, { signal: ctl.signal });
+    for (let idx = 0; idx < siblingScratches.length; idx++) {
+      throwIfAborted(ctl.signal);
+      await copyWorktree(siblingScratches[idx].root, siblingScratches[idx].dest, siblingFiles[idx], 0, { signal: ctl.signal });
     }
     for (const dir of scratchRoots) {
-      await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60 });
-      await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m scratch --allow-empty", dir, { timeoutSec: 120 });
+      throwIfAborted(ctl.signal);
+      await initSnapshotRepo(dir, ctl.signal);
     }
 
-    const sdk = await loadSdk();
+    const sdk = options.sdk ?? (await loadSdk());
     const created = await createFreshSession(sdk, {
       cwd: scratch,
       systemPrompt: TRIer_SYSTEM,
@@ -245,20 +361,7 @@ export async function runTry(options: {
       modelRef: options.modelRef,
     });
     session = created.session;
-
-    const stop = (by: NonNullable<TryResult["stoppedBy"]>) => {
-      stoppedBy ??= by;
-      void Promise.resolve(session?.abort()).catch(() => {});
-    };
-    const onAbort = () => stop("aborted");
-    if (options.signal) {
-      if (options.signal.aborted) onAbort();
-      else options.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 600;
-    const timer = setTimeout(() => stop("time"), timeoutSec * 1_000);
-
-    const texts: string[] = [];
+    if (stoppedBy) void Promise.resolve(session.abort()).catch(() => {});
     const unsubscribe = session.subscribe((ev: any) => {
       if (ev.type === "tool_execution_start") {
         // Text before a tool call is narration ("let me check…"), not the
@@ -286,11 +389,11 @@ export async function runTry(options: {
       }
     });
     try {
-      await session.prompt(tryBrief(options.question, options.maxSteps));
+      // Race the prompt against the deadline: a session that never settles
+      // after abort must not hang the asking turn with it.
+      await Promise.race([session.prompt(tryBrief(options.question, options.maxSteps)), deadline.expired]);
     } finally {
       unsubscribe();
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
     }
     result.answer = texts.join("\n").trim();
     if (stoppedBy) result.stoppedBy = stoppedBy;
@@ -308,9 +411,11 @@ export async function runTry(options: {
       ...(await Promise.all(siblingScratches.map((s) => statusOf(s.dest, s.rel)))).flat(),
     ].slice(0, 40);
   } catch (e) {
-    result.answer = result.answer || `ct_try failed: ${e instanceof Error ? e.message : String(e)}`;
+    // Salvage whatever the trier managed to say before the failure/stop.
+    result.answer = result.answer || texts.join("\n").trim() || `ct_try failed: ${e instanceof Error ? e.message : String(e)}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } finally {
+    deadline.cancel();
     try {
       session?.dispose?.();
     } catch {

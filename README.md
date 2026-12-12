@@ -65,7 +65,8 @@ Tools: **`ct_explore`** — answer a broad question about the code from a fresh
 read-only context and get back only the conclusion, so the asking session
 stays lean. **`ct_try`** — settle a question by running code in a scratch copy
 and get back only the answer; its shell refuses remote writes, installs,
-sudo, credential files and writes outside the copy, and runs sandboxed where
+sudo, credential files and writes outside the copy (its file tools, reads
+included, stay inside the copy too), and runs sandboxed where
 the machine has `sandbox-exec`/`bwrap`.
 
 ## Configuration
@@ -82,9 +83,11 @@ the machine has `sandbox-exec`/`bwrap`.
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles |
 
-Detection reads the project's own manifests (`package.json` scripts,
-`Cargo.toml`, `pom.xml`, pytest, `go.mod`, `Makefile`). Contract never
-installs a tool.
+Detection reads the project's own manifests (`package.json` scripts
+(scaffold placeholders skipped; a monorepo subpackage's suite is found),
+`Cargo.toml`, `pom.xml`, Gradle (wrapper-aware), pytest (the project's
+`.venv` interpreter when one stands in the tree), `go.mod`, `Makefile`).
+Contract never installs a tool.
 
 ## Multi-repository changes
 

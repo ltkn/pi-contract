@@ -28,6 +28,15 @@ function capOutput(text: string): string {
   return `${text.slice(0, head)}\n…[output cut]…\n${text.slice(-tail)}`;
 }
 
+/** Throw an AbortError when the caller's signal has fired (long copy/setup loops check between steps). */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error("aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+}
+
 export function runShell(
   command: string,
   cwd: string,
@@ -39,15 +48,30 @@ export function runShell(
     // and exits 0, which would read as a pass that proved nothing.
     const env = { ...(options.env ?? process.env) };
     delete env.NODE_TEST_CONTEXT;
+    // Detached into its own process group so timeout/abort can kill the
+    // whole tree (shell + children), not just the bash that spawned them —
+    // a surviving grandchild would keep writing after we stopped watching
+    // (format runs in the real tree).
     const child = spawn("bash", ["-c", command], {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     let output = "";
     let settled = false;
     let timedOut = false;
     let aborted = false;
+    let terminating = false;
+    const append = (chunk: Buffer): void => {
+      output += chunk.toString();
+      // Cap during the run, not just at the end: a spewing command must not
+      // grow memory without bound inside the timeout window.
+      if (output.length > OUTPUT_CAP * 2) {
+        const head = Math.floor(OUTPUT_CAP * 0.4);
+        output = `${output.slice(0, head)}\n…[output cut]…\n${output.slice(-(OUTPUT_CAP - head))}`;
+      }
+    };
     const finish = (exitCode: number) => {
       if (settled) return;
       settled = true;
@@ -60,21 +84,52 @@ export function runShell(
         ...(aborted ? { aborted: true } : {}),
       });
     };
-    const kill = () => {
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+    const killGroup = (sig: NodeJS.Signals): void => {
+      try {
+        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
+        else child.kill(sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          /* already gone */
+        }
+      }
+    };
+    // Kill the group and wait (bounded) for it to actually die before
+    // resolving: timeout/abort must mean "stopped", not "unwatched".
+    const terminate = async (): Promise<void> => {
+      killGroup("SIGTERM");
+      await new Promise<void>((res) => {
+        if (child.exitCode !== null) {
+          res();
+          return;
+        }
+        const t = setTimeout(() => {
+          killGroup("SIGKILL");
+          res();
+        }, 2_000);
+        const done = (): void => {
+          clearTimeout(t);
+          res();
+        };
+        child.once("close", done);
+        child.once("error", done);
+      });
     };
     // Timeout and abort are interruptions, not failures: exit 130 alone must
     // never be read as "the command failed" (a proof by interruption).
     const onAbort = () => {
+      if (settled || terminating) return;
       aborted = true;
-      kill();
-      finish(130);
+      terminating = true;
+      void terminate().then(() => finish(130));
     };
     const onTimeout = () => {
+      if (settled || terminating) return;
       timedOut = true;
-      kill();
-      finish(130);
+      terminating = true;
+      void terminate().then(() => finish(130));
     };
     const timer =
       options.timeoutSec && options.timeoutSec > 0
@@ -84,13 +139,15 @@ export function runShell(
       if (options.signal.aborted) onAbort();
       else options.signal.addEventListener("abort", onAbort, { once: true });
     }
-    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
     child.on("error", (e) => {
       output += `\n${String(e)}`;
       finish(127);
     });
-    child.on("close", (code) => finish(code ?? 128));
+    child.on("close", (code) => {
+      if (!terminating) finish(code ?? 128);
+    });
   });
 }
 
@@ -151,7 +208,10 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
     return (await listedFiles(cwd)).filter((f) => !f.startsWith(".pi/contract/"));
   }
   const changed = new Set<string>();
-  const { stdout } = await git(cwd, ["diff", "--name-only", "-z", baseSha], { allowFail: true });
+  // --no-renames everywhere Contract diffs: a rename must surface as
+  // deletion + addition, or weakening accounting and the commit offer
+  // would pair the old path away and never see either side of the move.
+  const { stdout } = await git(cwd, ["diff", "--name-only", "--no-renames", "-z", baseSha], { allowFail: true });
   for (const file of stdout.split("\0").filter(Boolean)) changed.add(file);
   const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], { allowFail: true });
   for (const file of untracked.stdout.split("\0").filter(Boolean)) changed.add(file);
@@ -222,7 +282,11 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
     if (/[RC]/.test(token.slice(0, 2))) i++;
     if (rel && !rel.startsWith(".pi/contract/")) dirtyFiles.push(rel);
   }
-  if (dirtyFiles.length === 0) return { sha: head, dirtyFiles };
+  // A zero-commit repository has no HEAD to base on, but needs a base
+  // object all the same (an empty/all-listed snapshot): fall through to
+  // the snapshot path instead of returning a null base the gate can
+  // never prove against.
+  if (dirtyFiles.length === 0 && head) return { sha: head, dirtyFiles };
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-idx-"));
   const tmpIndex = path.join(tmpDir, "index");
   try {
@@ -242,49 +306,100 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
     const tree = (await gitEnv(cwd, ["write-tree"], env)).trim();
     const commit = (await gitEnv(cwd, ["commit-tree", tree, "-m", "Contract base snapshot at freeze"], env)).trim();
     if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error(`snapshot commit in ${cwd} produced no revision`);
+    // Anchor the snapshot: an unreferenced commit-tree object is pruned by
+    // routine `git gc`, which would destroy the recorded base permanently.
+    // The sha-named ref is swept by sweepBaseRefs once no contract needs it.
+    await git(cwd, ["update-ref", `refs/contract/base-${commit}`, commit], { allowFail: true });
     return { sha: commit, dirtyFiles };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
+/** Delete snapshot-anchor refs (`refs/contract/base-<sha>`) no live contract references. */
+export async function sweepBaseRefs(cwd: string, keepShas: readonly string[]): Promise<void> {
+  const { stdout } = await git(cwd, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/contract/base-*"], { allowFail: true });
+  const keep = new Set(keepShas);
+  for (const line of stdout.split("\n").filter(Boolean)) {
+    const [ref, sha] = line.split(" ");
+    if (ref && sha && !keep.has(sha)) await git(cwd, ["update-ref", "-d", ref], { allowFail: true });
+  }
+}
+
 /**
- * Where a write to `target` actually lands: the absolute path with the
- * parent directory (and a symlink target itself) resolved through links.
- * Guards judge this, never the spelled path — a link inside the project
- * must not stand for a file outside it.
+ * Give a gate/base copy a git identity — one snapshot commit, no source
+ * history, hooks or config — so builds that shell to git (version-from-git
+ * plugins, `git describe` stamping) work in the copy as they do in the
+ * real tree. The derived version comes from the snapshot commit; exact
+ * describe parity with the source would require importing its history.
  */
-export function landingPath(cwd: string, target: string, depth = 0): string {
-  const absolute = path.isAbsolute(target) ? path.normalize(target) : path.resolve(cwd, target);
-  try {
-    return fs.realpathSync(absolute);
-  } catch {
-    /* missing, or a broken link: resolve what can be resolved */
-  }
-  try {
-    const stat = fs.lstatSync(absolute);
-    if (stat.isSymbolicLink() && depth < 5) {
-      const linkTarget = fs.readlinkSync(absolute);
-      return landingPath(cwd, path.isAbsolute(linkTarget) ? linkTarget : path.resolve(path.dirname(absolute), linkTarget), depth + 1);
-    }
-  } catch {
-    /* no file there yet */
-  }
-  // Resolve the deepest existing ancestor (following links), then rejoin
-  // the not-yet-existing remainder below it.
-  const remainder: string[] = [];
-  let existing = path.dirname(absolute);
-  remainder.push(path.basename(absolute));
-  for (;;) {
+export async function initSnapshotRepo(dir: string, signal?: AbortSignal): Promise<void> {
+  await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60, signal });
+  await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m snapshot --allow-empty", dir, { timeoutSec: 120, signal });
+}
+
+/**
+ * Where a write to `target` actually lands, judged the way the receiving
+ * tool or shell will resolve it: Pi's path semantics first (leading `@`
+ * stripped, `file://` unwrapped, `~` expanded — the file tools do all
+ * three), then a component-wise walk that follows symlinks *before*
+ * applying each `..`. Collapsing `..` lexically first is how
+ * `linkdir/../evil` judged inside while the shell wrote it outside.
+ * Missing tails are appended against the resolved prefix, so a later `..`
+ * still pops the right component.
+ */
+export function landingPath(cwd: string, target: string): string {
+  let spelled = target;
+  if (spelled.startsWith("@")) spelled = spelled.slice(1);
+  if (/^file:\/\//i.test(spelled)) {
     try {
-      return path.join(fs.realpathSync(existing), ...remainder.reverse());
+      spelled = decodeURIComponent(new URL(spelled).pathname);
     } catch {
-      const parent = path.dirname(existing);
-      if (parent === existing) return absolute;
-      remainder.push(path.basename(existing));
-      existing = parent;
+      /* keep the raw spelling */
     }
   }
+  if (spelled === "~") spelled = os.homedir();
+  else if (spelled.startsWith("~/")) spelled = path.join(os.homedir(), spelled.slice(2));
+
+  let parts: string[];
+  let queue: string[];
+  if (path.isAbsolute(spelled)) {
+    parts = [];
+    queue = spelled.split("/").filter(Boolean);
+  } else {
+    let base = cwd;
+    try {
+      base = fs.realpathSync(cwd);
+    } catch {
+      /* keep the spelled cwd */
+    }
+    parts = base.split("/").filter(Boolean);
+    queue = spelled.split("/").filter(Boolean);
+  }
+  let links = 0;
+  while (queue.length > 0) {
+    const comp = queue.shift() as string;
+    if (comp === ".") continue;
+    if (comp === "..") {
+      parts.pop();
+      continue;
+    }
+    const cur = `/${[...parts, comp].join("/")}`;
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.lstatSync(cur);
+    } catch {
+      stat = undefined;
+    }
+    if (stat?.isSymbolicLink() && links++ < 40) {
+      const linkTarget = fs.readlinkSync(cur);
+      if (path.isAbsolute(linkTarget)) parts = [];
+      queue = [...linkTarget.split("/").filter(Boolean), ...queue];
+      continue;
+    }
+    parts.push(comp);
+  }
+  return `/${parts.join("/")}`;
 }
 
 /** The canonical spelling of `p` (links resolved), or `p` itself when it does not exist yet. */
@@ -316,44 +431,34 @@ export function hasProtectedSegment(repoRelPath: string): boolean {
 export const MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
- * Total bytes of `files` under `root`, stopping early past `cap`. A submodule
- * entry (a directory with its own `.git`) counts its working files — the
- * copy carries them, so the cap must too; a symlink's target is counted at
- * its real path, never twice. Git metadata never counts.
+ * Total bytes the copy of `files` under `root` will hold, measured with the
+ * same rules the copy uses (`copyWorktree`): submodule entries recurse
+ * through their own listed files (ignored build output inside a submodule
+ * is neither copied nor counted), and symlinks cost nothing themselves —
+ * the copy recreates them, and their targets are counted at their real
+ * paths. Stops early past `cap`. Git metadata never counts.
  */
-export function worktreeBytes(root: string, files: readonly string[], cap: number = MAX_COPY_BYTES): number {
+export async function worktreeBytes(root: string, files: readonly string[], cap: number = MAX_COPY_BYTES): Promise<number> {
   let total = 0;
-  const walk = (dir: string): void => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
+  const walkListed = async (dir: string, rels: readonly string[], depth: number): Promise<void> => {
+    for (const rel of rels) {
       if (total > cap) return;
-      if (entry.name === ".git") continue;
-      const at = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(at);
-      else if (entry.isFile()) {
-        try {
-          total += fs.statSync(at).size;
-        } catch {
-          /* vanished mid-walk */
-        }
+      const at = path.join(dir, rel);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(at);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isFile()) {
+        total += stat.size;
+      } else if (stat.isDirectory() && depth < 3 && fs.existsSync(path.join(at, ".git"))) {
+        await walkListed(at, await listedFiles(at), depth + 1);
       }
     }
   };
-  for (const rel of files) {
-    try {
-      const stat = fs.lstatSync(path.join(root, rel));
-      if (stat.isFile()) total += stat.size;
-      else if (stat.isDirectory()) walk(path.join(root, rel));
-    } catch {
-      /* vanished: counts as nothing */
-    }
-    if (total > cap) return total;
-  }
+  await walkListed(root, files, 0);
   return total;
 }
 
@@ -381,6 +486,9 @@ export function linkInstalls(src: string, dest: string): void {
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
+      // Python environments are linked whole below, exactly like installs;
+      // descending into one looking for node_modules is wasted work.
+      if (entry.name === ".venv" || entry.name === "venv") continue;
       const from = path.join(dir, entry.name);
       if (entry.name === "node_modules") {
         const to = path.join(dest, path.relative(src, from));
@@ -396,46 +504,74 @@ export function linkInstalls(src: string, dest: string): void {
     }
   };
   walk(src, 0);
+  // A root Python environment is the project's install: link it whole, or
+  // the copy's interpreter has none of the project's packages.
+  for (const name of [".venv", "venv"]) {
+    const from = path.join(src, name);
+    try {
+      if (!fs.statSync(from).isDirectory()) continue;
+      const to = path.join(dest, name);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.symlinkSync(from, to, "dir");
+    } catch {
+      /* absent or already linked */
+    }
+  }
 }
 
 /**
  * Copy the listed worktree files from `src` to `dest`, with installs linked
- * rather than copied. Ignored build output stays behind. A link inside the
- * tree is followed only when its target is under `src`: a file link becomes
- * a regular copy, a directory link is recreated pointing at the copied
- * target. A submodule entry is copied as its own working files (no git
- * metadata), recursively a few levels deep — `listedFiles` names the
- * gitlink, never its contents.
+ * rather than copied. Ignored build output stays behind. Every entry is
+ * containment-checked where its bytes actually come from (a parent
+ * directory replaced by a link out of the tree must not smuggle outside
+ * content in). Links inside the tree — file, directory, or broken — are
+ * recreated pointing at the copied target, preserving link semantics the
+ * judged suite may assert; links escaping the root are skipped. A
+ * submodule entry is copied as its own working files (no git metadata),
+ * recursively a few levels deep — `listedFiles` names the gitlink, never
+ * its contents. Throws AbortError when `options.signal` fires between files.
  */
-export async function copyWorktree(src: string, dest: string, files: readonly string[], depth = 0): Promise<void> {
+export async function copyWorktree(
+  src: string,
+  dest: string,
+  files: readonly string[],
+  depth = 0,
+  options: { signal?: AbortSignal } = {},
+): Promise<void> {
   fs.mkdirSync(dest, { recursive: true });
   const root = fs.realpathSync(src);
+  const insideRoot = (p: string): boolean => p === root || p.startsWith(`${root}${path.sep}`);
   for (const rel of files) {
+    throwIfAborted(options.signal);
     const from = path.join(src, rel);
     const to = path.join(dest, rel);
     try {
       const stat = fs.lstatSync(from);
       if (stat.isSymbolicLink()) {
-        const target = fs.realpathSync(from);
-        if (!target.startsWith(`${root}${path.sep}`)) continue;
-        const targetStat = fs.statSync(target);
+        const linkText = fs.readlinkSync(from);
+        const landed = landingPath(path.dirname(from), linkText);
+        if (!insideRoot(landed)) continue;
         fs.mkdirSync(path.dirname(to), { recursive: true });
-        if (targetStat.isFile()) {
-          fs.copyFileSync(target, to);
-        } else if (targetStat.isDirectory()) {
-          fs.symlinkSync(path.join(dest, path.relative(root, target)), to, "dir");
+        const destText = path.isAbsolute(linkText) ? path.join(dest, path.relative(root, landed)) : linkText;
+        try {
+          fs.symlinkSync(destText, to);
+        } catch {
+          /* already linked */
         }
         continue;
       }
       if (stat.isFile()) {
+        if (!insideRoot(fs.realpathSync(from))) continue;
         fs.mkdirSync(path.dirname(to), { recursive: true });
         fs.copyFileSync(from, to);
         continue;
       }
       if (stat.isDirectory() && depth < 3 && fs.existsSync(path.join(from, ".git"))) {
-        await copyWorktree(from, to, await listedFiles(from), depth + 1);
+        if (!insideRoot(fs.realpathSync(from))) continue;
+        await copyWorktree(from, to, await listedFiles(from), depth + 1, options);
       }
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string }).name === "AbortError") throw err;
       /* vanished between listing and copying: the copy is a snapshot, not a lock */
     }
   }
@@ -505,10 +641,18 @@ export async function hashFileContent(file: string): Promise<string> {
  * comes from the live submodule's object store, so uncommitted edits in the
  * working submodule never leak into the base. Nested submodules included.
  */
-export async function materialiseSubmodulesAt(superRoot: string, destRoot: string, sha: string, depth = 0): Promise<void> {
+export async function materialiseSubmodulesAt(
+  superRoot: string,
+  destRoot: string,
+  sha: string,
+  depth = 0,
+  options: { signal?: AbortSignal } = {},
+): Promise<void> {
   if (depth > 3) return;
-  const { stdout } = await git(superRoot, ["ls-tree", "-z", sha], { allowFail: true });
+  // Recursive: a gitlink at any depth (libs/sub, not just the root) counts.
+  const { stdout } = await git(superRoot, ["ls-tree", "-r", "-z", sha], { allowFail: true });
   for (const entry of stdout.split("\0").filter(Boolean)) {
+    throwIfAborted(options.signal);
     const tab = entry.indexOf("\t");
     const meta = entry.slice(0, tab).split(" ");
     if (meta[0] !== "160000" || meta[1] !== "commit" || !/^[0-9a-f]{1,64}$/.test(meta[2] ?? "")) continue;
@@ -518,7 +662,7 @@ export async function materialiseSubmodulesAt(superRoot: string, destRoot: strin
     if (!fs.existsSync(path.join(live, ".git"))) continue;
     const dest = path.join(destRoot, rel);
     fs.mkdirSync(dest, { recursive: true });
-    const r = await runShell(`git -C ${shellQuote(live)} archive ${shellQuote(recorded)} | tar -x -C ${shellQuote(dest)}`, superRoot, { timeoutSec: 120 });
-    if (r.exitCode === 0) await materialiseSubmodulesAt(live, dest, recorded, depth + 1);
+    const r = await runShell(`git -C ${shellQuote(live)} archive ${shellQuote(recorded)} | tar -x -C ${shellQuote(dest)}`, superRoot, { timeoutSec: 120, signal: options.signal });
+    if (r.exitCode === 0) await materialiseSubmodulesAt(live, dest, recorded, depth + 1, options);
   }
 }

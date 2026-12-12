@@ -26,7 +26,8 @@ import { readConfig } from "./config.ts";
 import { forgetPlanningSession, isPlanningSession, registerPlan, sessionKey } from "./plan.ts";
 import { readGate } from "./gate.ts";
 import { registerTry } from "./research.ts";
-import { readActive, readChange } from "./state.ts";
+import { workingSandbox } from "./sandbox.ts";
+import { readActive, readChange, readPlanningOwner } from "./state.ts";
 
 /**
  * The one next-step derivation: the footer line and `/contract:status` both
@@ -42,9 +43,14 @@ export interface NextStepSession {
 }
 
 export function roleOf(ctx: ExtensionContext, active: { builderSession?: string } | undefined): NextStepSession {
+  const key = sessionKey(ctx);
+  // Ownership-aware: a displaced planner session is still in planning mode
+  // locally, but it is not the session that can freeze — the footer must
+  // not promise /contract:build will freeze from here.
+  const owner = readPlanningOwner(ctx.cwd);
   return {
-    planning: isPlanningSession(ctx),
-    builder: Boolean(active?.builderSession && active.builderSession === sessionKey(ctx)),
+    planning: isPlanningSession(ctx) && (!owner || owner.session === key),
+    builder: Boolean(active?.builderSession && active.builderSession === key),
   };
 }
 
@@ -68,8 +74,8 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
             status: "keep planning, then `/contract:build` freezes the spec and starts the fresh build — e.g. `/contract:build keep the public API`",
           }
         : {
-            footer: "next: /contract:plan, then /contract:build",
-            status: "the spec is frozen, but this session is not planning — `/contract:plan` in this conversation, then `/contract:build` starts the build",
+            footer: "next: /contract:build",
+            status: "the spec is frozen — `/contract:build` starts the build from it, no planning needed in this conversation",
           };
     case "building":
       return session.builder
@@ -98,9 +104,25 @@ function refreshStatus(ctx: ExtensionContext): void {
   try {
     const active = readActive(ctx.cwd);
     const where = active ? `${active.name} · ${active.phase}` : isPlanningSession(ctx) ? "planning" : "idle";
-    ctx.ui.setStatus("contract", `contract · ${where} · ${nextStepFor(active, roleOf(ctx, active)).footer}`);
+    const sandboxBit = workingSandbox() === undefined ? " · no OS sandbox" : "";
+    ctx.ui.setStatus("contract", `contract · ${where}${sandboxBit} · ${nextStepFor(active, roleOf(ctx, active)).footer}`);
   } catch {
     /* a replaced session must never throw */
+  }
+}
+
+/** A machine with no working OS sandbox runs on the text heuristic alone — say so once, not silently. */
+const shownSandboxNotes = new Set<string>();
+function notifySandboxNote(ctx: ExtensionContext): void {
+  try {
+    if (workingSandbox() !== undefined || shownSandboxNotes.has(ctx.cwd)) return;
+    shownSandboxNotes.add(ctx.cwd);
+    ctx.ui.notify(
+      "Contract: no working OS sandbox on this machine (sandbox-exec/bwrap probe failed) — shell writes are judged from command text and asked about, not kernel-confined.",
+      "warning",
+    );
+  } catch {
+    /* diagnostics must never break session start */
   }
 }
 
@@ -146,6 +168,7 @@ export default function contract(pi: ExtensionAPI): void {
   pi.on("session_start", (_e, ctx) => {
     refreshStatus(ctx);
     notifyConfigNotes(ctx);
+    notifySandboxNote(ctx);
   });
   pi.on("turn_end", (_e, ctx) => refreshStatus(ctx));
   pi.on("agent_settled", (_e, ctx) => refreshStatus(ctx));

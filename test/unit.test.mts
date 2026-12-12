@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, computeTreeHash, countAssertions, countTestCases, gateCommandEnv, isConfigLike, loadFailureFile, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, computeTreeHash, countAssertions, countTestCases, gateCommandEnv, gateProgressScore, isConfigLike, loadFailureFile, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
-import { cacheRoots, sandboxCommand } from "../extensions/contract/sandbox.ts";
+import { cacheRoots, sandboxCommand, tempRoots } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
-import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, listedFiles, materialiseSubmodulesAt, readAt, runShell, worktreeBytes } from "../extensions/contract/git.ts";
+import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, listedFiles, materialiseSubmodulesAt, readAt, runShell, sweepBaseRefs, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, doneWhenOverflow, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
@@ -179,6 +179,33 @@ test("commandRisk does not ask about comments, examples, or ordinary env reads",
   assert.equal(commandRisk("git -C ../sib status", opts), undefined);
 });
 
+test("detectCommands finds Gradle, subpackage suites, scaffold placeholders and venvs", () => {
+  const gradle = tempRepo();
+  fs.writeFileSync(path.join(gradle, "build.gradle.kts"), "");
+  fs.writeFileSync(path.join(gradle, "gradlew"), "");
+  let found = detectCommands(gradle);
+  assert.equal(found.test, "./gradlew test");
+  assert.equal(found.build, "./gradlew build -x test");
+  fs.rmSync(gradle, { recursive: true, force: true });
+
+  const mono = tempRepo();
+  fs.writeFileSync(path.join(mono, "package.json"), JSON.stringify({ scripts: { test: "echo \"Error: no test specified\" && exit 1" } }));
+  fs.mkdirSync(path.join(mono, "packages/web"), { recursive: true });
+  fs.writeFileSync(path.join(mono, "packages/web/package.json"), JSON.stringify({ scripts: { test: "vitest run", build: "vite build" } }));
+  found = detectCommands(mono);
+  assert.equal(found.test, "npm --prefix packages/web run test", "the scaffold placeholder must not mask the real suite");
+  assert.equal(found.build, "npm --prefix packages/web run build");
+  fs.rmSync(mono, { recursive: true, force: true });
+
+  const py = tempRepo();
+  fs.writeFileSync(path.join(py, "pyproject.toml"), "");
+  fs.mkdirSync(path.join(py, ".venv/bin"), { recursive: true });
+  fs.writeFileSync(path.join(py, ".venv/bin/python"), "");
+  found = detectCommands(py);
+  assert.equal(found.test, ".venv/bin/python -m pytest -q");
+  fs.rmSync(py, { recursive: true, force: true });
+});
+
 test("detectCommands reads the project's own scripts and honours null overrides", () => {
   const dir = tempRepo();
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test", build: "tsc" } }));
@@ -206,6 +233,27 @@ test("weakeningIssue catches fewer cases or assertions", () => {
   assert.match(weakeningIssue("x.test.mjs", base, "test('a', () => { expect(1).toBe(1); });\n") ?? "", /fewer assertions/);
   assert.match(weakeningIssue("x.test.mjs", base, "// gone\n") ?? "", /fewer test cases/);
   assert.equal(weakeningIssue("x.test.mjs", base, `${base}test('b', () => { expect(3).toBe(3); });\n`), undefined);
+});
+
+test("counting sees parameterized, subtest and xunit cases; the progress score punishes a broken build", () => {
+  assert.equal(countTestCases("@ParameterizedTest\nvoid a() {}\n@RepeatedTest(3)\nvoid b() {}\n"), 2);
+  assert.equal(countTestCases("func TestX(t *testing.T) { t.Run(\"sub\", func(t *testing.T) {}) }\n"), 2);
+  assert.equal(countTestCases("[Fact]\npublic void A() {}\n[Theory]\npublic void B() {}\n"), 2);
+  const suiteRed = {
+    at: 1, ok: false, failures: ["tests: 2 failures", "tests: more"],
+    checks: [{ check: "tests" as const, repo: ".", status: "failed" as const }],
+    changedFiles: [], hygiene: [], weakening: [], failBefore: [],
+  };
+  const buildBroken = {
+    at: 1, ok: false, failures: ["build failed"],
+    checks: [
+      { check: "build" as const, repo: ".", status: "failed" as const },
+      { check: "tests" as const, repo: ".", status: "skipped" as const, detail: "the build failed" },
+      { check: "lint" as const, repo: ".", status: "skipped" as const, detail: "the build failed" },
+    ],
+    changedFiles: [], hygiene: [], weakening: [], failBefore: [],
+  };
+  assert.ok(gateProgressScore(buildBroken) > gateProgressScore(suiteRed), "breaking the build is further from green, not closer");
 });
 
 test("counting sees real cases in every framework form, and none hiding in comments", () => {
@@ -689,7 +737,7 @@ test("copies carry submodule contents and symlinked directories", async () => {
 
   // The size cap sees submodule bytes, or the copy bound is a fiction there.
   const listed = await listedFiles(dir);
-  assert.ok(worktreeBytes(dir, listed, 8) > 8, "submodule bytes must count toward the cap");
+  assert.ok((await worktreeBytes(dir, listed, 8)) > 8, "submodule bytes must count toward the cap");
 
   // The fail-before base materialises submodules at the recorded commit,
   // never at the working copy's uncommitted edits.
@@ -697,6 +745,54 @@ test("copies carry submodule contents and symlinked directories", async () => {
   const baseDest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-basedest-"));
   await materialiseSubmodulesAt(dir, baseDest, head);
   assert.equal(fs.readFileSync(path.join(baseDest, "sub/subfile.txt"), "utf8"), "sub-content\n");
+});
+
+test("copies recreate file and broken symlinks, and never follow a parent link out of the tree", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "real"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "real", "file.txt"), "content\n");
+  fs.symlinkSync("real/file.txt", path.join(dir, "filelink"));
+  fs.symlinkSync("real/missing.txt", path.join(dir, "brokenlink"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "contract-outside-"));
+  fs.writeFileSync(path.join(outside, "secret.txt"), "secret\n");
+  fs.symlinkSync(outside, path.join(dir, "escapelink"), "dir");
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-copydest2-"));
+  await copyWorktree(dir, dest, ["real/file.txt", "filelink", "brokenlink", "escapelink/secret.txt"]);
+  assert.ok(fs.lstatSync(path.join(dest, "filelink")).isSymbolicLink(), "a file link stays a link in the copy");
+  assert.equal(fs.readlinkSync(path.join(dest, "filelink")), "real/file.txt");
+  assert.equal(fs.readFileSync(path.join(dest, "filelink"), "utf8"), "content\n");
+  assert.ok(fs.lstatSync(path.join(dest, "brokenlink")).isSymbolicLink(), "a broken link is recreated, not dropped");
+  assert.equal(fs.readlinkSync(path.join(dest, "brokenlink")), "real/missing.txt");
+  assert.equal(fs.existsSync(path.join(dest, "escapelink/secret.txt")), false, "a parent link out of the tree smuggles nothing in");
+  // An aborted copy stops between files instead of running to completion.
+  const ctl = new AbortController();
+  ctl.abort();
+  await assert.rejects(copyWorktree(dir, dest, ["real/file.txt"], 0, { signal: ctl.signal }), /aborted/);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(outside, { recursive: true, force: true });
+  fs.rmSync(dest, { recursive: true, force: true });
+});
+
+test("base materialisation finds submodules below the root, and measuring ignores their ignored bulk", async () => {
+  const dir = tempRepo();
+  const subSrc = tempRepo();
+  fs.writeFileSync(path.join(subSrc, "subfile.txt"), "deep-content\n");
+  commitAll(subSrc, "subbase");
+  const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", encoding: "utf8" });
+  gitIn(dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "libs/sub");
+  const head = commitAll(dir, "deep");
+  // 100KB of ignored bulk inside the submodule: neither copied nor counted.
+  fs.writeFileSync(path.join(dir, "libs/sub/big.bin"), Buffer.alloc(100_000));
+  fs.writeFileSync(path.join(dir, "libs/sub/.gitignore"), "big.bin\n");
+  const listed = await listedFiles(dir);
+  const bytes = await worktreeBytes(dir, listed, 10_000_000);
+  assert.ok(bytes < 50_000, `ignored submodule bulk must not count toward the cap, got ${bytes}`);
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-deepdest-"));
+  await materialiseSubmodulesAt(dir, dest, head);
+  assert.equal(fs.readFileSync(path.join(dest, "libs/sub/subfile.txt"), "utf8"), "deep-content\n");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(subSrc, { recursive: true, force: true });
+  fs.rmSync(dest, { recursive: true, force: true });
 });
 
 test("the gate verdict is bound to the tree it judged", async () => {
@@ -940,6 +1036,149 @@ test("gate fails when the contract file is missing, and when a test file is dele
   assert.ok(missing.failures.some((f) => f.includes("contract file is missing")), missing.failures.join("\n"));
 });
 
+test("freezeBase anchors snapshots against gc, sweeps unreferenced ones, and bases zero-commit repos", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
+  const { sha } = await freezeBase(dir);
+  assert.ok(sha && /^[0-9a-f]{40}$/.test(sha), `zero-commit freeze must still produce a base, got ${sha}`);
+  const anchored = execFileSync("git", ["rev-parse", `refs/contract/base-${sha}`], { cwd: dir, encoding: "utf8" }).trim();
+  assert.equal(anchored, sha, "the snapshot is anchored where gc cannot prune it");
+  // A second snapshot anchors too; sweeping with only the first kept
+  // deletes the second's ref and keeps the first's.
+  fs.writeFileSync(path.join(dir, "b.txt"), "two\n");
+  const second = await freezeBase(dir);
+  assert.ok(second.sha && second.sha !== sha);
+  await sweepBaseRefs(dir, [sha]);
+  const refs = execFileSync("git", ["for-each-ref", "--format=%(refname)", "refs/contract/"], { cwd: dir, encoding: "utf8" });
+  assert.ok(refs.includes(`refs/contract/base-${sha}`), refs);
+  assert.ok(!refs.includes(`base-${second.sha}`), refs);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a zero-commit repository can freeze, build and pass its gate", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-zero-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const frozen = await freezeBase(dir);
+  assert.ok(frozen.sha, "freeze must snapshot even with no HEAD");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "test", "add.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha: frozen.sha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a staged rename with stripped assertions is weakening, and consolidation across files is not", async () => {
+  async function scenario(transform: (dir: string) => void): Promise<{ ok: boolean; failures: string[] }> {
+    const dir = tempRepo();
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+    fs.writeFileSync(
+      path.join(dir, "test", "old.test.mjs"),
+      "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('a', () => assert.equal(add(1, 2), 3));\ntest('b', () => assert.equal(add(2, 2), 4));\n",
+    );
+    const baseSha = commitAll(dir, "base");
+    fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+    writeContract(dir, "x", "# C\n\n## Done when\n- add works\n");
+    fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+    transform(dir);
+    const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/new.test.mjs", "test/old.test.mjs"] });
+    const ok = gate.ok;
+    const failures = gate.failures;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { ok, failures };
+  }
+  const head = "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\n";
+  // git mv + half the assertions stripped: the rename must not hide it.
+  const renamed = await scenario((dir) => {
+    execFileSync("git", ["mv", "test/old.test.mjs", "test/new.test.mjs"], { cwd: dir, stdio: "pipe" });
+    fs.writeFileSync(path.join(dir, "test/new.test.mjs"), head + "test('a', () => assert.equal(add(1, 2), 3));\n");
+  });
+  assert.equal(renamed.ok, false, renamed.failures.join("\n"));
+  assert.ok(renamed.failures.some((f) => f.includes("fell across")), renamed.failures.join("\n"));
+  // Consolidation: one case stays, one moves to a new file — net zero.
+  const consolidated = await scenario((dir) => {
+    fs.writeFileSync(path.join(dir, "test/old.test.mjs"), head + "test('a', () => assert.equal(add(1, 2), 3));\n");
+    fs.writeFileSync(path.join(dir, "test/new.test.mjs"), head + "test('b', () => assert.equal(add(2, 2), 4));\n");
+  });
+  assert.equal(consolidated.ok, true, consolidated.failures.join("\n"));
+});
+
+test("an oversize changed test file is named as unverifiable, not quietly skipped", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  const padding = "// padding\n".repeat(30_000); // > 256KB with the case below
+  fs.writeFileSync(
+    path.join(dir, "test/big.test.mjs"),
+    `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n${padding}`,
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/big.test.mjs"] });
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("too large for Contract to verify")), gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("files the formatter creates are judged in the copy and named in the verdict", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { format: "node fmt.mjs", test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "fmt.mjs"), "import fs from 'node:fs';\nfs.writeFileSync('generated.txt', 'formatted\\n');\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test/read.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\ntest('reads generated', () => { assert.equal(fs.readFileSync(new URL('../generated.txt', import.meta.url), 'utf8'), 'formatted\\n'); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- generated.txt reads formatted\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/read.test.mjs"] });
+  assert.equal(gate.checks.find((c) => c.check === "tests")?.status, "passed", gate.failures.join("\n"));
+  assert.ok(gate.formatChanged?.includes("generated.txt"), JSON.stringify(gate.formatChanged));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("gate copies are git repositories, so git-dependent builds work in them", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test/git.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { execFileSync } from 'node:child_process';\nimport { add } from '../src/app.mjs';\ntest('inside a repo and adds', () => { assert.equal(execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' }).trim(), 'true'); assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3 inside a git tree\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/git.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("freezeBase snapshots a dirty tree so pre-existing work is base, not contract change", async () => {
   const dir = tempRepo();
   fs.writeFileSync(path.join(dir, "tracked.txt"), "v1\n");
@@ -968,6 +1207,24 @@ test("freezeBase snapshots a dirty tree so pre-existing work is base, not contra
   assert.deepEqual(changedVsBase, ["tracked.txt"]);
 });
 
+test("landingPath judges paths the way tools and shells resolve them", () => {
+  const base = tempRepo();
+  const proj = path.join(base, "proj");
+  const outside = path.join(base, "outside", "sub");
+  fs.mkdirSync(proj, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.symlinkSync(outside, path.join(proj, "linkdir"), "dir");
+  const realBase = fs.realpathSync(base);
+  // `..` applies after the link is followed, not on paper.
+  assert.equal(landingPath(proj, "linkdir/../evil.txt"), `${realBase}/outside/evil.txt`);
+  // Pi tool spellings: ~, leading @, file://.
+  assert.equal(landingPath(proj, "~/x.txt"), path.join(os.homedir(), "x.txt"));
+  const etcPasswd = fs.realpathSync("/etc/passwd");
+  assert.equal(landingPath(proj, "@/etc/passwd"), etcPasswd);
+  assert.equal(landingPath(proj, "file:///etc/passwd"), etcPasswd);
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
 test("landingPath resolves symlinks to where bytes actually land", () => {
   const dir = tempRepo();
   const outsideDir = tempRepo();
@@ -994,6 +1251,15 @@ test("gate refuses an oversized copy instead of copying it", async () => {
   assert.equal(gate.ok, false);
   assert.ok(gate.failures.some((f) => f.includes("copy refused")), gate.failures.join("\n"));
   assert.ok(gate.checks.some((c) => c.check === "build" && c.status === "skipped"));
+});
+
+test("tempRoots includes the canonical /tmp the kernel resolves to", () => {
+  try {
+    const real = fs.realpathSync("/tmp");
+    if (fs.statSync(real).isDirectory()) assert.ok(tempRoots().includes(real), tempRoots().join(","));
+  } catch {
+    /* no /tmp on this platform */
+  }
 });
 
 test("cacheRoots are canonical even before they exist; bwrap creates them", () => {
@@ -1043,9 +1309,9 @@ test("nextStepFor gives footer and status the same next step, with examples", ()
   assert.match(nextStepFor(undefined, role(true)).status, /--here/);
   assert.equal(nextStepFor({ phase: "planning" }, role(true)).footer, "next: /contract:build");
   assert.match(nextStepFor({ phase: "planning" }, role(true)).status, /keep the public API/);
-  // A frozen spec seen from a session that is not planning: plan here first.
-  assert.equal(nextStepFor({ phase: "planning" }, role(false)).footer, "next: /contract:plan, then /contract:build");
-  assert.match(nextStepFor({ phase: "planning" }, role(false)).status, /in this conversation/);
+  // A frozen spec seen from a session that is not planning: build it directly.
+  assert.equal(nextStepFor({ phase: "planning" }, role(false)).footer, "next: /contract:build");
+  assert.match(nextStepFor({ phase: "planning" }, role(false)).status, /no planning needed/);
   assert.equal(nextStepFor({ phase: "building" }, role(false, true)).footer, "next: gate at ct_done");
   assert.match(nextStepFor({ phase: "building" }, role(false, true)).status, /nothing to type/);
   // Building seen from the wrong session: say so, and that starting a build here asks first.
@@ -1071,6 +1337,18 @@ test("builderPrompt carries the handoff a fresh pass needs", () => {
   assert.match(prompt, /old webhook is dead/);
   assert.match(prompt, /legacy\.txt/);
   assert.match(prompt, /EXTRA_BUILD_MARKER/);
+});
+
+test("runShell kills the whole process group on timeout and caps output as it runs", async () => {
+  const dir = tempRepo();
+  const marker = path.join(dir, "survivor.txt");
+  const r = await runShell(`(sleep 1; echo survived > ${marker}) & sleep 30`, dir, { timeoutSec: 1 });
+  assert.equal(r.timedOut, true);
+  await new Promise((res) => setTimeout(res, 1600));
+  assert.equal(fs.existsSync(marker), false, "a grandchild must not survive the timeout and keep writing");
+  const spew = await runShell(`node -e "process.stdout.write('x'.repeat(500000))"`, dir, { timeoutSec: 10 });
+  assert.ok(spew.output.length <= 210_000, `output must stay bounded during the run, got ${spew.output.length}`);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("runShell distinguishes timeout and abort from a plain exit", async () => {

@@ -37,11 +37,17 @@ export function workingSandbox(): SandboxKind | undefined {
   return probed;
 }
 
-/** The temp roots every sandbox grants: `os.tmpdir()`, plus literal `/tmp` when it is a real directory. */
+/**
+ * The temp roots every sandbox grants: `os.tmpdir()` plus the canonical
+ * `/tmp` (on macOS a symlink to `/private/tmp` — seatbelt matches the
+ * resolved path, so the canonical spelling is what must be granted, or
+ * every literal `/tmp/...` write fails while the text rule calls it temp).
+ */
 export function tempRoots(): string[] {
   const roots = [realPathOrSelf(os.tmpdir())];
   try {
-    if (fs.statSync("/tmp").isDirectory() && !fs.lstatSync("/tmp").isSymbolicLink()) roots.push("/tmp");
+    const real = realPathOrSelf("/tmp");
+    if (fs.statSync(real).isDirectory()) roots.push(real);
   } catch {
     /* no literal /tmp */
   }

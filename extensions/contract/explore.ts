@@ -8,8 +8,7 @@
 import path from "node:path";
 import { landingPath, realPathOrSelf } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
-import { tempRoots } from "./sandbox.ts";
-import { createFreshSession, loadSdk } from "./try.ts";
+import { createFreshSession, loadSdk, sessionDeadline, type TrySdk } from "./try.ts";
 
 export interface ExploreResult {
   answer: string;
@@ -24,10 +23,10 @@ export interface ExploreResult {
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
-/** Keep an explore session's reads inside the given roots (plus the temp dir). */
+/** Keep an explore session's reads inside the given roots — and nowhere else (shared temp holds other sessions' copies). */
 export function exploreGuardFactory(roots: readonly string[]) {
   const home = roots[0] ?? "";
-  const allowedRoots = [...roots, ...tempRoots()].map(realPathOrSelf);
+  const allowedRoots = [...roots].map(realPathOrSelf);
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {
@@ -62,6 +61,8 @@ export async function runExplore(options: {
   signal?: AbortSignal;
   modelRef?: string;
   onActivity?: (text: string) => void;
+  /** Injectable SDK for tests; production always loads Pi's own. */
+  sdk?: TrySdk;
 }): Promise<ExploreResult> {
   const started = Date.now();
   const result: ExploreResult = {
@@ -75,8 +76,15 @@ export async function runExplore(options: {
   let stoppedBy: ExploreResult["stoppedBy"];
   let toolCalls = 0;
   let steered = false;
+  const texts: string[] = [];
+  const stop = (by: NonNullable<ExploreResult["stoppedBy"]>): void => {
+    stoppedBy ??= by;
+    void Promise.resolve(session?.abort()).catch(() => {});
+  };
+  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 300;
+  const deadline = sessionDeadline(options.signal, timeoutSec, stop);
   try {
-    const sdk = await loadSdk();
+    const sdk = options.sdk ?? (await loadSdk());
     const created = await createFreshSession(sdk, {
       cwd: options.cwd,
       systemPrompt: EXPLORER_SYSTEM,
@@ -86,20 +94,7 @@ export async function runExplore(options: {
       modelRef: options.modelRef,
     });
     session = created.session;
-
-    const stop = (by: NonNullable<ExploreResult["stoppedBy"]>) => {
-      stoppedBy ??= by;
-      void Promise.resolve(session?.abort()).catch(() => {});
-    };
-    const onAbort = () => stop("aborted");
-    if (options.signal) {
-      if (options.signal.aborted) onAbort();
-      else options.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 300;
-    const timer = setTimeout(() => stop("time"), timeoutSec * 1_000);
-
-    const texts: string[] = [];
+    if (stoppedBy) void Promise.resolve(session.abort()).catch(() => {});
     const unsubscribe = session.subscribe((ev: any) => {
       if (ev.type === "tool_execution_start") {
         // Text before a tool call is narration ("let me check…"), not the
@@ -135,18 +130,20 @@ export async function runExplore(options: {
       }
     });
     try {
-      await session.prompt(exploreBrief(options.question, options.maxSteps));
+      // Race the prompt against the deadline, as in ct_try: an unsettled
+      // prompt after abort must not hang the asking turn.
+      await Promise.race([session.prompt(exploreBrief(options.question, options.maxSteps)), deadline.expired]);
     } finally {
       unsubscribe();
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
     }
     result.answer = texts.join("\n").trim();
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } catch (e) {
-    result.answer = result.answer || `ct_explore failed: ${e instanceof Error ? e.message : String(e)}`;
+    // Salvage whatever the explorer managed to say before the failure/stop.
+    result.answer = result.answer || texts.join("\n").trim() || `ct_explore failed: ${e instanceof Error ? e.message : String(e)}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } finally {
+    deadline.cancel();
     try {
       session?.dispose?.();
     } catch {

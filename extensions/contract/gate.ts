@@ -22,6 +22,7 @@ import {
   copyWorktree,
   filesAt,
   hashFileContent,
+  initSnapshotRepo,
   linkInstalls,
   listedFiles,
   materialiseSubmodulesAt,
@@ -54,6 +55,8 @@ export interface GateResult {
   failBeforeProofKeys?: Record<string, string>;
   /** Hash of the changed files' contents this verdict judged; commit re-checks it so a PASS cannot silently go stale. */
   treeHash?: string;
+  /** Files the format step changed in the real tree (named so scope creep by formatter is visible, not silent). */
+  formatChanged?: string[];
 }
 
 export function gatePath(cwd: string, name: string): string {
@@ -69,10 +72,28 @@ export function readGate(cwd: string, name: string): GateResult | undefined {
   }
 }
 
+/**
+ * How far a red gate is from green, for stall accounting: failed checks and
+ * checks skipped behind a failure weigh far more than problem lines, so
+ * breaking the build (one failure line, everything skipped behind it) can
+ * never read as progress over a merely failing suite.
+ */
+export function gateProgressScore(gate: GateResult): number {
+  let score = gate.failures.length;
+  for (const c of gate.checks) {
+    if (c.status === "failed") score += 10;
+    else if (c.status === "skipped" && /build failed|copy refused/.test(c.detail ?? "")) score += 10;
+  }
+  return score;
+}
+
 /** One-block human/builder summary of a gate result; bounds keep prompts lean. */
 export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxChars?: number } = {}): string {
   const checks = gate.checks.map((c) => `${c.check}: ${c.status}`).join(" · ");
   const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
+  if (gate.formatChanged?.length) {
+    lines.push(`Format changed: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
+  }
   if (gate.failures.length > 0) {
     lines.push("", ...gate.failures.slice(0, opts.maxFailures ?? 12).map((f) => `- ${f}`));
   }
@@ -163,14 +184,14 @@ function stripComments(text: string): string {
 }
 
 const TEST_CASE_PATTERN =
-  /\b(?:test|it|specify)\s*(?:\.\s*(?:each|only|concurrent)\s*)?\(|\bit\s+(?:"[^"\n]*"|'[^'\n]*')\s+do\b|def\s+test_\w+|@Test\b|#\[test\]|\bfunc\s+Test\w+/g;
+  /\b(?:test|it|specify)\s*(?:\.\s*(?:each|only|concurrent)\s*)?\(|\bit\s+(?:"[^"\n]*"|'[^'\n]*')\s+do\b|def\s+test_\w+|@(?:Test|ParameterizedTest|RepeatedTest)\b|#\[test\]|\bfunc\s+Test\w+|\bt\s*\.\s*Run\s*\(|\[(?:Fact|Theory)\]/g;
 
 /** Test cases declared in one test file's text, comments excluded. Pure. */
 export function countTestCases(text: string): number {
   return countMatches(stripComments(text), TEST_CASE_PATTERN);
 }
 
-const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(/g;
+const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(|\bAssert\.\w+/g;
 
 /** Assertions declared in one test file's text, comments excluded. Pure. */
 export function countAssertions(text: string): number {
@@ -445,13 +466,14 @@ export function acquireGateLock(cwd: string, name: string): () => void {
   const token = crypto.randomBytes(8).toString("hex");
   const claim = `${JSON.stringify({ pid: process.pid, token, name, at: Date.now() })}\n`;
   for (let attempt = 0; attempt < 2; attempt++) {
+    // Write the claim whole beside the lock and link it into place:
+    // exclusive-create by link, so no reader ever sees a half-written
+    // claim and mistakes it for a stale one to steal.
+    const tmp = `${file}.${token}.tmp`;
     try {
-      const fd = fs.openSync(file, "wx");
-      try {
-        fs.writeFileSync(fd, claim);
-      } finally {
-        fs.closeSync(fd);
-      }
+      fs.writeFileSync(tmp, claim);
+      fs.linkSync(tmp, file);
+      fs.rmSync(tmp, { force: true });
       return () => {
         try {
           const current = JSON.parse(fs.readFileSync(file, "utf8")) as { token?: string };
@@ -468,12 +490,14 @@ export function acquireGateLock(cwd: string, name: string): () => void {
         holder = undefined;
       }
       if (holder && typeof holder.pid === "number" && pidAlive(holder.pid)) {
-        throw new Error(`Contract gate is already running${holder.name ? ` for "${holder.name}"` : ""} (pid ${holder.pid}); wait for it to finish`);
+        throw new Error(
+          `Contract gate is already running${holder.name ? ` for "${holder.name}"` : ""} (pid ${holder.pid}); wait for it to finish — if no gate is running (stale claim), remove ${file}`,
+        );
       }
       fs.rmSync(file, { force: true });
     }
   }
-  throw new Error("Contract gate is already running; wait for it to finish");
+  throw new Error(`Contract gate is already running; wait for it to finish — if no gate is running (stale claim), remove ${file}`);
 }
 
 export async function runGate(cwd: string, name: string, config: Config, options: RunGateOptions = {}): Promise<GateResult> {
@@ -515,6 +539,7 @@ async function runGateInner(
   const weakening: string[] = [];
   const failBefore: GateResult["failBefore"] = [];
   const changedShown: string[] = [];
+  const formatChanged: string[] = [];
   const treeParts: string[] = [];
   const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
   const contractText = readContract(cwd, name);
@@ -533,7 +558,7 @@ async function runGateInner(
   const listedByRepo = new Map<string, { listed: string[]; bytes: number }>();
   for (const repo of repos) {
     const listed = await listedFiles(repo.root);
-    listedByRepo.set(repo.rel, { listed, bytes: worktreeBytes(repo.root, listed, copyCap) });
+    listedByRepo.set(repo.rel, { listed, bytes: await worktreeBytes(repo.root, listed, copyCap) });
   }
 
   // Format in each real tree first, so copies judge (and ship) formatted
@@ -541,7 +566,13 @@ async function runGateInner(
   // scrub, since the format script is project text the builder may have
   // edited. An ephemeral check formats nothing: it must not mutate the tree
   // it only came to measure.
+  const changedHashes = async (root: string, sha: string | null): Promise<Map<string, string>> => {
+    const map = new Map<string, string>();
+    for (const rel of await changedFiles(root, sha)) map.set(rel, await hashFileContent(path.join(root, rel)));
+    return map;
+  };
   for (const repo of repos) {
+    if (signal?.aborted) break;
     const commands = detectCommands(repo.root, config.commands);
     if (options.ephemeral) {
       checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "an ephemeral check does not format the tree" });
@@ -552,6 +583,7 @@ async function runGateInner(
       continue;
     }
     if (commands.format) {
+      const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
       const r = await runShell(sandboxCommand(commands.format, repo.root, [repo.root]), repo.root, {
         timeoutSec,
         signal,
@@ -560,12 +592,25 @@ async function runGateInner(
       const ok = r.exitCode === 0;
       checks.push({ check: "format", repo: repo.rel, status: ok ? "passed" : "failed", command: commands.format, ...(ok ? {} : { detail: tail(r.output) }) });
       if (!ok) failures.push(`${label(repo.rel)}format (${commands.format}) failed:\n${tail(r.output)}`);
+      // The copy must judge the formatted tree: re-list and re-measure after
+      // format (a formatter can create files and can blow the cap that the
+      // pre-format measurement settled), and name what it changed.
+      const afterList = await listedFiles(repo.root);
+      listedByRepo.set(repo.rel, { listed: afterList, bytes: await worktreeBytes(repo.root, afterList, copyCap) });
+      const afterHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
+      for (const [rel, hash] of afterHashes) {
+        if (beforeHashes.get(rel) !== hash) formatChanged.push(shownRepoPath(repo.rel, rel));
+      }
+      for (const rel of beforeHashes.keys()) {
+        if (!afterHashes.has(rel)) formatChanged.push(shownRepoPath(repo.rel, rel));
+      }
     } else {
       checks.push({ check: "format", repo: repo.rel, status: "not configured" });
     }
   }
 
   for (const repo of repos) {
+    if (signal?.aborted) break;
     const recordedBase = baseFor(repo.rel);
     // The recorded base goes into a shell string below (git archive); anything
     // but a plain hex object id is a forged state file, never executed.
@@ -590,50 +635,63 @@ async function runGateInner(
       hygiene.push(issue);
       failures.push(`hygiene: ${issue}`);
     }
+    // Oversize test/config files cannot be verified at all — say so once,
+    // centrally, instead of each check quietly skipping them (fail-open
+    // for weakening, fail-closed confusion for coverage and proof).
+    for (const rel of changed) {
+      if (!isTestPath(rel) && !isConfigLike(rel)) continue;
+      try {
+        if (fs.statSync(path.join(repo.root, rel)).size > MAX_FILE_BYTES) {
+          failures.push(
+            `${label(repo.rel)}${shownRepoPath(repo.rel, rel)} is over ${MAX_FILE_BYTES} bytes — too large for Contract to verify (weakening, hygiene and proof need its text); split it`,
+          );
+        }
+      } catch {
+        /* deleted: the ledger below judges it */
+      }
+    }
     if (baseSha) {
       const byRel = new Map(contents.map((c) => [c.rel, c.content]));
-      const deletedTests: { rel: string; cases: number; asserts: number }[] = [];
-      // Cases/assertions gained in new or surviving test files: a rename, or
-      // cases moved into a surviving file, replaces a deletion; a deletion
-      // with less coming back is weakening.
-      let replacementCases = 0;
-      let replacementAsserts = 0;
+      // One ledger across all changed test files: cases/assertions moved
+      // between files (consolidation, split, rename) net out, deletions
+      // enter as negative deltas, and only a net loss is weakening.
+      let dCases = 0;
+      let dAsserts = 0;
+      const shrank: string[] = [];
+      const deletedNames: string[] = [];
       for (const rel of changed.filter(isTestPath)) {
         const base = await readAt(repo.root, baseSha, rel);
         const shown = shownRepoPath(repo.rel, rel);
         const current = byRel.get(shown);
+        const exists = fs.existsSync(path.join(repo.root, rel));
         if (base === null) {
           if (current !== undefined) {
-            replacementCases += countTestCases(current);
-            replacementAsserts += countAssertions(current);
+            dCases += countTestCases(current);
+            dAsserts += countAssertions(current);
           }
           continue;
         }
         if (current === undefined) {
           // Absent on disk is a deletion; present but unreadable (oversize)
-          // stays skipped, as before.
-          if (!fs.existsSync(path.join(repo.root, rel))) {
-            deletedTests.push({ rel: shown, cases: countTestCases(base), asserts: countAssertions(base) });
+          // is already named above and contributes no delta.
+          if (!exists) {
+            dCases -= countTestCases(base);
+            dAsserts -= countAssertions(base);
+            deletedNames.push(shown);
+            shrank.push(shown);
           }
           continue;
         }
-        replacementCases += Math.max(0, countTestCases(current) - countTestCases(base));
-        replacementAsserts += Math.max(0, countAssertions(current) - countAssertions(base));
-        const issue = weakeningIssue(shown, base, current);
-        if (issue) {
-          weakening.push(issue);
-          failures.push(`weakened test: ${issue}`);
-        }
+        const dc = countTestCases(current) - countTestCases(base);
+        const da = countAssertions(current) - countAssertions(base);
+        dCases += dc;
+        dAsserts += da;
+        if (dc < 0 || da < 0) shrank.push(shown);
       }
-      if (deletedTests.length > 0) {
-        const lostCases = deletedTests.reduce((sum, t) => sum + t.cases, 0);
-        const lostAsserts = deletedTests.reduce((sum, t) => sum + t.asserts, 0);
-        if (replacementCases < lostCases || replacementAsserts < lostAsserts) {
-          const names = deletedTests.map((t) => t.rel).join(", ");
-          const issue = `${names}: test file deleted (${lostCases} test case(s) and ${lostAsserts} assertion(s) before, ${replacementCases}/${replacementAsserts} carried into other test files)`;
-          weakening.push(issue);
-          failures.push(`weakened test: ${issue}`);
-        }
+      if (dCases < 0 || dAsserts < 0) {
+        const issue = `test cases fell across changed test files (${deletedNames.length ? `deleted: ${deletedNames.join(", ")}; ` : ""}net ${dCases} case(s), ${dAsserts} assertion(s); shrank: ${[...new Set(shrank)].join(", ")})`;
+        weakening.push(issue);
+        failures.push(`weakened test: ${issue}`);
       }
     }
 
@@ -651,7 +709,18 @@ async function runGateInner(
 
     const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
     try {
-      await copyWorktree(repo.root, copyRoot, listed);
+      try {
+        await copyWorktree(repo.root, copyRoot, listed, 0, { signal });
+      } catch (err) {
+        if ((err as { name?: string }).name !== "AbortError") throw err;
+        failures.push(`${label(repo.rel)}gate aborted during copy`);
+        checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "aborted" });
+        checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "aborted" });
+        checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "aborted" });
+        checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail: "aborted" });
+        continue;
+      }
+      await initSnapshotRepo(copyRoot, signal);
       const runInCopy = async (check: CheckOutcome["check"], command: string | undefined) => {
         if (!command) {
           checks.push({ check, repo: repo.rel, status: "not configured" });
@@ -679,9 +748,12 @@ async function runGateInner(
       // rebuilding the base.
       const reportedHere = (options.reportedTests ?? [])
         .map((t) => {
-          if (repo.rel !== "." && t.startsWith(`${repo.rel}/`)) return t.slice(repo.rel.length + 1);
-          if (repo.rel === "." && !t.startsWith("../")) return t;
-          return undefined;
+          let rel: string | undefined;
+          if (repo.rel !== "." && t.startsWith(`${repo.rel}/`)) rel = t.slice(repo.rel.length + 1);
+          else if (repo.rel === "." && !t.startsWith("../")) rel = t;
+          // Normalise spellings (`./test/a` ≡ `test/a`) so a file can never
+          // be proved — or counted for coverage — twice under two names.
+          return rel ? path.posix.normalize(rel) : undefined;
         })
         .filter((t): t is string => Boolean(t));
       // Deleted test files are not provable (and not present): the
@@ -743,7 +815,7 @@ async function runGateInner(
                 results.set(rel, { proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
               }
             } else {
-              await materialiseSubmodulesAt(repo.root, baseRoot, baseSha);
+              await materialiseSubmodulesAt(repo.root, baseRoot, baseSha, 0, { signal });
               // The base runs use today's runner configuration, not the
               // base's: the config decides which tests run at all, and a
               // proof earned under yesterday's config says nothing about
@@ -761,6 +833,7 @@ async function runGateInner(
                 }
               }
               linkInstalls(repo.root, baseRoot);
+              await initSnapshotRepo(baseRoot, signal);
               // Files this change adds (not present at the base, and not
               // themselves overlaid as proved tests): a base run that dies
               // loading one of them never executed an assertion.
@@ -820,18 +893,17 @@ async function runGateInner(
                       // A baseline that dies loading a not-yet-overlaid new
                       // test file is clean for attribution purposes: the
                       // file's absence, not a red suite, stopped it. When
-                      // the baseline is red for other reasons, the failure
-                      // counts only if it carries an assertion-failure
-                      // signature naming this file that the baseline lacks.
+                      // the baseline is red for other reasons, per-file
+                      // isolation attributes the failure only if it carries
+                      // an assertion-failure signature naming this file —
+                      // the one delta from baseline is this file's content.
                       const baselineLoad =
                         baseline.exitCode !== 0 ? loadFailureFile(baseline.output, [...addedFiles, ...toProve], changed) : undefined;
                       const failureSignature = /AssertionError|ERR_ASSERTION|not ok \d+\s+-|✖|×|tests? failed|failing|FAILED|\bFAIL\b|●/i;
                       const attributed =
                         baseline.exitCode === 0 ||
                         baselineLoad !== undefined ||
-                        (mentionsFile(r.output, rel) &&
-                          failureSignature.test(r.output) &&
-                          !(mentionsFile(baseline.output, rel) && failureSignature.test(baseline.output)));
+                        (mentionsFile(r.output, rel) && failureSignature.test(r.output));
                       const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted && !load && attributed;
                       outcome = proved
                         ? { proved: true }
@@ -906,6 +978,7 @@ async function runGateInner(
 
   for (const f of failBefore) if (!f.proved) failures.push(`fail-before: ${f.detail ?? f.test}`);
 
+  if (signal?.aborted && !failures.some((f) => f.includes("aborted"))) failures.push("gate aborted");
   const result: GateResult = {
     at: Date.now(),
     ok: failures.length === 0,
@@ -917,6 +990,7 @@ async function runGateInner(
     failBefore,
     failBeforeProofKeys: proofKeys,
     treeHash: hashTreeParts(treeParts),
+    ...(formatChanged.length > 0 ? { formatChanged } : {}),
   };
   // An aborted run is no verdict: it writes nothing a later reader could
   // mistake for one (the caller still gets the result for its message).

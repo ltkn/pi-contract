@@ -31,6 +31,56 @@
   only moves the phase when the record it judged is still the record on
   disk (a successor build or re-freeze underneath is reported, not
   overwritten), and never marks a planning contract done.
+- Lifecycle coherence: a paused build's old session records its reported
+  tests at `ct_done` without gating (and says so); a red gate after a PASS
+  drops the contract back to paused; stall accounting uses a weighted gate
+  score so breaking the build never reads as progress. Builder claims are
+  compare-and-swap (two racing `/contract:build`s claim exactly one
+  builder, the loser is told and claims nothing), and `ct_spec` re-proves
+  ownership and the active record after its snapshot loop before writing.
+  Planning ownership is reconciled on session restore (forks don't inherit
+  it, resumed owners reclaim it, displaced planners can take over with a
+  bare `/contract:plan`). A frozen spec builds directly from any session.
+  Pending freeze dispatches expire (contract closed, new topic, abort,
+  mismatched retype) instead of firing on a later freeze. Reported test
+  paths are normalized and deduped at `ct_done`, with drops named.
+- Commit: a paused contract with nothing left uncommitted is offered
+  closure (not trapped), and a plain-PASS editor confirmation rechecks the
+  tree binding after the editor closes — a tree that changed underneath
+  aborts the commit untouched.
+- Gate copies are faithful trees: re-listed and re-measured after format
+  (format-created files are judged and named in the verdict), given a
+  snapshot git repo so git-dependent builds work, symlinks (file, broken)
+  recreated instead of flattened or dropped, sizes measured with the same
+  rules the copy uses, and deep submodules materialised in the base.
+  Weakening is one net ledger across changed test files (consolidation
+  and renames net out, deletions don't hide), renames no longer pair away
+  in change detection (`--no-renames`), and oversize test/config files are
+  named failures instead of silent skips.
+- Stack detection: Gradle (wrapper-aware), monorepo subpackage suites,
+  scaffold-placeholder test scripts skipped, the project's `.venv`
+  interpreter detected and linked into copies like `node_modules`; case
+  counting sees `@ParameterizedTest`/`@RepeatedTest`/`t.Run`/`[Fact]`.
+- Frozen bases are anchored (`refs/contract/base-<sha>`, swept when no
+  contract references them) so `git gc` cannot destroy a dirty-tree
+  snapshot, and zero-commit repositories freeze against an empty snapshot
+  instead of a null base.
+- Shell and copy bounds are real: `runShell` caps output during the run
+  and kills the whole process group (awaited) on timeout/abort; abort
+  signals thread through copying/materialising; `ct_try`'s deadline starts
+  at entry (copy included), races its prompt, and salvages partial
+  answers; at most two scratch copies run at once. The gate lock claim is
+  written whole and linked into place, with stale-claim guidance.
+- Read/path confinement matches tool semantics: `landingPath` mirrors
+  Pi's `~`/`@`/`file://` handling and walks components symlink-first then
+  `..`; `ct_try`'s guard confines reads as well as writes (unknown tools
+  default-denied); `ct_explore` no longer reads shared temp; copies
+  containment-check every entry's real path. The `CONTRACT_SDK_MODULE`
+  env override is gone — tests inject the SDK by option.
+- No working OS sandbox is surfaced (session note, footer marker,
+  `ct_try` result suffix) instead of silently falling back to text
+  judging, and `/tmp`'s canonical path joins the sandbox temp roots.
+  CI runs the suite on Node 22/24/26 and against the latest Pi 1.x.
 - Initial release of the spec-first flow: planning mode in the current
   conversation (planner prompt carried over from pi-plan-build, file writes
   refused, shell sandboxed or asked about), `ct_try` experiments in a scratch

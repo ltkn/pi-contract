@@ -1,0 +1,33 @@
+name: check
+
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+
+  pi-latest:
+    # The peer range admits any Pi 1.x; fresh sessions use SDK-internal
+    # surfaces (loader, settings, session events), so the suite also runs
+    # against the latest published Pi, not just the pinned dev version.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm install --no-save @earendil-works/pi-coding-agent@latest @earendil-works/pi-tui@latest
+      - run: npm run check

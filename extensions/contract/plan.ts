@@ -16,7 +16,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { gateSummary, readGate, removeGate } from "./gate.ts";
-import { freezeBase } from "./git.ts";
+import { freezeBase, sweepBaseRefs } from "./git.ts";
 import {
   PLANNER_SECTION,
   PLANNER_SUMMARY_INSTRUCTIONS,
@@ -152,6 +152,11 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     );
     if (choice !== "Start another builder anyway") return false;
   }
+  // The claim this start is entitled to make, captured after any dialog:
+  // markBuilding re-proves it, so two starts racing through the long
+  // newSession window cannot both claim the build (the loser would
+  // silently lose its guards and ct_done).
+  const expectedClaim = { phase: active.phase, builderSession: active.builderSession };
   const resuming = active.phase === "paused" || active.phase === "building";
   const lastGate = resuming ? readGate(ctx.cwd, active.name) : undefined;
   const prompt = builderPrompt({
@@ -169,6 +174,10 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
   const markBuilding = (cwd: string, builderSession: string) => {
     const current = readActive(cwd);
     if (!current || current.name !== active.name) return false;
+    // Compare-and-swap on the claim captured at entry: if the phase or
+    // owning builder moved while dialogs/session creation ran, that start
+    // lost the race and must claim nothing.
+    if (current.phase !== expectedClaim.phase || current.builderSession !== expectedClaim.builderSession) return false;
     writeActive(cwd, { ...current, phase: "building", builderSession });
     // A human-started pass gets a fresh stall budget; the prompt above was
     // built from the pre-reset state, so the handoff still names prior tests.
@@ -177,7 +186,10 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     return true;
   };
   if (options.here) {
-    if (!markBuilding(ctx.cwd, sessionKey(ctx))) return false;
+    if (!markBuilding(ctx.cwd, sessionKey(ctx))) {
+      ctx.ui.notify(`Contract: the build claim for "${active.name}" was lost while starting; this session did not become the builder.`, "warning");
+      return false;
+    }
     planningSessions.delete(sessionKey(ctx));
     clearPlanningOwner(ctx.cwd, sessionKey(ctx));
     try {
@@ -188,15 +200,26 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     pi.sendUserMessage(prompt);
     return true;
   }
+  let claimLost = false;
   const result = await ctx.newSession({
     ...(ctx.sessionManager.getSessionFile() ? { parentSession: ctx.sessionManager.getSessionFile() as string } : {}),
     withSession: async (next) => {
-      if (!markBuilding(next.cwd, sessionKey(next))) return;
+      if (!markBuilding(next.cwd, sessionKey(next))) {
+        claimLost = true;
+        return;
+      }
       await next.sendUserMessage(prompt);
     },
   });
   if (result.cancelled) {
     ctx.ui.notify("Contract: the build session was not started.", "warning");
+    return false;
+  }
+  if (claimLost) {
+    ctx.ui.notify(
+      `Contract: another builder claimed "${active.name}" while this build session was starting, so this start claimed nothing and sent no prompt. Planning stays on here.`,
+      "warning",
+    );
     return false;
   }
   planningSessions.delete(sessionKey(ctx));
@@ -219,8 +242,24 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i] as { type?: string; customType?: string; data?: { on?: unknown } };
         if (entry.type !== "custom" || entry.customType !== PLANNING_ENTRY) continue;
-        if (entry.data?.on === true) planningSessions.add(sessionKey(ctx));
-        else planningSessions.delete(sessionKey(ctx));
+        const key = sessionKey(ctx);
+        if (entry.data?.on === true) {
+          // Mode and authority restore together: a forked/resumed session
+          // whose planning belongs to another session does not wake up as
+          // a planner that can never freeze (it can take over with
+          // /contract:plan), and a resumed owner whose claim was cleared
+          // at shutdown reclaims it instead of leaving planning ownerless
+          // for a stranger to claim without a dialog.
+          const owner = readPlanningOwner(ctx.cwd);
+          if (!owner || owner.session === key) {
+            planningSessions.add(key);
+            if (!owner) writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
+          } else {
+            planningSessions.delete(key);
+          }
+        } else {
+          planningSessions.delete(key);
+        }
         break;
       }
     } catch {
@@ -242,13 +281,15 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         ctx.ui.notify("Contract: planning off in this conversation. Plain Pi again.", "info");
         return;
       }
-      if (planningSessions.has(key) && !words) {
+      // One planning conversation owns the freeze: another session planning
+      // here is taken over only by the human's explicit choice. The
+      // already-planning short-circuit must not swallow that dialog for a
+      // displaced planner — bare /contract:plan is exactly its reclaim path.
+      const owner = readPlanningOwner(ctx.cwd);
+      if (!words && planningSessions.has(key) && (!owner || owner.session === key)) {
         ctx.ui.notify("Contract: already planning in this conversation. /contract:build freezes the spec when you're happy.", "info");
         return;
       }
-      // One planning conversation owns the freeze: another session planning
-      // here is taken over only by the human's explicit choice.
-      const owner = readPlanningOwner(ctx.cwd);
       if (owner && owner.session !== key) {
         if (!ctx.hasUI) {
           ctx.ui.notify("Contract: another session owns planning in this project; refusing to take it over without a human to ask.", "error");
@@ -263,7 +304,13 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       setPlanning(pi, ctx, true);
       writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
       onPlanningChange?.(ctx);
-      if (words) pi.sendUserMessage(planPrompt(words));
+      if (words) {
+        // A new topic ends any freeze a previous /contract:build armed:
+        // dispatch state expires with its moment, not with the session.
+        pendingFreeze.delete(key);
+        armedDispatch.delete(key);
+        pi.sendUserMessage(planPrompt(words));
+      }
       else ctx.ui.notify("Contract: planning in this conversation. The project's files stay untouched until the contract is frozen. Say what's next.", "info");
     },
   });
@@ -284,13 +331,37 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       const armed = armedDispatch.get(key);
       if (armed) {
         armedDispatch.delete(key);
-        if (active && change?.specReady && armed.name === active.name && (change.specGeneration ?? 0) === armed.generation) {
+        // Only the dispatch's own re-typed command — same flags, same
+        // direction — may consume the arm. A differently typed
+        // /contract:build is the human overriding it, interpreted fresh
+        // below rather than silently replaced by the armed terms.
+        const matches =
+          armed.name === active?.name &&
+          change?.specReady === true &&
+          (change.specGeneration ?? 0) === armed.generation &&
+          here === armed.here &&
+          direction === armed.direction;
+        if (matches) {
           await startBuild(ctx, { here: armed.here, direction: armed.direction }, pi);
           return;
         }
       }
-      if (active && change?.specReady && (active.phase === "paused" || active.phase === "building")) {
+      // A frozen spec builds from any session: typing /contract:build is
+      // itself the go signal. Only inside the live planning conversation
+      // does the command mean "re-freeze the plan as it now stands" (below).
+      if (
+        active &&
+        change?.specReady &&
+        (active.phase === "paused" || active.phase === "building" || (active.phase === "planning" && !planningSessions.has(key)))
+      ) {
         await startBuild(ctx, { here, direction }, pi);
+        return;
+      }
+      if (active?.phase === "done" && planningSessions.has(key)) {
+        ctx.ui.notify(
+          `Contract: "${active.name}" is done and not yet committed. /contract:commit lands it (or /contract:abandon closes it without committing) — then /contract:build freezes the next plan.`,
+          "warning",
+        );
         return;
       }
       if (!planningSessions.has(key)) {
@@ -400,12 +471,20 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     const key = sessionKey(ctx);
     if (e.aborted) {
       pendingFreeze.delete(key);
+      armedDispatch.delete(key);
       return;
     }
     const pending = pendingFreeze.get(key);
     if (!pending) return;
     const active = readActive(ctx.cwd);
-    if (!active) return;
+    if (!active) {
+      // The contract this freeze was armed for is gone (committed or
+      // abandoned): the pending build expires with it instead of firing
+      // on whatever freezes next in this session. A pending armed before
+      // any contract existed (the first freeze, still multi-turn) survives.
+      if (pending.frozenName !== undefined) pendingFreeze.delete(key);
+      return;
+    }
     const change = readChange(ctx.cwd, active.name);
     if (!change?.specReady) return;
     const generation = change.specGeneration ?? 0;
@@ -474,6 +553,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           details: {},
         };
       }
+      const entryGeneration = running ? (readChange(ctx.cwd, running.name)?.specGeneration ?? 0) : 0;
       const name = params.name.trim();
       const title = params.title.trim().slice(0, 200);
       const contract = params.contract;
@@ -492,13 +572,13 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           details: {},
         };
       }
-      let dir: string;
       try {
-        dir = changeDir(ctx.cwd, name);
+        changeDir(ctx.cwd, name);
       } catch (err) {
         return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], details: {} };
       }
-      fs.mkdirSync(dir, { recursive: true });
+      // No directory is created yet: a refused freeze leaves nothing behind
+      // (writeContract creates the change folder when the freeze lands).
       const siblings = [...new Set((params.repos ?? []).map((r) => r.trim()))];
       for (const rel of siblings) {
         if (!isSiblingRel(rel)) {
@@ -534,6 +614,31 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           for (const file of base.dirtyFiles) dirtyAtFreeze.push(shownRepoPath(repo.rel, file));
         }
       }
+      // The snapshot loop awaits per repository; ownership or the active
+      // record may have moved underneath (a takeover plus a successor
+      // freeze landing first). Re-prove both before writing anything —
+      // the write block below is synchronous, so this closes the race.
+      const ownerNow = readPlanningOwner(ctx.cwd);
+      if (ownerNow && ownerNow.session !== key) {
+        return {
+          content: [{ type: "text", text: "Another session owns planning in this project now, so this freeze was refused and nothing was overwritten. Tell the human: they can take over planning here with /contract:plan, or finish in the other session." }],
+          details: {},
+        };
+      }
+      const activeNow = readActive(ctx.cwd);
+      const activeMoved =
+        (running === undefined) !== (activeNow === undefined) ||
+        (running !== undefined &&
+          activeNow !== undefined &&
+          (activeNow.name !== running.name ||
+            activeNow.phase !== running.phase ||
+            (readChange(ctx.cwd, activeNow.name)?.specGeneration ?? 0) !== entryGeneration));
+      if (activeMoved) {
+        return {
+          content: [{ type: "text", text: "The active contract changed while Contract was snapshotting the bases (another freeze landed first), so this freeze was refused and nothing was overwritten. Tell the human what happened; re-freeze from the owning planning session." }],
+          details: {},
+        };
+      }
       const baseSha = baseShas["."] ?? null;
       const previous = readChange(ctx.cwd, name);
       writeContract(ctx.cwd, name, contract);
@@ -556,6 +661,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // A fresh freeze starts with no verdict: the previous incarnation's
       // gate.json (same name, earlier terms) must not be read as this one's.
       removeGate(ctx.cwd, name);
+      for (const repo of resolveRepos(ctx.cwd, siblings)) await sweepBaseRefs(repo.root, [baseShas[repo.rel] ?? ""]);
       const wasPending = pendingFreeze.has(key);
       const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${
         wasPending
