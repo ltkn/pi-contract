@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { landingPath } from "./git.ts";
+import { hasProtectedSegment, landingPath, realPathOrSelf } from "./git.ts";
 
 export interface Risk {
   reason: string;
@@ -192,19 +192,29 @@ export function envLeakReason(command: string): string | undefined {
   return undefined;
 }
 
-function realOr(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
+type WriteVerdict = "ok" | "outside" | "protected";
 
-/** Judge a write target where its bytes land: symlinks followed, roots resolved alike. */
-function isWritable(target: string, cwd: string, roots: readonly string[]): boolean {
+/**
+ * Judge a write target where its bytes land: symlinks followed, roots
+ * resolved alike. A target inside a repository root but under its `.git` or
+ * `.pi` is protected even though the root is writable — hooks, git config
+ * and Contract's state are never a shell's to write. The temp roots are
+ * exempt (a scratch copy's own `.git` is the scratch's), but a real
+ * repository root wins over the exemption when a repo sits under the temp
+ * directory: the first matching non-temp root decides.
+ */
+function writeVerdict(target: string, cwd: string, roots: readonly string[]): WriteVerdict {
   const absolute = landingPath(cwd, target);
+  if (absolute === "/dev/null") return "ok";
   const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
-  return roots.some((root) => under(realOr(root))) || under(fsRealTmp()) || absolute === "/dev/null";
+  const tempRoots = new Set([fsRealTmp(), realPathOrSelf("/tmp")]);
+  for (const root of roots) {
+    const real = realPathOrSelf(root);
+    if (tempRoots.has(real)) continue;
+    if (under(real)) return hasProtectedSegment(path.relative(real, absolute)) ? "protected" : "ok";
+  }
+  if (roots.some((root) => tempRoots.has(realPathOrSelf(root)) && under(realPathOrSelf(root)))) return "ok";
+  return under(fsRealTmp()) ? "ok" : "outside";
 }
 
 let cachedTmp: string | undefined;
@@ -248,7 +258,11 @@ export function commandRisk(command: string, options: RiskOptions): Risk | undef
       if (!directoryKnown && !path.isAbsolute(target)) {
         return { reason: `writes to a relative path after cd, whose directory is unknown (${target})` };
       }
-      if (!isWritable(target, options.cwd, options.writableRoots)) {
+      const verdict = writeVerdict(target, options.cwd, options.writableRoots);
+      if (verdict === "protected") {
+        return { reason: `writes into a repository's .git or .pi (${target})` };
+      }
+      if (verdict === "outside") {
         return { reason: `writes outside the allowed folders (${target})` };
       }
     }

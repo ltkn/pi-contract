@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_COPY_BYTES, copyWorktree, landingPath, listedFiles, runShell, worktreeBytes } from "./git.ts";
+import { MAX_COPY_BYTES, copyWorktree, landingPath, listedFiles, realPathOrSelf, runShell, worktreeBytes } from "./git.ts";
 import { TRIer_SYSTEM, tryBrief } from "./prompts.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, workingSandbox } from "./sandbox.ts";
@@ -78,18 +78,10 @@ export function createFreshLoader(sdk: TrySdk, options: FreshLoaderOptions): unk
   });
 }
 
-function realOrSelf(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
 /** The guard loaded into every ct_try session: refuse risky shells, keep writes in the scratch. */
 export function tryGuardFactory(scratch: string | readonly string[]) {
-  const roots = ((Array.isArray(scratch) ? scratch : [scratch]) as readonly string[]).map(realOrSelf);
-  const home = roots[0] ?? realOrSelf(scratch as string);
+  const roots = ((Array.isArray(scratch) ? scratch : [scratch]) as readonly string[]).map(realPathOrSelf);
+  const home = roots[0] ?? realPathOrSelf(scratch as string);
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {

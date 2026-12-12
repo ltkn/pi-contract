@@ -5,9 +5,8 @@
  * keeping its reads inside the contract's repositories. Bounded by a tool
  * budget; at the budget it is steered once to answer from what it has.
  */
-import fs from "node:fs";
 import path from "node:path";
-import { landingPath } from "./git.ts";
+import { landingPath, realPathOrSelf } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
 import { tempRoots } from "./sandbox.ts";
 import { createFreshLoader, loadSdk } from "./try.ts";
@@ -25,18 +24,10 @@ export interface ExploreResult {
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
-function realOrSelf(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
 /** Keep an explore session's reads inside the given roots (plus the temp dir). */
 export function exploreGuardFactory(roots: readonly string[]) {
   const home = roots[0] ?? "";
-  const allowedRoots = [...roots, ...tempRoots()].map(realOrSelf);
+  const allowedRoots = [...roots, ...tempRoots()].map(realPathOrSelf);
   return (pi: {
     on(event: "tool_call", handler: (e: any, ctx: any) => any): void;
   }) => {

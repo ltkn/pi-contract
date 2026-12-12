@@ -15,6 +15,14 @@
   sandbox-wrapped like planning's (closing a write-guard bypass), fail-before
   proofs are cached per test-file hash, and Rust gate builds share a
   per-repo `CARGO_TARGET_DIR`.
+- The builder can no longer write a repository's `.git` or `.pi` by file
+  tool or (unsandboxed) shell: hooks, git config (which can point at hook
+  paths or helper commands) and Contract's state are refused by segment,
+  judged where the bytes land, in both guards. Fail-before proof no longer
+  counts a base run that cannot load the tests because they import a file
+  this change adds — a load failure never executed an assertion — and such
+  runs are named in the gate's detail; proofs cached before the check are
+  re-earned.
 - Environment-printing commands (`env`, `printenv`, `echo $API_KEY`,
   `ps eww`, printing `os.environ`, …) are refused by `commandRisk` in every
   role, while commands that merely use a credential variable still run.

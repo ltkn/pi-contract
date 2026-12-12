@@ -10,12 +10,12 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { headSha, landingPath } from "./git.ts";
+import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { gateSummary, runGate } from "./gate.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
-import { doneWhenItems, readActive, readChange, readContract, resolveRepos, stateRoot, writeActive, writeChange } from "./state.ts";
+import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
 
 const decidedCommands = new Set<string>();
 
@@ -52,7 +52,6 @@ export function registerBuild(pi: ExtensionAPI): void {
   pi.on("tool_call", async (e, ctx) => {
     if (!isBuilderSession(ctx)) return undefined;
     const ev = e as unknown as { toolName: string; input: Record<string, unknown> };
-    const stateDir = stateRoot(ctx.cwd);
     const activeNow = readActive(ctx.cwd);
     const siblings = (activeNow ? readChange(ctx.cwd, activeNow.name)?.repos : undefined) ?? activeNow?.repos ?? [];
     const writableRoots = resolveRepos(ctx.cwd, siblings).map((r) => r.root);
@@ -60,13 +59,27 @@ export function registerBuild(pi: ExtensionAPI): void {
       const target = String(ev.input.path ?? "");
       // Judge where the bytes land, links followed: a link inside the repo
       // must not stand for a file in Contract's state or another repository.
+      // Roots are resolved to the same canonical spelling as the landing
+      // path, or a symlinked spelling of the project compares unequal and
+      // the check silently passes. A repository root wins over the temp
+      // exemption, and inside it `.git`/`.pi` are never the builder's to
+      // edit (hooks and git config execute on the human's next git command;
+      // `.pi` holds Contract's state and loadable extensions) — the same
+      // segment rule `commandRisk` applies to the shell.
       const absolute = landingPath(ctx.cwd, target);
-      if (absolute.startsWith(`${stateDir}${path.sep}`) || absolute === stateDir) {
-        return { block: true, reason: "Contract's own state is not the builder's to edit. Build the contract; report problems in ct_done." };
+      const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
+      const repoRoot = writableRoots.map(realPathOrSelf).find(under);
+      if (repoRoot) {
+        if (hasProtectedSegment(path.relative(repoRoot, absolute))) {
+          return {
+            block: true,
+            reason: `${target} lands inside a repository's .git or .pi, which are never the builder's to edit (hooks, git config and Contract's state). Build the contract in the repositories; report problems in ct_done.`,
+          };
+        }
+        return undefined;
       }
-      const inRepo = writableRoots.some((root) => absolute === root || absolute.startsWith(`${root}${path.sep}`));
-      const inTemp = tempRoots().some((root) => absolute.startsWith(`${root}${path.sep}`));
-      if (!inRepo && !inTemp) {
+      const inTemp = tempRoots().map(realPathOrSelf).some(under);
+      if (!inTemp) {
         return { block: true, reason: `${target} is outside this contract's repositories. Build inside them; put experiments in ct_try.` };
       }
       return undefined;

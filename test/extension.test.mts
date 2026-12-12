@@ -9,6 +9,7 @@ import contract from "../extensions/contract/index.ts";
 import { isPlanningSession } from "../extensions/contract/plan.ts";
 import { writeActive } from "../extensions/contract/state.ts";
 import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
+import { registerBuild } from "../extensions/contract/build.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { createFreshLoader, runTry, tryGuardFactory } from "../extensions/contract/try.ts";
 
@@ -94,6 +95,46 @@ test("the explore guard keeps reads inside the project and refuses writes", () =
   assert.equal(outside.block, true);
   const bash = handler({ toolName: "bash", input: { command: "ls" } }) as { block?: boolean };
   assert.equal(bash.block, true);
+});
+
+test("the builder guard refuses .git and .pi writes, judged where they land", async () => {
+  // mkdtemp spells the directory /var/... on macOS while the landing path
+  // resolves to /private/var/...: the guard must compare canonical spellings
+  // or the state protection silently misses (the probe that found this).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-builder-guard-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "seed.txt"), "seed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  const sessionFile = path.join(dir, "builder.jsonl");
+  writeActive(dir, { name: "x", phase: "building", builderSession: sessionFile, baseSha: head, repos: [], createdAt: 1 });
+
+  let handler: (e: unknown, c: unknown) => unknown = () => undefined;
+  registerBuild({
+    on: (event: string, fn: never) => {
+      if (event === "tool_call") handler = fn as never;
+    },
+    registerTool: () => {},
+    registerCommand: () => {},
+  } as never);
+  const ctx = { cwd: dir, sessionManager: { getSessionFile: () => sessionFile } };
+  const write = async (target: string) =>
+    (await handler({ toolName: "write", input: { path: target } }, ctx)) as { block?: boolean; reason?: string } | undefined;
+
+  // Hooks and git config run on the human's next git command; .pi holds
+  // Contract's state and extensions the next Pi launch would load.
+  assert.equal((await write(".git/config"))?.block, true);
+  assert.match((await write(".git/config"))?.reason ?? "", /\.git or \.pi/);
+  assert.equal((await write(".git/hooks/pre-commit"))?.block, true);
+  assert.equal((await write(".GIT/config"))?.block, true);
+  assert.equal((await write(".pi/contract/active.json"))?.block, true);
+  assert.equal((await write(".pi/extensions/evil.ts"))?.block, true);
+  assert.equal(await write("notes.txt"), undefined);
+  assert.equal(await handler({ toolName: "edit", input: { path: "src/code.mjs" } }, ctx), undefined);
 });
 
 test("ct_spec refuses a contract with no Done-when lines, then freezes a real one", async () => {

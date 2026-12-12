@@ -26,7 +26,9 @@ parts that actually buy quality and drops the ceremony:
    private copy: format, build, the suite, lint, hygiene (secrets, conflict
    markers), weakened-test checks — and the **fail-before proof**: each new
    test is run against the code as it was before the change and must fail
-   there, then pass on the build. Failures come back to the builder in its
+   there, then pass on the build. (A test that cannot even load on the old
+   code because it imports a file this change adds proves nothing and fails
+   the gate — test through an entry point that already existed.) Failures come back to the builder in its
    session; a build that stops getting less red pauses for you.
 5. **Commit when ready.** `/contract:commit` commits exactly the contract's
    files, after you confirm.

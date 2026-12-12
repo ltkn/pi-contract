@@ -273,6 +273,31 @@ export function landingPath(cwd: string, target: string, depth = 0): string {
   }
 }
 
+/** The canonical spelling of `p` (links resolved), or `p` itself when it does not exist yet. */
+export function realPathOrSelf(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Whether a repository-relative path touches VCS or agent internals: a `.git`
+ * segment (hooks and config execute on the human's next git command) or a
+ * `.pi` segment (Contract's state, and Pi extensions the next launch loads).
+ * No writer — file tool or shell — may land there; judged on the path where
+ * the bytes land, relative to the repository root.
+ */
+/** The protected segment names, in canonical lowercase. */
+export const PROTECTED_SEGMENTS: readonly string[] = [".git", ".pi"];
+
+export function hasProtectedSegment(repoRelPath: string): boolean {
+  // Case-insensitive: on a case-insensitive filesystem `.GIT/config` lands in
+  // the real `.git`; on a case-sensitive one refusing it costs nothing.
+  return repoRelPath.split(path.sep).some((segment) => PROTECTED_SEGMENTS.includes(segment.toLowerCase()));
+}
+
 /** Refuse copies past this size: a gate or scratch copy of gigabytes helps nobody. */
 export const MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024;
 
@@ -289,6 +314,12 @@ export function worktreeBytes(root: string, files: readonly string[], cap: numbe
     if (total > cap) return total;
   }
   return total;
+}
+
+/** Every path present at a revision (blobs and submodule entries). */
+export async function filesAt(cwd: string, sha: string): Promise<Set<string>> {
+  const { stdout } = await git(cwd, ["ls-tree", "-r", "-z", "--name-only", sha], { allowFail: true });
+  return new Set(stdout.split("\0").filter(Boolean));
 }
 
 /** File content at a revision, or null when the path did not exist there. */

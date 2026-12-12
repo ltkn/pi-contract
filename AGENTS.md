@@ -10,13 +10,18 @@ programmatic gate decide "done" (`ct_done`).
   write-block + sandboxed/asked shell, changed-file naming, context watchdog,
   `ct_spec` freeze, `/contract:build` dispatch (fresh session via
   `ctx.newSession`, or `--here` in-session).
-- `build.ts` — the builder session: state-write guard, `ct_done` (gate +
-  progress-based stall attempts), `/contract:check`.
+- `build.ts` — the builder session: file guard (no writes land in a repo's
+  `.git`/`.pi` — hooks, config and Contract's state — judged where bytes
+  land, roots canonicalised; same segment rule as `risk.ts`'s shell
+  verdict), `ct_done` (gate + progress-based stall attempts),
+  `/contract:check`.
 - `gate.ts` — per contract repository: format in the real tree, then
   build/test/lint in a private copy with linked installs; hygiene,
   weakened-test detection, and fail-before proof (new tests must fail on the
   base tree extracted from that repo's frozen base, current tests overlaid;
-  proofs cached per test-content hash in `gate.json`).
+  proofs cached per test-content hash in `gate.json`; a base run that dies
+  loading a file this change adds — `missingAddedFile` — is unproved, never
+  cached as proof).
 - `try.ts` + `research.ts` — `ct_try`: a fresh in-process SDK session in a
   scratch copy (declared/config siblings beside it as `../sibling-<name>`);
   an inline guard extension refuses `commandRisk` hits and wraps bash in the

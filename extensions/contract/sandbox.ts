@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PROTECTED_SEGMENTS, realPathOrSelf } from "./git.ts";
 
 export type SandboxKind = "seatbelt" | "bwrap";
 
@@ -36,7 +37,7 @@ export function workingSandbox(): SandboxKind | undefined {
 
 /** The temp roots every sandbox grants: `os.tmpdir()`, plus literal `/tmp` when it is a real directory. */
 export function tempRoots(): string[] {
-  const roots = [realOr(os.tmpdir())];
+  const roots = [realPathOrSelf(os.tmpdir())];
   try {
     if (fs.statSync("/tmp").isDirectory() && !fs.lstatSync("/tmp").isSymbolicLink()) roots.push("/tmp");
   } catch {
@@ -45,20 +46,12 @@ export function tempRoots(): string[] {
   return [...new Set(roots)];
 }
 
-function realOr(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
 /** `.git` and `.pi` inside each writable root stay protected even though the root is writable. */
 function protectedPaths(writableRoots: readonly string[]): string[] {
   const out: string[] = [];
   for (const root of writableRoots) {
-    for (const name of [".git", ".pi"]) {
-      const candidate = path.join(realOr(root), name);
+    for (const name of PROTECTED_SEGMENTS) {
+      const candidate = path.join(realPathOrSelf(root), name);
       try {
         fs.lstatSync(candidate);
         out.push(candidate);
@@ -100,7 +93,7 @@ export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\
 function seatbeltProfile(writableRoots: readonly string[]): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];
   for (const root of writableRoots) {
-    parts.push(`(allow file-write* (subpath ${JSON.stringify(realOr(root))}))`);
+    parts.push(`(allow file-write* (subpath ${JSON.stringify(realPathOrSelf(root))}))`);
   }
   const protectedDirs = protectedPaths(writableRoots);
   if (protectedDirs.length > 0) {

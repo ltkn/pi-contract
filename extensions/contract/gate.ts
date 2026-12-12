@@ -6,7 +6,9 @@
  * secrets and conflict markers and for weakened tests; and every new test
  * must prove itself sensitive by failing against the code as it was before
  * the change (the fail-before proof, cached per test-file hash so a builder
- * fixing implementation code alone never re-pays for the base build).
+ * fixing implementation code alone never re-pays for the base build). A base
+ * run that cannot even load the tests — because they import a file this
+ * change adds — proves nothing and fails the gate like a pass on the base.
  * Exit codes and failure text are the evidence — never the builder's word.
  */
 import crypto from "node:crypto";
@@ -14,7 +16,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Config } from "./config.ts";
-import { MAX_COPY_BYTES, changedFiles, copyWorktree, linkInstalls, listedFiles, readAt, runShell, worktreeBytes } from "./git.ts";
+import { MAX_COPY_BYTES, changedFiles, copyWorktree, filesAt, linkInstalls, listedFiles, readAt, runShell, worktreeBytes } from "./git.ts";
 import { sandboxCommand, shellQuote } from "./sandbox.ts";
 import { detectCommands } from "./stack.ts";
 import { changeDir, doneWhenItems, readContract, resolveRepos, shownRepoPath } from "./state.ts";
@@ -115,6 +117,33 @@ const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|Fals
 /** Assertions declared in one test file's text. Pure. */
 export function countAssertions(text: string): number {
   return countMatches(text, ASSERT_PATTERN);
+}
+
+const LOAD_FAILURE = /cannot find module|module not found|no module named|err_module_not_found|cannot find package|failed to load|importerror|modulenotfounderror/i;
+
+/**
+ * The added file a fail-before run died trying to load, if any. A test that
+ * imports code this change adds fails on the base tree at import time, before
+ * a single assertion runs: that "failure" is sensitivity to the file's
+ * existence, not to the behaviour, so it proves nothing. Only a load-failure
+ * message naming one of the change's added files counts — spellings cover
+ * the absolute path (Node), the extensionless specifier (Jest/TS) and the
+ * dotted name (Python). Pure.
+ */
+export function missingAddedFile(output: string, addedFiles: readonly string[]): string | undefined {
+  if (!LOAD_FAILURE.test(output)) return undefined;
+  const pythonName = /no module named '([^']+)'/i.exec(output)?.[1];
+  for (const rel of addedFiles) {
+    const base = rel.split("/").pop() ?? rel;
+    const stem = base.replace(/\.[^./]+$/, "") || base;
+    const relNoExt = stem === base ? rel : `${rel.slice(0, rel.length - base.length)}${stem}`;
+    if (output.includes(rel) || output.includes(relNoExt) || output.includes(base)) return rel;
+    if (pythonName) {
+      const dotted = relNoExt.split("/").join(".");
+      if (pythonName === dotted || pythonName === dotted.slice(dotted.lastIndexOf(".") + 1)) return rel;
+    }
+  }
+  return undefined;
 }
 
 /** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
@@ -348,6 +377,10 @@ export async function runGate(
       for (const rel of toProve) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
       if (baseSha && commands.test && toProve.length > 0) {
         const hash = crypto.createHash("sha256");
+        // Versioned: proofs cached before the load-failure check described
+        // missing-module deaths as sensitivity, so they must be re-earned
+        // under the current rule rather than reused.
+        hash.update("fail-before-load-check-v1\n");
         hash.update(baseSha);
         hash.update(commands.test);
         for (const rel of toProve) {
@@ -374,10 +407,18 @@ export async function runGate(
                 }
               }
               linkInstalls(repo.root, baseRoot);
+              // Files this change adds (not present at the base, and not
+              // themselves overlaid as proved tests): a base run that dies
+              // loading one of them never executed an assertion.
+              const baseFiles = await filesAt(repo.root, baseSha);
+              const addedFiles = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel));
               const r = await runShell(sandboxCommand(commands.test, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
               // Only a real test failure proves sensitivity: a timeout or an
-              // abort on the base code is an interruption, not a failure.
-              const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted;
+              // abort on the base code is an interruption, not a failure, and
+              // a load failure against a file this change adds never ran the
+              // tests at all.
+              const missing = r.exitCode !== 0 && !r.timedOut && !r.aborted ? missingAddedFile(r.output, addedFiles) : undefined;
+              const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted && !missing;
               failBefore.push({
                 test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "),
                 proved,
@@ -388,7 +429,9 @@ export async function runGate(
                         ? "the fail-before run timed out on the base code; a timeout is not proof"
                         : r.aborted
                           ? "the fail-before run was aborted; an interruption is not proof"
-                          : "the new tests pass on the code as it was before this change; they prove nothing about it",
+                          : missing
+                            ? `the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, missing)}, which this change adds and the base code does not have — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                            : "the new tests pass on the code as it was before this change; they prove nothing about it",
                     }),
               });
               if (proved) proofKeys[repo.rel] = proofKey;

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, readConfig } from "../extensions/contract/config.ts";
-import { runGate, hygieneIssues, weakeningIssue } from "../extensions/contract/gate.ts";
+import { runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand } from "../extensions/contract/sandbox.ts";
@@ -68,6 +68,31 @@ test("commandRisk judges literal write targets where they land", () => {
   const sandboxed = { ...opts, sandboxed: true };
   assert.equal(commandRisk("echo hi > /etc/notes.txt", sandboxed), undefined);
   assert.match(commandRisk("git push", sandboxed)?.reason ?? "", /remote/);
+});
+
+test("commandRisk protects .git and .pi inside a repository, even unsandboxed", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Hooks and git config execute on the human's next git command; .pi holds
+  // Contract's state and loadable extensions. Neither is a shell's to write,
+  // with or without a sandbox to fall back on.
+  assert.match(commandRisk("echo x >> .git/config", opts)?.reason ?? "", /\.git or \.pi/);
+  assert.match(commandRisk("cp evil.sh .git/hooks/pre-commit", opts)?.reason ?? "", /\.git or \.pi/);
+  assert.match(commandRisk("echo x > .pi/contract/active.json", opts)?.reason ?? "", /\.git or \.pi/);
+  assert.match(commandRisk("echo x > sub/.git/config", opts)?.reason ?? "", /\.git or \.pi/);
+  // Case variants land in the same place on case-insensitive filesystems.
+  assert.match(commandRisk("echo x > .GIT/config", opts)?.reason ?? "", /\.git or \.pi/);
+  assert.match(commandRisk("echo x > .Pi/evil.ts", opts)?.reason ?? "", /\.git or \.pi/);
+  assert.equal(commandRisk("echo hi > src/notes.txt", opts), undefined);
+  // Judged where the bytes land: a link to the repository's .git is .git.
+  const dir = tempRepo();
+  fs.symlinkSync(path.join(dir, ".git"), path.join(dir, "gitlink"), "dir");
+  assert.match(commandRisk("echo x > gitlink/config", { cwd: dir, writableRoots: [dir] })?.reason ?? "", /\.git or \.pi/);
+  // The temp roots are exempt: a scratch copy's own .git is the scratch's.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-risk-scratch-"));
+  assert.equal(commandRisk(`echo x > ${path.join(scratch, ".git/config")}`, { cwd: "/work/proj", writableRoots: ["/work/proj"] }), undefined);
+  // Sandboxed, the kernel's deny on .git/.pi is the barrier; the text rule
+  // deliberately does not re-read write targets there.
+  assert.equal(commandRisk("echo x > .git/config", { ...opts, sandboxed: true }), undefined);
 });
 
 test("commandRisk blocks printing the environment but allows using a key", () => {
@@ -249,6 +274,24 @@ test("sandbox profile protects .git and .pi inside writable roots", () => {
   }
 });
 
+test("missingAddedFile names the added file a fail-before run died loading, and nothing else", () => {
+  const added = ["src/helper.mjs", "pkg/util.py"];
+  // Node: the absolute path of the missing module.
+  assert.equal(
+    missingAddedFile("Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/tmp/contract-base-x/src/helper.mjs' imported from /tmp/contract-base-x/test/a.test.mjs", added),
+    "src/helper.mjs",
+  );
+  // Jest/TS: the extensionless specifier as written.
+  assert.equal(missingAddedFile("Cannot find module '../src/helper' from 'test/a.test.ts'", added), "src/helper.mjs");
+  // Python: the dotted module name.
+  assert.equal(missingAddedFile("ModuleNotFoundError: No module named 'pkg.util'", added), "pkg/util.py");
+  // A load failure for something this change did not add proves nothing either way.
+  assert.equal(missingAddedFile("Cannot find module 'left-pad' imported from test/a.test.mjs", added), undefined);
+  // An assertion failure that merely mentions the file is a real failure, not a load failure.
+  assert.equal(missingAddedFile("AssertionError: expected src/helper.mjs to return 6, got 5", added), undefined);
+  assert.equal(missingAddedFile("test passed", added), undefined);
+});
+
 test("gate passes a real fix with fail-before proof, and rejects a vacuous test", async () => {
   async function scenario(testBody: string): Promise<{ ok: boolean; proved: boolean }> {
     const dir = tempRepo();
@@ -277,6 +320,38 @@ test("gate passes a real fix with fail-before proof, and rejects a vacuous test"
   );
   assert.equal(vacuous.ok, false);
   assert.equal(vacuous.proved, false);
+});
+
+test("a fail-before run that cannot load the tests because they import a file this change adds proves nothing", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  // The test asserts nothing (assert.ok(true)) but imports a module only this
+  // change adds: on the base code it dies at import, before any assertion.
+  // That death is not sensitivity to the behaviour, so the gate must fail —
+  // and must not cache the non-proof for the next run either.
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { mul } from '../src/helper.mjs';\ntest('mul exists', () => { assert.ok(true); });\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "helper.mjs"), "export const mul = (a, b) => a * b;\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- mul(2, 3) is 6\n");
+
+  const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(first.ok, false);
+  assert.equal(first.failBefore[0]?.proved, false);
+  assert.match(first.failBefore[0]?.detail ?? "", /could not load the new tests: they import src\/helper\.mjs/);
+  assert.match(first.failures.join("\n"), /entry point that existed before/);
+
+  const second = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(second.ok, false);
+  assert.doesNotMatch(second.failBefore[0]?.detail ?? "", /cached proof/);
 });
 
 test("gate reuses a fail-before proof when tests are unchanged, and re-runs when they change", async () => {
