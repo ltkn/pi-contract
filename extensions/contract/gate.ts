@@ -1049,7 +1049,7 @@ export function failingTests(output: string): FailingTest[] {
     // Arguments anchor to the trailing duration bracket, never the
     // first `)`: a string argument containing `)` (`s: "a)b"`) and
     // MSTest's space before args (`StrArg ("plain")`) both parse.
-    if ((m = /^\s*(?:Failed|Échoué|Fehler|Con error|Non superato|Com falha|失败|失败|실패)\s+([A-Za-z_][\w.]*.*)\s+\[[^\]]*\]\s*$/.exec(line))) {
+    if ((m = /^\s*(?:Failed|Échoué|Fehler|Con error|Non superato|Com falha|\u5931\u6557|\u5931\u8d25|실패)\s+([A-Za-z_][\w.]*.*)\s+\[[^\]]*\]\s*$/.exec(line))) {
       add(m[1].trim(), currentFile);
       continue;
     }
@@ -1684,6 +1684,11 @@ async function runGateInner(
   // failed, the copy was refused): the never-executed line must not
   // also blame detection/config for those.
   let testsBlocked = false;
+  // Case counting actually happened for every repository: a refused or
+  // aborted-away repository leaves totalTestCases partial, and the
+  // coverage floor must not report its own skipped counting as missing
+  // tests.
+  let countingComplete = true;
 
   // Measure every copy before anything runs: a refused copy settles here, so
   // format never mutates a tree whose copy is refused (and the listing below
@@ -1886,6 +1891,7 @@ async function runGateInner(
         `${label(repo.rel)}copy refused: listed worktree is ${copyBytes} bytes (cap ${copyCap}); narrow workspace or .gitignore the bulk`,
       );
       testsBlocked = true;
+      countingComplete = false;
       checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
       checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
       checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
@@ -2284,7 +2290,7 @@ async function runGateInner(
   if (behaviours > 0 && !anyTestsRan && !testsBlocked && !signal?.aborted) {
     failures.push("unproven: no test command executed in any repository — Contract could not prove the behaviours without running tests (configure commands.test, or fix stack detection for this project)");
   }
-  if (behaviours > 0 && totalTestCases < behaviours) {
+  if (behaviours > 0 && countingComplete && !signal?.aborted && totalTestCases < behaviours) {
     failures.push(
       `coverage: contract has ${behaviours} Done-when behaviour(s) but only ${totalTestCases} test case(s) in the new/changed tests`,
     );

@@ -400,10 +400,15 @@ interface Peeled {
   elevation: boolean;
   chdir: boolean;
   unreadableVerb: boolean;
-  /** `env NAME=value` assignments the peel consumed — tracked like leading assignments, or `env K=$API_KEY printenv K` launders a derived credential past every env-print check. */
-  envAssignments?: string[];
-  /** `env -u NAME` unsets the peel consumed. */
-  envUnsets?: string[];
+  /**
+   * `env` assignments/unsets the peel consumed, in source order. They
+   * apply as a segment-local overlay (the shell expands their values in
+   * the caller, before any of them is set): recording them into the
+   * persistent state laundered derived credentials across segments in
+   * both directions (`env K=hello true` hid an exported credential from
+   * a later `printenv K`; applied-before-unsets flipped `-u` + assign).
+   */
+  envOps?: Array<{ set: string } | { unset: string }>;
 }
 
 const VALUE_OPTS = new Set(["-u", "-g", "-h", "-p", "-C", "-T", "-n", "-c", "-k", "-s", "-E", "-w", "-I", "-j", "-a", "-d", "-L", "-m", "-t", "-P", "--user", "--group", "--host", "--prompt", "--signal", "--kill-after"]);
@@ -420,8 +425,7 @@ function peelVerb(rawWords: string[]): Peeled {
   let i = 0;
   let elevation = false;
   let chdir = false;
-  let envAssignments: string[] = [];
-  let envUnsets: string[] = [];
+  let envOps: Array<{ set: string } | { unset: string }> = [];
   while (i < words.length && ASSIGNMENT.test(words[i])) i++;
   for (let guard = 0; guard < 24; guard++) {
     const w = words[i];
@@ -447,13 +451,18 @@ function peelVerb(rawWords: string[]): Peeled {
         while (j < words.length) {
           const a = words[j];
           if (ASSIGNMENT.test(a)) {
-            envAssignments.push(a);
+            envOps.push({ set: a });
             j++;
           } else if (a === "-i" || a === "-0" || a === "--ignore-environment" || a === "--") {
             j++;
+          } else if (a.startsWith("-u") && a.length > 2 && !a.startsWith("--")) {
+            // Attached `-uNAME`: exact-match only left the verb at `-uK`
+            // and everything after it unrecorded.
+            envOps.push({ unset: a.slice(2) });
+            j++;
           } else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
             const unsetName = a.startsWith("--unset=") ? a.slice("--unset=".length) : words[j + 1];
-            if (unsetName) envUnsets.push(unsetName);
+            if (unsetName) envOps.push({ unset: unsetName });
             j = skipValue(words, j, a.includes("="));
           } else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
             chdir = true;
@@ -468,7 +477,7 @@ function peelVerb(rawWords: string[]): Peeled {
           }
         }
         if (spliced) continue;
-        if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false, envAssignments, envUnsets };
+        if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false, envOps };
         i = j;
         continue;
       }
@@ -587,8 +596,7 @@ function peelVerb(rawWords: string[]): Peeled {
     elevation,
     chdir,
     unreadableVerb: i < words.length && /[$`]/.test(verbWord),
-    envAssignments,
-    envUnsets,
+    envOps,
   };
 }
 
@@ -676,6 +684,8 @@ interface JudgeState {
   dirKnown: boolean;
   /** Variable name → its value derives from a credential-named variable. */
   env: Map<string, boolean>;
+  /** Segment-local env overlays to restore after the segment (and its substitutions) are judged. */
+  envRestore?: Array<Map<string, boolean | undefined>>;
 }
 
 /** Record leading `NAME=value` assignments (and `export NAME=value` forms) into the tracked env. */
@@ -693,11 +703,34 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
   if (["export", "declare", "local", "readonly", "typeset"].includes(peeled.verb)) {
     for (const a of peeled.args) record(a);
   }
-  // `env K=$API_KEY <cmd>` assignments the peel consumed are assignments
-  // all the same: without recording them, `env K=$API_KEY printenv K`
-  // (and echo, bash -c payloads) laundered the derived credential.
-  for (const w of peeled.envAssignments ?? []) record(w);
-  for (const n of peeled.envUnsets ?? []) state.env.delete(n);
+  // `env` ops are a segment-local overlay in source order, derived-
+  // checked against the pre-segment snapshot (the caller expands the
+  // values before env sets anything): `env A=$API_KEY B=$A …` derives
+  // A only, and the overlay is restored after the segment so an
+  // `env K=hello true` cannot hide an exported credential from the
+  // next segment's `printenv K`.
+  const ops = peeled.envOps ?? [];
+  if (ops.length === 0) return;
+  const snapshot = new Map(state.env);
+  const prior = new Map<string, boolean | undefined>();
+  const touched = (name: string): void => {
+    if (!prior.has(name)) prior.set(name, state.env.get(name));
+  };
+  for (const op of ops) {
+    if ("unset" in op) {
+      touched(op.unset);
+      state.env.delete(op.unset);
+    } else {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(op.set);
+      if (!m) continue;
+      touched(m[1]);
+      state.env.set(
+        m[1],
+        varRefs(m[2]).some((n) => isCredentialVar(n) || snapshot.get(n) === true),
+      );
+    }
+  }
+  (state.envRestore ??= []).push(prior);
 }
 
 /**
@@ -1207,6 +1240,15 @@ function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext)
     if (peeled.chdir || ["cd", "pushd", "popd"].includes(peeled.verb)) state.dirKnown = false;
     for (const sub of seg.subs) {
       risks.push(...collectRisks(sub, { dirKnown: true, env: new Map(state.env) }, ctx));
+    }
+    // The segment's env overlay ends here: later segments see the
+    // shell state as it was before this segment's `env` wrapper ran.
+    const prior = state.envRestore?.pop();
+    if (prior) {
+      for (const [name, value] of prior) {
+        if (value === undefined) state.env.delete(name);
+        else state.env.set(name, value);
+      }
     }
     prevVerb = peeled.verb;
     prevPipe = seg.pipeToNext;

@@ -3300,5 +3300,83 @@ test("a pre-aborted gate narrates the abort, not missing detection", async () =>
   const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"], signal: controller.signal });
   assert.ok(gate.failures.some((f) => f.includes("gate aborted")), gate.failures.join("\n"));
   assert.ok(!gate.failures.some((f) => f.includes("no test command executed")), gate.failures.join("\n"));
+  assert.ok(!gate.failures.some((f) => f.includes("coverage: contract has")), "counting never happened, so no coverage verdict either: " + gate.failures.join("\n"));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("env ops are segment-local, source-ordered, and snapshot-derived", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Segment-local: an env wrapper must not hide or invent later segments' state.
+  assert.match(commandRisk("export K=$API_KEY; env -u K true; printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("export K=$API_KEY; env K=hello true; printenv K", opts)?.reason ?? "", /print the environment/);
+  // Source order: unset-then-assign derives; assign-then-unset prints nothing.
+  assert.match(commandRisk("env -u K K=$API_KEY printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("env K=$API_KEY -u K printenv K", opts), undefined);
+  // Attached -uK is an unset, not a verb.
+  assert.match(commandRisk("env -uK printenv API_KEY", opts)?.reason ?? "", /print the environment/);
+  // Snapshot-derived: B expands in the caller ($A unset there), so B is empty, not derived.
+  assert.equal(commandRisk("env A=$API_KEY B=$A printenv B", opts), undefined);
+  assert.match(commandRisk("A=$API_KEY; env A=hello B=$A printenv B", opts)?.reason ?? "", /print the environment/);
+});
+
+test("Japanese VSTest verb parses (simplified and traditional are distinct tokens)", () => {
+  assert.deepEqual(failingTests("  \u5931\u6557 Probe.UnitTest1.Adds [< 1 ms]\n").map((f) => f.id), ["Probe.UnitTest1.Adds"]);
+  assert.deepEqual(failingTests("  \u5931\u8d25 Probe.UnitTest1.Adds [< 1 ms]\n").map((f) => f.id), ["Probe.UnitTest1.Adds"]);
+  assert.equal(
+    failBeforeVerdict({
+      rel: "Probe.cs",
+      declaredNames: new Set(["ParamAdds"]),
+      baseDeclaredNames: new Set(["ParamAdds"]),
+      addedFiles: [],
+      changedFiles: ["Probe.cs"],
+      run: { exitCode: 1, output: "  \u5931\u6557 Probe.UnitTest1.ParamAdds(a: 1, b: 2) [< 1 ms]\n" },
+      baseline: { exitCode: 1, output: "  \u5931\u6557 Probe.UnitTest1.ParamAdds(a: 3, b: 4) [< 1 ms]\n" },
+    }).proved,
+    true,
+    "a ja-locale theory row proves by row identity",
+  );
+});
+
+test("a refused copy suppresses the coverage floor instead of reporting uncounted tests as missing", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"], maxCopyBytes: 10 });
+  assert.ok(gate.failures.some((f) => f.includes("copy refused")), gate.failures.join("\n"));
+  assert.ok(!gate.failures.some((f) => f.includes("coverage: contract has")), gate.failures.join("\n"));
+  assert.ok(!gate.failures.some((f) => f.includes("no test command executed")), gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("walks refuse symlink loops and ancestor re-entry while still mirroring real venvs", () => {
+  const container = fs.mkdtempSync(path.join(os.tmpdir(), "contract-walkguard-"));
+  const repo = path.join(container, "repo");
+  const mkVenv = (root: string): void => {
+    fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, "pyvenv.cfg"), "home = /usr/bin\n");
+    fs.writeFileSync(path.join(root, "bin", "python"), "#!/bin/sh\n");
+  };
+  mkVenv(path.join(repo, "backend", ".venv"));
+  mkVenv(path.join(container, "sibling", ".venv"));
+  fs.symlinkSync(".", path.join(repo, "loop"), "dir");
+  fs.symlinkSync("..", path.join(repo, "up"), "dir");
+  assert.deepEqual(venvRootRels(repo), ["backend/.venv"], "no loop phantoms, no ancestor escape");
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-walkdest-"));
+  linkInstalls(repo, dest);
+  assert.ok(fs.existsSync(path.join(dest, "backend", ".venv", "bin", "python")), "the real nested venv still mirrors");
+  assert.equal(fs.existsSync(path.join(dest, "up", "sibling", ".venv", "bin", "python")), false, "outside sibling never mirrored in");
+  assert.equal(fs.existsSync(path.join(dest, "loop", "backend", ".venv", "bin", "python")), false, "no loop phantoms mirrored");
+  fs.rmSync(container, { recursive: true, force: true });
+  fs.rmSync(dest, { recursive: true, force: true });
 });

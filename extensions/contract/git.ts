@@ -572,6 +572,26 @@ export async function readAt(cwd: string, sha: string, rel: string): Promise<str
  * rewritten — otherwise a linked install resolves editable code back in
  * the real tree and the copy answers about the wrong code.
  */
+/**
+ * Claim a directory for a bounded walk by real path, inside the root:
+ * the first logical path to a real directory wins, later paths to the
+ * same place (symlink loops `loop -> .`) are refused, and descent
+ * outside the root's real path is refused outright (an ancestor link
+ * `up -> ..` must not re-enter the tree or wander into siblings — a
+ * visited-set alone still descends through it into unclaimed outside
+ * dirs). A symlinked venv *leaf* is still named/mirrored by the caller;
+ * only descent is contained. Without this, stat-following walks mint
+ * phantom nested venvs through every loop iteration and can name
+ * interpreters outside the tree.
+ */
+function claimWalkDir(seen: Set<string>, dir: string, rootReal: string): boolean {
+  const real = realPathOrSelf(dir);
+  if (real !== rootReal && !real.startsWith(`${rootReal}${path.sep}`)) return false;
+  if (seen.has(real)) return false;
+  seen.add(real);
+  return true;
+}
+
 /** Whether `dir` is a real Python venv (its `pyvenv.cfg` is the marker — a source folder that happens to be named `env` is not). */
 export function isVenvDir(dir: string): boolean {
   try {
@@ -590,8 +610,10 @@ export function isVenvDir(dir: string): boolean {
 export function venvRootRels(src: string): string[] {
   const skip = new Set(["node_modules", ".git", "__pycache__", ".tox", "build", "dist", ".mypy_cache", ".pytest_cache"]);
   const out: string[] = [];
+  const seen = new Set<string>();
+  const rootReal = realPathOrSelf(src);
   const walk = (dir: string, rel: string, depth: number): void => {
-    if (depth > 4) return;
+    if (depth > 4 || !claimWalkDir(seen, dir, rootReal)) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -724,8 +746,10 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       /* absent or already linked */
     }
   };
+  const seen = new Set<string>();
+  const rootReal = realPathOrSelf(src);
   const walk = (dir: string, depth: number): void => {
-    if (depth > 4) return;
+    if (depth > 4 || !claimWalkDir(seen, dir, rootReal)) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });

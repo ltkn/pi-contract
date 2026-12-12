@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fresh-iteration P0/P1 pass, by family (iteration 8 — fresh-eyes audit of c341489):
+  - `env`-wrapper ops are a segment-local overlay in source order: peel records assigns/unsets (including attached `-uNAME`) as one ordered op list, derived-checked against the pre-segment snapshot, visible to the segment and its substitutions, restored afterwards. Iteration 7 recorded them into persistent cross-segment state (all assigns before all unsets), so `env K=hello true` hid an exported credential from a later `printenv K`, `-u`+assign order flipped the verdict, and caller-expansion semantics (`env A=$API_KEY B=$A …`) inverted both ways — all verified against real bash.
+  - The Japanese VSTest verb is 失敗 (U+5931 U+6557), distinct from simplified 失败 — iteration 7's alternation duplicated the simplified token and dropped the Japanese one, leaving ja-locale row-growth proofs unattributed. Written as escapes so the two tokens cannot be confused again.
+  - The coverage floor reads the same execution facts as its sibling: when counting never happened (aborted gate, refused copy, multi-repo partial where a refused sibling was never counted), no "only N test case(s)" verdict is emitted against a partial count.
+  - Bounded walks claim directories by real path inside the root: symlink loops mint no phantom venvs and ancestor links (`up -> ..`) cannot re-enter the tree or name/mirror interpreters outside it, while symlinked venvs and in-tree symlinked intermediates still resolve (one guard shared by enumeration and mirroring).
+
 - Fresh-iteration P0/P1 pass, by family (iteration 7 — fresh-eyes audit of 18031fa):
   - Walks stat-follow directory entries: a symlinked `.venv` (shared/worktree layouts) is enumerated, detected, and mirrored per-entry like a real one at root and nested — iteration 6's Dirent-based walk silently dropped it (detection named an interpreter no copy carried, exit 127 every attempt; a regression of the root loop it replaced, which followed links). One Dirent-blindness, three walks (enumeration, mirroring, detection) now agree.
   - VSTest verbs are the runner's real per-test words per locale (Fehler, Con error, Non superato, Com falha — captured from dotnet test, replacing the summary words guessed in iteration 6), and arguments anchor to the trailing duration bracket: string args containing `)` and MSTest's space-before-args both parse.
