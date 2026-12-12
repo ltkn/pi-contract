@@ -7,7 +7,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PROTECTED_SEGMENTS, realPathOrSelf } from "./git.ts";
+import { PROTECTED_SEGMENTS, realPathOrSelf, shellQuote } from "./git.ts";
+
+export { shellQuote };
 
 export type SandboxKind = "seatbelt" | "bwrap";
 
@@ -81,14 +83,6 @@ export function cacheRoots(): string[] {
     path.join(home, ".cache", "go-build"),
   ];
 }
-
-/**
- * POSIX single-quoting: the value reaches the next shell literally, with no
- * expansion of `$(…)`, backticks, or `$VAR` by the outer shell. (Double
- * quotes would let the outer, unsandboxed shell expand substitutions
- * before `sandbox-exec`/`bwrap` starts — the sandbox escape this prevents.)
- */
-export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 function seatbeltProfile(writableRoots: readonly string[]): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];

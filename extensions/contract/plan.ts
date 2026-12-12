@@ -15,7 +15,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { gateSummary, readGate } from "./gate.ts";
+import { gateSummary, readGate, removeGate } from "./gate.ts";
 import { freezeBase } from "./git.ts";
 import {
   PLANNER_SECTION,
@@ -29,13 +29,17 @@ import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
   changeDir,
+  clearPlanningOwner,
   doneWhenItems,
+  doneWhenOverflow,
   isSiblingRel,
   readActive,
   readChange,
   readContract,
+  readPlanningOwner,
   resolveRepos,
   shownRepoPath,
+  writePlanningOwner,
   writeActive,
   writeChange,
   writeContract,
@@ -88,6 +92,7 @@ export function forgetPlanningSession(ctx: ExtensionContext): void {
   pendingFreeze.delete(key);
   armedDispatch.delete(key);
   compactingSessions.delete(key);
+  clearPlanningOwner(ctx.cwd, key);
 }
 
 function statusLines(cwd: string): string {
@@ -174,6 +179,7 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
   if (options.here) {
     if (!markBuilding(ctx.cwd, sessionKey(ctx))) return false;
     planningSessions.delete(sessionKey(ctx));
+    clearPlanningOwner(ctx.cwd, sessionKey(ctx));
     try {
       pi.appendEntry(PLANNING_ENTRY, { on: false });
     } catch {
@@ -194,6 +200,7 @@ export async function startBuild(ctx: ExtensionCommandContext, options: StartBui
     return false;
   }
   planningSessions.delete(sessionKey(ctx));
+  clearPlanningOwner(ctx.cwd, sessionKey(ctx));
   try {
     pi.appendEntry(PLANNING_ENTRY, { on: false });
   } catch {
@@ -228,6 +235,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       const words = args.trim();
       if (words === "off") {
         setPlanning(pi, ctx, false);
+        clearPlanningOwner(ctx.cwd, key);
         pendingFreeze.delete(key);
         armedDispatch.delete(key);
         onPlanningChange?.(ctx);
@@ -238,7 +246,22 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         ctx.ui.notify("Contract: already planning in this conversation. /contract:build freezes the spec when you're happy.", "info");
         return;
       }
+      // One planning conversation owns the freeze: another session planning
+      // here is taken over only by the human's explicit choice.
+      const owner = readPlanningOwner(ctx.cwd);
+      if (owner && owner.session !== key) {
+        if (!ctx.hasUI) {
+          ctx.ui.notify("Contract: another session owns planning in this project; refusing to take it over without a human to ask.", "error");
+          return;
+        }
+        const choice = await ctx.ui.select(
+          `Another session started planning in this project (${new Date(owner.startedAt).toLocaleString()}). Plan in this conversation instead? That session keeps its planner prompt until it leaves planning, but its freezes will be refused.`,
+          ["Take over planning here", "Leave it to that session"],
+        );
+        if (choice !== "Take over planning here") return;
+      }
       setPlanning(pi, ctx, true);
+      writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
       onPlanningChange?.(ctx);
       if (words) pi.sendUserMessage(planPrompt(words));
       else ctx.ui.notify("Contract: planning in this conversation. The project's files stay untouched until the contract is frozen. Say what's next.", "info");
@@ -417,13 +440,37 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           details: {},
         };
       }
-      // Freezing over a running build would orphan its builder (ownership,
-      // bases and guards all follow the active pointer). The build must
-      // finish, be committed, or be abandoned by the human first.
+      // One conversation owns planning: a freeze from any other session
+      // would overwrite the active contract and snapshot bases underneath it.
+      const owner = readPlanningOwner(ctx.cwd);
+      if (owner && owner.session !== key) {
+        return {
+          content: [{ type: "text", text: "Another session owns planning in this project, so this freeze is refused and nothing was frozen. Tell the human: they can take over planning here with /contract:plan, or finish in the other session." }],
+          details: {},
+        };
+      }
+      // Freezing over a contract that is building would orphan its builder
+      // (ownership, bases and guards all follow the active pointer); over a
+      // paused or done one it would strand its uncommitted files, which the
+      // next freeze would snapshot as pre-existing work outside any contract.
+      // Either way the active contract must be finished, committed, or
+      // abandoned by the human first. Re-freezing the contract still in
+      // planning (the /contract:build dispatch) stays allowed.
       const running = readActive(ctx.cwd);
       if (running?.phase === "building") {
         return {
           content: [{ type: "text", text: `A build is already running for "${running.name}". Freezing over it would orphan that builder, so nothing was frozen. The build must finish (ct_done), be committed, or be abandoned (/contract:abandon) first.` }],
+          details: {},
+        };
+      }
+      if (running?.phase === "paused" || running?.phase === "done") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Contract "${running.name}" is ${running.phase} and has not been committed or abandoned. Freezing over it would strand its files, so nothing was frozen. Tell the human: /contract:commit lands it, /contract:abandon closes it without committing — then plan the next change.`,
+            },
+          ],
           details: {},
         };
       }
@@ -433,6 +480,10 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       if (!title) return { content: [{ type: "text", text: "ct_spec needs a one-line title." }], details: {} };
       if (contract.trim().length < 80) {
         return { content: [{ type: "text", text: "That contract is too short to build from. Write the full sections (Goal, Decisions, Out of scope, Done when, Pointers, Facts)." }], details: {} };
+      }
+      const overflow = doneWhenOverflow(contract);
+      if (overflow) {
+        return { content: [{ type: "text", text: overflow }], details: {} };
       }
       const doneWhen = doneWhenItems(contract);
       if (doneWhen.length === 0) {
@@ -461,7 +512,20 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       const dirtyNotes: string[] = [];
       const dirtyAtFreeze: string[] = [];
       for (const repo of resolveRepos(ctx.cwd, siblings)) {
-        const base = await freezeBase(repo.root);
+        let base: Awaited<ReturnType<typeof freezeBase>>;
+        try {
+          base = await freezeBase(repo.root);
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Nothing was frozen: Contract could not snapshot ${repo.rel === "." ? "this repository" : repo.rel} as the contract base (${err instanceof Error ? err.message : String(err)}). Basing the contract on HEAD instead would count the human's uncommitted work as this contract's changes. Say so, fix the git problem, then freeze again.`,
+              },
+            ],
+            details: {},
+          };
+        }
         baseShas[repo.rel] = base.sha;
         if (base.dirtyFiles.length > 0) {
           dirtyNotes.push(
@@ -489,6 +553,9 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         createdAt: previous?.createdAt ?? Date.now(),
       });
       writeActive(ctx.cwd, { name, phase: "planning", baseSha, baseShas, repos: siblings, createdAt: previous?.createdAt ?? Date.now() });
+      // A fresh freeze starts with no verdict: the previous incarnation's
+      // gate.json (same name, earlier terms) must not be read as this one's.
+      removeGate(ctx.cwd, name);
       const wasPending = pendingFreeze.has(key);
       const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${
         wasPending

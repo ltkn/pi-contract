@@ -152,8 +152,10 @@ export async function runTry(options: {
       result.ms = Date.now() - started;
       return result;
     }
-    copyWorktree(options.cwd, scratch, mainFiles);
-    siblingScratches.forEach((sib, i) => copyWorktree(sib.root, sib.dest, siblingFiles[i]));
+    await copyWorktree(options.cwd, scratch, mainFiles);
+    for (let i = 0; i < siblingScratches.length; i++) {
+      await copyWorktree(siblingScratches[i].root, siblingScratches[i].dest, siblingFiles[i]);
+    }
     for (const dir of scratchRoots) {
       await runShell("git init -q && git config user.email contract@local && git config user.name contract", dir, { timeoutSec: 60 });
       await runShell("git add -A && git -c core.hooksPath=/dev/null commit -q --no-verify -m scratch --allow-empty", dir, { timeoutSec: 120 });

@@ -15,6 +15,38 @@
   sandbox-wrapped like planning's (closing a write-guard bypass), fail-before
   proofs are cached per test-file hash, and Rust gate builds share a
   per-repo `CARGO_TARGET_DIR`.
+- Gate verdicts are bound to the tree they judged (`treeHash` in
+  `gate.json`): `/contract:commit` re-checks it, so a PASS cannot silently go
+  stale over later edits, a freeze clears the previous verdict, a failing
+  `/contract:check` drops a done contract back to paused, and committing a
+  done contract whose files already landed offers to close it. The commit
+  confirmation is now an editor with the full offered list (remove lines to
+  leave files out; the first line is the message subject; only offered paths
+  can commit), and committing while a build runs or planning is unfinished
+  is an explicit commit-anyway. `/contract:status` reports the last gate,
+  attempts and reported tests; a PASS or a pause pings a desktop
+  notification. One gate runs at a time (a lock claim; a live holder refuses,
+  a dead one's is cleared), `/contract:check` asks before gating another
+  session's live build, and an aborted gate records no verdict at all.
+- Fail-before proofs cannot ride cached or base-configured runners: the
+  proof key includes runner-configuration contents and the base run uses
+  today's configuration. Gate commands run with credential-shaped
+  environment variables scrubbed; format is sandbox-wrapped like every other
+  gate command, skipped when the copy is refused, and never runs on an
+  ephemeral check. Copies carry submodule working files and symlinked
+  directories; the fail-before base materialises submodules at the recorded
+  commits.
+- Freeze refuses when the tree cannot be read or snapshotted instead of
+  silently basing on HEAD, and `ct_spec` refuses over a paused or done
+  contract until it is committed or abandoned. One session owns planning
+  (recorded at `/contract:plan`); takeover asks the human, and only the
+  owner's freeze goes through.
+- Contract files are held to their caps loudly: a freeze with more than 30
+  Done-when lines or any over 300 characters is refused with the count,
+  instead of the excess silently never reaching the builder; test-case and
+  assertion counting now sees `test.each`/`specify`/RSpec forms and ignores
+  comments. A malformed or non-object `config.json` is named in the session's
+  config notes instead of silently defaulting.
 - The builder can no longer write a repository's `.git` or `.pi` by file
   tool or (unsandboxed) shell: hooks, git config (which can point at hook
   paths or helper commands) and Contract's state are refused by segment,

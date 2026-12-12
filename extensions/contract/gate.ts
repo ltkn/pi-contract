@@ -16,10 +16,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Config } from "./config.ts";
-import { MAX_COPY_BYTES, changedFiles, copyWorktree, filesAt, linkInstalls, listedFiles, readAt, runShell, worktreeBytes } from "./git.ts";
+import {
+  MAX_COPY_BYTES,
+  changedFiles,
+  copyWorktree,
+  filesAt,
+  hashFileContent,
+  linkInstalls,
+  listedFiles,
+  materialiseSubmodulesAt,
+  readAt,
+  runShell,
+  worktreeBytes,
+} from "./git.ts";
 import { sandboxCommand, shellQuote } from "./sandbox.ts";
 import { detectCommands } from "./stack.ts";
-import { changeDir, doneWhenItems, readContract, resolveRepos, shownRepoPath } from "./state.ts";
+import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -38,8 +50,10 @@ export interface GateResult {
   hygiene: string[];
   weakening: string[];
   failBefore: { test: string; proved: boolean; detail?: string }[];
-  /** Per-repo proof keys (hash of base + test command + test contents) whose fail-before proof was earned. */
+  /** Per-repo proof keys (hash of base + test command + test and runner-config contents) whose fail-before proof was earned. */
   failBeforeProofKeys?: Record<string, string>;
+  /** Hash of the changed files' contents this verdict judged; commit re-checks it so a PASS cannot silently go stale. */
+  treeHash?: string;
 }
 
 export function gatePath(cwd: string, name: string): string {
@@ -70,6 +84,39 @@ export function writeGate(cwd: string, name: string, gate: GateResult): void {
   const tmp = `${gatePath(cwd, name)}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(gate, null, 2)}\n`);
   fs.renameSync(tmp, gatePath(cwd, name));
+}
+
+/** Forget a change's last verdict (a re-freeze starts with none, never a stale PASS). */
+export function removeGate(cwd: string, name: string): void {
+  try {
+    fs.rmSync(gatePath(cwd, name), { force: true });
+  } catch {
+    /* already gone */
+  }
+}
+
+function hashTreeParts(parts: readonly string[]): string {
+  return crypto.createHash("sha256").update([...parts].sort().join("\n")).digest("hex").slice(0, 24);
+}
+
+/**
+ * The tree hash for a change as it stands now, derived exactly as the gate
+ * derives the one in its verdict — changed files against the recorded bases,
+ * contents hashed. Commit compares the two: equal means the PASS still
+ * describes these bytes.
+ */
+export async function computeTreeHash(cwd: string, name: string): Promise<string | undefined> {
+  const change = readChange(cwd, name);
+  if (!change) return undefined;
+  const parts: string[] = [];
+  for (const repo of resolveRepos(cwd, change.repos ?? [])) {
+    const recorded = change.baseShas?.[repo.rel] ?? (repo.rel === "." ? change.baseSha : null);
+    const changed = await changedFiles(repo.root, validSha(recorded));
+    for (const rel of changed) {
+      parts.push(`${shownRepoPath(repo.rel, rel)}\0${await hashFileContent(path.join(repo.root, rel))}`);
+    }
+  }
+  return hashTreeParts(parts);
 }
 
 const TEST_PATH =
@@ -105,18 +152,29 @@ function countMatches(text: string, pattern: RegExp): number {
   return [...text.matchAll(pattern)].length;
 }
 
-const TEST_CASE_PATTERN = /\b(test|it)\s*\(|def\s+test_\w+|@Test\b|#\[test\]|func\s+Test\w+/g;
+/**
+ * Comments carry no cases or assertions: block comments anywhere, and
+ * whole-line `//`/`#` comments (the padding a weakened file hides behind).
+ * Trailing comments stay — a `//` inside a string on a code line (a URL)
+ * must not eat the rest of the line.
+ */
+function stripComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*(?:\/\/|#).*$/gm, "");
+}
 
-/** Test cases declared in one test file's text. Pure. */
+const TEST_CASE_PATTERN =
+  /\b(?:test|it|specify)\s*(?:\.\s*(?:each|only|concurrent)\s*)?\(|\bit\s+(?:"[^"\n]*"|'[^'\n]*')\s+do\b|def\s+test_\w+|@Test\b|#\[test\]|\bfunc\s+Test\w+/g;
+
+/** Test cases declared in one test file's text, comments excluded. Pure. */
 export function countTestCases(text: string): number {
-  return countMatches(text, TEST_CASE_PATTERN);
+  return countMatches(stripComments(text), TEST_CASE_PATTERN);
 }
 
 const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(/g;
 
-/** Assertions declared in one test file's text. Pure. */
+/** Assertions declared in one test file's text, comments excluded. Pure. */
 export function countAssertions(text: string): number {
-  return countMatches(text, ASSERT_PATTERN);
+  return countMatches(stripComments(text), ASSERT_PATTERN);
 }
 
 const LOAD_FAILURE = /cannot find module|module not found|no module named|err_module_not_found|cannot find package|failed to load|importerror|modulenotfounderror/i;
@@ -188,26 +246,144 @@ function repoEnv(root: string): NodeJS.ProcessEnv {
   return { ...process.env, CARGO_TARGET_DIR: targetDir };
 }
 
+const CREDENTIAL_ENV = /(SECRET|TOKEN|PASSWD|PASSWORD|CREDENTIAL|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)/i;
+
+/**
+ * The environment gate commands run with: the host's, minus credential-shaped
+ * variables. Gate commands are project (and builder-edited) scripts running
+ * unattended; a suite that needs a credential should carry a fixture, not
+ * inherit the human's. Everything else passes through untouched.
+ */
+export function gateCommandEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = { ...base };
+  for (const key of Object.keys(env)) {
+    if (CREDENTIAL_ENV.test(key)) delete env[key];
+  }
+  return env;
+}
+
+const CONFIG_MANIFESTS = new Set([
+  "package.json",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "Cargo.toml",
+  "pyproject.toml",
+  "setup.cfg",
+  "pytest.ini",
+  "go.mod",
+  "go.work",
+  "Makefile",
+  "CMakeLists.txt",
+  "meson.build",
+]);
+
+/**
+ * Whether a changed file can decide which tests run: a manifest, a
+ * `*config*` file, or a `.toml`/`.ini` — the files whose contents belong in
+ * the fail-before proof key beside the tests themselves, so excluding a test
+ * through runner configuration cannot ride a cached proof.
+ */
+function isConfigLike(rel: string): boolean {
+  const base = rel.split("/").pop() ?? rel;
+  return CONFIG_MANIFESTS.has(base) || base.includes("config") || /\.(toml|ini)$/.test(base);
+}
+
 interface StateFile {
   baseSha?: string | null;
   baseShas?: Record<string, string | null>;
   repos?: string[];
 }
 
-export async function runGate(
+/** A recorded base revision is only ever a plain hex object id; anything else is a forged state file. */
+function validSha(recorded: string | null | undefined): string | null {
+  return recorded !== null && recorded !== undefined && /^[0-9a-f]{7,40}$/.test(recorded) ? recorded : null;
+}
+
+export interface RunGateOptions {
+  signal?: AbortSignal;
+  reportedTests?: string[];
+  repos?: string[];
+  maxCopyBytes?: number;
+  /** Explicit base instead of the change's recorded one (ad-hoc checks). */
+  baseSha?: string | null;
+  /** Ad-hoc run: write no gate.json and claim no contract proof. */
+  ephemeral?: boolean;
+}
+
+function gateLockPath(cwd: string): string {
+  return path.join(stateRoot(cwd), "gate.lock");
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: unknown }).code === "EPERM";
+  }
+}
+
+/**
+ * Claim the one gate run at a time (whole-file claim, written whole and moved
+ * into place by exclusive create, so no run reads half a claim). A live
+ * holder refuses — two gates formatting the same real tree and racing one
+ * `gate.json` produce a verdict nobody can trust; a dead or unreadable
+ * holder is stale and cleared. Release only ever removes its own claim.
+ */
+export function acquireGateLock(cwd: string, name: string): () => void {
+  const file = gateLockPath(cwd);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const token = crypto.randomBytes(8).toString("hex");
+  const claim = `${JSON.stringify({ pid: process.pid, token, name, at: Date.now() })}\n`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(file, "wx");
+      try {
+        fs.writeFileSync(fd, claim);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          const current = JSON.parse(fs.readFileSync(file, "utf8")) as { token?: string };
+          if (current.token === token) fs.rmSync(file, { force: true });
+        } catch {
+          /* already gone */
+        }
+      };
+    } catch {
+      let holder: { pid?: number; name?: string } | undefined;
+      try {
+        holder = JSON.parse(fs.readFileSync(file, "utf8")) as { pid?: number; name?: string };
+      } catch {
+        holder = undefined;
+      }
+      if (holder && typeof holder.pid === "number" && pidAlive(holder.pid)) {
+        throw new Error(`Contract gate is already running${holder.name ? ` for "${holder.name}"` : ""} (pid ${holder.pid}); wait for it to finish`);
+      }
+      fs.rmSync(file, { force: true });
+    }
+  }
+  throw new Error("Contract gate is already running; wait for it to finish");
+}
+
+export async function runGate(cwd: string, name: string, config: Config, options: RunGateOptions = {}): Promise<GateResult> {
+  const release = acquireGateLock(cwd, name);
+  try {
+    return await runGateInner(cwd, name, config, options);
+  } finally {
+    release();
+  }
+}
+
+async function runGateInner(
   cwd: string,
   name: string,
   config: Config,
-  options: {
-    signal?: AbortSignal;
-    reportedTests?: string[];
-    repos?: string[];
-    maxCopyBytes?: number;
-    /** Explicit base instead of the change's recorded one (ad-hoc checks). */
-    baseSha?: string | null;
-    /** Ad-hoc run: write no gate.json and claim no contract proof. */
-    ephemeral?: boolean;
-  } = {},
+  options: RunGateOptions = {},
 ): Promise<GateResult> {
   let state: StateFile = {};
   if (options.baseSha !== undefined) {
@@ -233,6 +409,7 @@ export async function runGate(
   const weakening: string[] = [];
   const failBefore: GateResult["failBefore"] = [];
   const changedShown: string[] = [];
+  const treeParts: string[] = [];
   const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
   const contractText = readContract(cwd, name);
   const behaviourCount = contractText === undefined ? null : doneWhenItems(contractText).length;
@@ -243,11 +420,37 @@ export async function runGate(
   }
   let totalTestCases = 0;
 
-  // Format in each real tree first, so copies judge (and ship) formatted bytes.
+  // Measure every copy before anything runs: a refused copy settles here, so
+  // format never mutates a tree whose copy is refused (and the listing below
+  // is the one the copy is made from).
+  const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
+  const listedByRepo = new Map<string, { listed: string[]; bytes: number }>();
+  for (const repo of repos) {
+    const listed = await listedFiles(repo.root);
+    listedByRepo.set(repo.rel, { listed, bytes: worktreeBytes(repo.root, listed, copyCap) });
+  }
+
+  // Format in each real tree first, so copies judge (and ship) formatted
+  // bytes — sandboxed like every other gate command and with the credential
+  // scrub, since the format script is project text the builder may have
+  // edited. An ephemeral check formats nothing: it must not mutate the tree
+  // it only came to measure.
   for (const repo of repos) {
     const commands = detectCommands(repo.root, config.commands);
+    if (options.ephemeral) {
+      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "an ephemeral check does not format the tree" });
+      continue;
+    }
+    if ((listedByRepo.get(repo.rel)?.bytes ?? 0) > copyCap) {
+      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
+      continue;
+    }
     if (commands.format) {
-      const r = await runShell(commands.format, repo.root, { timeoutSec, signal });
+      const r = await runShell(sandboxCommand(commands.format, repo.root, [repo.root]), repo.root, {
+        timeoutSec,
+        signal,
+        env: gateCommandEnv(),
+      });
       const ok = r.exitCode === 0;
       checks.push({ check: "format", repo: repo.rel, status: ok ? "passed" : "failed", command: commands.format, ...(ok ? {} : { detail: tail(r.output) }) });
       if (!ok) failures.push(`${label(repo.rel)}format (${commands.format}) failed:\n${tail(r.output)}`);
@@ -260,15 +463,17 @@ export async function runGate(
     const recordedBase = baseFor(repo.rel);
     // The recorded base goes into a shell string below (git archive); anything
     // but a plain hex object id is a forged state file, never executed.
-    const baseSha =
-      recordedBase !== null && /^[0-9a-f]{7,40}$/.test(recordedBase) ? recordedBase : null;
+    const baseSha = validSha(recordedBase);
     if (recordedBase !== null && baseSha === null) {
       failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
     }
     const commands = detectCommands(repo.root, config.commands);
-    const env = repoEnv(repo.root);
+    const env = gateCommandEnv(repoEnv(repo.root));
     const changed = await changedFiles(repo.root, baseSha);
     for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
+    for (const rel of changed) {
+      treeParts.push(`${shownRepoPath(repo.rel, rel)}\0${await hashFileContent(path.join(repo.root, rel))}`);
+    }
 
     const contents: { rel: string; content: string }[] = [];
     for (const rel of changed) {
@@ -326,9 +531,7 @@ export async function runGate(
       }
     }
 
-    const listed = await listedFiles(repo.root);
-    const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
-    const copyBytes = worktreeBytes(repo.root, listed, copyCap);
+    const { listed, bytes: copyBytes } = listedByRepo.get(repo.rel) ?? { listed: [] as string[], bytes: 0 };
     if (copyBytes > copyCap) {
       failures.push(
         `${label(repo.rel)}copy refused: listed worktree is ${copyBytes} bytes (cap ${copyCap}); narrow workspace or .gitignore the bulk`,
@@ -342,7 +545,7 @@ export async function runGate(
 
     const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
     try {
-      copyWorktree(repo.root, copyRoot, listed);
+      await copyWorktree(repo.root, copyRoot, listed);
       const runInCopy = async (check: CheckOutcome["check"], command: string | undefined) => {
         if (!command) {
           checks.push({ check, repo: repo.rel, status: "not configured" });
@@ -364,8 +567,9 @@ export async function runGate(
       }
 
       // Fail-before proof for this repo's new tests. The proof key covers the
-      // base revision, the test command, and every proved file's content, so
-      // an unchanged test set reuses its proof instead of rebuilding the base.
+      // base revision, the test command, every proved file's content, and the
+      // runner configuration's, so an unchanged test set reuses its proof
+      // instead of rebuilding the base.
       const reportedHere = (options.reportedTests ?? [])
         .map((t) => {
           if (repo.rel !== "." && t.startsWith(`${repo.rel}/`)) return t.slice(repo.rel.length + 1);
@@ -387,6 +591,13 @@ export async function runGate(
           hash.update(rel);
           hash.update(readTextFile(repo.root, rel) ?? "");
         }
+        // Runner configuration decides which tests the suite runs at all; a
+        // cached proof must not survive a change to it (excluding the proved
+        // test would otherwise leave a green suite over a vacuous proof).
+        for (const rel of changed.filter(isConfigLike).sort()) {
+          hash.update(`config:${rel}`);
+          hash.update(readTextFile(repo.root, rel) ?? "");
+        }
         const proofKey = hash.digest("hex").slice(0, 24);
         if (previous?.failBeforeProofKeys?.[repo.rel] === proofKey) {
           failBefore.push({ test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "), proved: true, detail: "cached proof: these exact tests failed on the base before" });
@@ -398,10 +609,28 @@ export async function runGate(
             if (extract.exitCode !== 0) {
               failBefore.push({ test: shownRepoPath(repo.rel, toProve[0]), proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
             } else {
+              await materialiseSubmodulesAt(repo.root, baseRoot, baseSha);
               for (const rel of toProve) {
                 const content = readTextFile(repo.root, rel);
                 if (content !== undefined) {
                   const target = path.join(baseRoot, rel);
+                  fs.mkdirSync(path.dirname(target), { recursive: true });
+                  fs.writeFileSync(target, content);
+                }
+              }
+              // The base run uses today's runner configuration, not the
+              // base's: the config decides which tests run at all, and a
+              // proof earned by running the test under yesterday's config
+              // says nothing about today's suite. Deleted configs are
+              // deleted here too.
+              for (const rel of changed.filter(isConfigLike)) {
+                const target = path.join(baseRoot, rel);
+                if (!fs.existsSync(path.join(repo.root, rel))) {
+                  fs.rmSync(target, { force: true });
+                  continue;
+                }
+                const content = readTextFile(repo.root, rel);
+                if (content !== undefined) {
                   fs.mkdirSync(path.dirname(target), { recursive: true });
                   fs.writeFileSync(target, content);
                 }
@@ -481,7 +710,10 @@ export async function runGate(
     weakening,
     failBefore,
     failBeforeProofKeys: proofKeys,
+    treeHash: hashTreeParts(treeParts),
   };
-  if (!options.ephemeral) writeGate(cwd, name, result);
+  // An aborted run is no verdict: it writes nothing a later reader could
+  // mistake for one (the caller still gets the result for its message).
+  if (!options.ephemeral && !signal?.aborted) writeGate(cwd, name, result);
   return result;
 }

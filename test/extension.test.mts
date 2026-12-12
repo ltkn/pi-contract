@@ -10,6 +10,7 @@ import { isPlanningSession } from "../extensions/contract/plan.ts";
 import { writeActive } from "../extensions/contract/state.ts";
 import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { registerBuild } from "../extensions/contract/build.ts";
+import { setNotifySink } from "../extensions/contract/notify.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { createFreshLoader, runTry, tryGuardFactory } from "../extensions/contract/try.ts";
 
@@ -342,6 +343,9 @@ test("/contract:build while planning after a done contract freezes the new plan 
 
 test("the build dispatches only on the freeze this /contract:build asked for, not a stale frozen spec", async () => {
   const { dir } = repoWithDoneContract();
+  // The done contract is closed (as /contract:commit leaves it): only then
+  // may a new plan freeze — over a done contract ct_spec now refuses.
+  fs.rmSync(path.join(dir, ".pi/contract/active.json"));
   const { pi, commands, tools, handlers, sent } = fakePi();
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
@@ -491,10 +495,42 @@ test("ct_done passes the gate and closes the build as done", async () => {
   const { pi, tools } = fakePi();
   contract(pi);
   const done = tools.get("ct_done") as unknown as { execute: ToolExecute };
-  const result = await done.execute("1", { tests: ["test/add.test.mjs"] }, undefined, undefined, builderCtx(dir, builderFile));
+  const pings: string[] = [];
+  setNotifySink((t, b) => pings.push(`${t}|${b}`));
+  let result: Awaited<ReturnType<ToolExecute>>;
+  try {
+    result = await done.execute("1", { tests: ["test/add.test.mjs"] }, undefined, undefined, builderCtx(dir, builderFile));
+  } finally {
+    setNotifySink(undefined);
+  }
   assert.match(result.content[0].text, /CONTRACT PASS/);
+  assert.ok(pings.some((p) => p.startsWith("Contract PASS|b-change")), pings.join("\n"));
   const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { phase: string };
   assert.equal(active.phase, "done");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_done aborted mid-gate records nothing — no verdict, no attempts spent", async () => {
+  const { dir, builderFile } = builderRepo({ sleepSec: 2 });
+  const chDir = path.join(dir, ".pi/contract/changes/b-change");
+  const statePath = path.join(chDir, "state.json");
+  const before = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(statePath, JSON.stringify({ ...before, attempts: 2, tests: ["previous.test.mjs"], assumptions: ["kept"] }));
+  const { pi, tools } = fakePi();
+  contract(pi);
+  const done = tools.get("ct_done") as unknown as { execute: ToolExecute };
+  const ac = new AbortController();
+  const running = done.execute("1", { tests: ["test/add.test.mjs"], assumptions: ["new"] }, ac.signal, undefined, builderCtx(dir, builderFile));
+  setTimeout(() => ac.abort(), 500);
+  const result = await running;
+  assert.match(result.content[0].text, /aborted; nothing was recorded/);
+  const after = JSON.parse(fs.readFileSync(statePath, "utf8")) as { attempts: number; tests: string[]; assumptions: string[] };
+  assert.equal(after.attempts, 2);
+  assert.deepEqual(after.tests, ["previous.test.mjs"]);
+  assert.deepEqual(after.assumptions, ["kept"]);
+  assert.equal(fs.existsSync(path.join(chDir, "gate.json")), false, "an aborted gate persists no verdict");
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { phase: string };
+  assert.equal(active.phase, "building");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -646,6 +682,127 @@ test("/contract:check PASS moves a paused contract to done", async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("/contract:check asks before gating a build owned by another session; the owner never asks", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const check = (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const asked: string[] = [];
+  const stranger = builderCtx(dir, path.join(dir, "stranger.jsonl"));
+  (stranger.ui as { select: (m: string, c: string[]) => Promise<string> }).select = async (m) => {
+    asked.push(m);
+    return "Leave it running";
+  };
+  await check("", stranger);
+  assert.ok(asked.some((m) => m.includes("building in another session")), asked.join("\n"));
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/changes/b-change/gate.json")), false, "declining must not gate the live build");
+
+  const notes: string[] = [];
+  const owner = builderCtx(dir, builderFile);
+  (owner.ui as { select: (m: string, c: string[]) => Promise<string> }).select = async () => {
+    asked.push("owner-asked");
+    return "Leave it running";
+  };
+  (owner.ui as { notify: (t: string) => void }).notify = (t) => notes.push(t);
+  await check("", owner);
+  assert.ok(!asked.includes("owner-asked"), "the owning session gates without asking");
+  assert.ok(notes.some((n) => n.includes("Contract gate PASS")), notes.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:check FAIL on a done contract drops it back to paused", async () => {
+  const { dir, builderFile } = builderRepo();
+  // Break the build again after its pass: the tree no longer matches the verdict.
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "done" }));
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = builderCtx(dir, builderFile);
+  (ctx.ui as { notify: (t: string) => void }).notify = (t) => notes.push(t);
+  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(notes.some((n) => n.includes("Contract gate FAIL")), notes.join("\n"));
+  assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "paused");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_spec refuses to freeze over a paused or done contract until it is closed", async () => {
+  const { dir } = repoWithDoneContract(); // phase: done
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
+  const result = await spec.execute(
+    "1",
+    { name: "next-change", title: "Next", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(result.content[0].text, /is done and has not been committed or abandoned/);
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { name: string; phase: string };
+  assert.equal(active.name, "old-change");
+  assert.equal(active.phase, "done");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("one session owns planning: takeover is the human's choice, and the displaced planner cannot freeze", async () => {
+  const { dir } = repoWithDoneContract();
+  fs.rmSync(path.join(dir, ".pi/contract/active.json")); // closed: isolate the owner rule
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctxA = lifecycleCtx(dir, path.join(dir, "a.jsonl"), counters);
+  const ctxB = lifecycleCtx(dir, path.join(dir, "b.jsonl"), counters);
+  const plan = (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  await plan("", ctxA);
+  assert.equal(isPlanningSession(ctxA as never), true);
+
+  (ctxB.ui as { select: (m: string, c: string[]) => Promise<string> }).select = async () => "Leave it to that session";
+  await plan("", ctxB);
+  assert.equal(isPlanningSession(ctxB as never), false, "declining leaves planning off here");
+
+  (ctxB.ui as { select: (m: string, c: string[]) => Promise<string> }).select = async () => "Take over planning here";
+  await plan("", ctxB);
+  assert.equal(isPlanningSession(ctxB as never), true);
+
+  const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
+  const params = { name: "owned-change", title: "Owned", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n" };
+  const fromA = await spec.execute("1", params, undefined, undefined, ctxA);
+  assert.match(fromA.content[0].text, /owns planning/);
+  const fromB = await spec.execute("2", params, undefined, undefined, ctxB);
+  assert.match(fromB.content[0].text, /frozen/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_spec refuses when the tree cannot be snapshotted, and freezes nothing", async () => {
+  const { dir } = repoWithDoneContract();
+  fs.rmSync(path.join(dir, ".pi/contract/active.json"));
+  fs.rmSync(path.join(dir, ".git/index"));
+  fs.mkdirSync(path.join(dir, ".git/index")); // git status now fails
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
+  const result = await spec.execute(
+    "1",
+    { name: "snap-change", title: "Snap", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(result.content[0].text, /Nothing was frozen/);
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false);
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/changes/snap-change/state.json")), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("/contract:commit shows the last gate verdict and needs an explicit commit-anyway on red", async () => {
   const { dir } = repoWithDoneContract();
   fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
@@ -676,6 +833,183 @@ test("/contract:commit shows the last gate verdict and needs an explicit commit-
   assert.equal(shown[0]?.choices[0], "Commit anyway");
   assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim(), headBefore, "declining commits nothing");
   assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:commit binds the PASS to its tree, and the editor list is the whole list", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const done = tools.get("ct_done") as unknown as { execute: ToolExecute };
+  const passed = await done.execute("1", { tests: ["test/add.test.mjs"] }, undefined, undefined, builderCtx(dir, builderFile));
+  assert.match(passed.content[0].text, /CONTRACT PASS/);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+
+  // Edit after the PASS: the verdict no longer describes this tree.
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b + 1;\n");
+  const selects: { message: string; choices: string[] }[] = [];
+  const prefills: string[] = [];
+  const commit = (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (message: string, choices: string[]) => {
+        selects.push({ message, choices });
+        return "Not yet";
+      },
+      editor: async (_title: string, prefill?: string) => {
+        prefills.push(prefill ?? "");
+        return prefill;
+      },
+    },
+    model: undefined,
+  };
+  await commit("", ctx);
+  assert.match(selects[0]?.message ?? "", /tree has changed since/);
+  assert.equal(selects[0]?.choices[0], "Commit anyway");
+  assert.equal(prefills.length, 0, "declining the anyway-ask must not open the editor");
+
+  // Undo the post-PASS edit: bound again, the editor alone confirms — and
+  // what it returns is exactly what commits (subject editable, files
+  // removable, unoffered lines ignored).
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  selects.length = 0;
+  const ctx2 = {
+    ...ctx,
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (message: string, choices: string[]) => {
+        selects.push({ message, choices });
+        return choices[0];
+      },
+      editor: async (_title: string, prefill?: string) => {
+        prefills.push(prefill ?? "");
+        return "My edited subject\n\nsrc/app.mjs\nbogus/never-offered.txt\n";
+      },
+    },
+  };
+  await commit("", ctx2);
+  assert.equal(selects.length, 0, "a bound PASS needs no anyway-ask");
+  assert.ok(prefills.some((p) => p.includes("test/add.test.mjs")), "the editor shows the full list, not the first 20");
+  const committed = git("show", "--name-only", "--pretty=format:", "HEAD");
+  assert.ok(committed.includes("src/app.mjs"), committed);
+  assert.ok(!committed.includes("test/add.test.mjs"), "a line removed in the editor stays uncommitted");
+  assert.equal(git("log", "-1", "--pretty=%s").trim(), "My edited subject");
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:commit on a done contract with nothing left offers to close it", async () => {
+  const { dir } = repoWithDoneContract();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "hand commit"); // everything already committed by hand
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const asked: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (message: string) => {
+        asked.push(message);
+        return "Close the contract";
+      },
+    },
+    model: undefined,
+  };
+  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(asked.some((m) => m.includes("already committed")), asked.join("\n"));
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false, "closing clears the active contract instead of trapping it");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:commit warns that the files are mid-work while the build is still running", async () => {
+  const { dir } = repoWithDoneContract();
+  fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "building", builderSession: "/elsewhere/builder.jsonl" }));
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const shown: { message: string; choices: string[] }[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (message: string, choices: string[]) => {
+        shown.push({ message, choices });
+        return "Not yet";
+      },
+    },
+    model: undefined,
+  };
+  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.match(shown[0]?.message ?? "", /still running in another session/);
+  assert.equal(shown[0]?.choices[0], "Commit anyway");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a freeze clears the previous incarnation's gate verdict under the same name", async () => {
+  const { dir } = repoWithDoneContract();
+  fs.rmSync(path.join(dir, ".pi/contract/active.json"));
+  const chDir = path.join(dir, ".pi/contract/changes/fresh-change");
+  fs.mkdirSync(chDir, { recursive: true });
+  fs.writeFileSync(path.join(chDir, "gate.json"), JSON.stringify({ at: 1, ok: true, checks: [], failures: [], changedFiles: [], hygiene: [], weakening: [], failBefore: [] }));
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const spec = tools.get("ct_spec") as unknown as { execute: ToolExecute };
+  const result = await spec.execute(
+    "1",
+    { name: "fresh-change", title: "Fresh", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(result.content[0].text, /frozen/);
+  assert.equal(fs.existsSync(path.join(chDir, "gate.json")), false, "the old PASS must not be read as this contract's verdict");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:status reports the last gate and attempts, not just the phase", async () => {
+  const { dir } = repoWithDoneContract();
+  const chDir = path.join(dir, ".pi/contract/changes/old-change");
+  const state = JSON.parse(fs.readFileSync(path.join(chDir, "state.json"), "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(path.join(chDir, "state.json"), JSON.stringify({ ...state, attempts: 2, tests: ["test/a.test.mjs"] }));
+  fs.writeFileSync(
+    path.join(chDir, "gate.json"),
+    JSON.stringify({ at: Date.now(), ok: true, checks: [], failures: [], changedFiles: ["a.txt", "b.txt"], hygiene: [], weakening: [], failBefore: [] }),
+  );
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: { notify: (t: string) => notes.push(t), select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+  };
+  await (commands.get("contract:status") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const text = notes.join("\n");
+  assert.match(text, /last gate PASS/);
+  assert.match(text, /attempts 2/);
+  assert.match(text, /2 changed file\(s\)/);
+  assert.match(text, /next:.*\/contract:commit/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -34,12 +34,28 @@ export function configPath(cwd: string): string {
 
 export function readConfig(cwd: string): { config: Config; notes: string[] } {
   const notes: string[] = [];
-  let raw: Record<string, unknown> = {};
+  let text: string;
   try {
-    raw = JSON.parse(fs.readFileSync(configPath(cwd), "utf8")) as Record<string, unknown>;
-  } catch {
+    text = fs.readFileSync(configPath(cwd), "utf8");
+  } catch (err) {
+    // No config file at all is the normal case; an unreadable one is named.
+    if ((err as { code?: unknown }).code !== "ENOENT") {
+      notes.push(`config could not be read (${err instanceof Error ? err.message : String(err)}); using defaults`);
+    }
     return { config: { ...DEFAULT_CONFIG }, notes };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    notes.push(`config.json is not valid JSON (${err instanceof Error ? err.message : String(err)}); using defaults`);
+    return { config: { ...DEFAULT_CONFIG }, notes };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    notes.push(`config.json must contain a JSON object; using defaults`);
+    return { config: { ...DEFAULT_CONFIG }, notes };
+  }
+  const raw = parsed as Record<string, unknown>;
   const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "workspace", "commands", "extra"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);
@@ -71,10 +87,16 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   }
   const extra: Config["extra"] = {};
   if (raw.extra && typeof raw.extra === "object" && !Array.isArray(raw.extra)) {
+    for (const key of Object.keys(raw.extra as Record<string, unknown>)) {
+      if (key !== "plan" && key !== "build") notes.push(`config extra key "${key}" is not known (plan, build)`);
+    }
     for (const key of ["plan", "build"] as const) {
       const value = (raw.extra as Record<string, unknown>)[key];
       if (typeof value === "string" && value.trim()) extra[key] = value.trim().slice(0, 4_000);
+      else if (value !== undefined) notes.push(`config extra.${key} must be a string`);
     }
+  } else if (raw.extra !== undefined) {
+    notes.push(`config "extra" must be an object`);
   }
   const workspace: string[] = [];
   if (Array.isArray(raw.workspace)) {

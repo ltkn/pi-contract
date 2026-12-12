@@ -190,11 +190,17 @@ function gitEnv(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<st
  * (built through a temporary index, working tree and real index untouched),
  * so pre-existing changes are part of the base — never counted as the
  * contract's changes or swept into its commit. The dirty paths are returned
- * so the freeze can name them.
+ * so the freeze can name them. Any failure to read or snapshot the tree
+ * throws: there is no safe fallback base.
  */
 export async function freezeBase(cwd: string): Promise<{ sha: string | null; dirtyFiles: string[] }> {
   const head = await headSha(cwd);
-  const { stdout } = await git(cwd, ["status", "--porcelain", "-z"], { allowFail: true });
+  const status = await git(cwd, ["status", "--porcelain", "-z"], { allowFail: true });
+  // A status that could not run is not a clean tree: falling back to HEAD
+  // would silently count the human's uncommitted work as this contract's
+  // changes. Failure is the caller's to refuse on, never a base to freeze at.
+  if (status.exitCode !== 0) throw new Error(`git status failed in ${cwd}`);
+  const { stdout } = status;
   const dirtyFiles: string[] = [];
   const tokens = stdout.split("\0");
   for (let i = 0; i < tokens.length; i++) {
@@ -226,9 +232,8 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
     await gitEnv(cwd, ["add", "-A"], env);
     const tree = (await gitEnv(cwd, ["write-tree"], env)).trim();
     const commit = (await gitEnv(cwd, ["commit-tree", tree, "-m", "Contract base snapshot at freeze"], env)).trim();
-    return { sha: /^[0-9a-f]{40}$/.test(commit) ? commit : head, dirtyFiles };
-  } catch {
-    return { sha: head, dirtyFiles };
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error(`snapshot commit in ${cwd} produced no revision`);
+    return { sha: commit, dirtyFiles };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -301,13 +306,40 @@ export function hasProtectedSegment(repoRelPath: string): boolean {
 /** Refuse copies past this size: a gate or scratch copy of gigabytes helps nobody. */
 export const MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024;
 
-/** Total bytes of `files` under `root`, stopping early past `cap`. */
+/**
+ * Total bytes of `files` under `root`, stopping early past `cap`. A submodule
+ * entry (a directory with its own `.git`) counts its working files — the
+ * copy carries them, so the cap must too; a symlink's target is counted at
+ * its real path, never twice. Git metadata never counts.
+ */
 export function worktreeBytes(root: string, files: readonly string[], cap: number = MAX_COPY_BYTES): number {
   let total = 0;
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (total > cap) return;
+      if (entry.name === ".git") continue;
+      const at = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(at);
+      else if (entry.isFile()) {
+        try {
+          total += fs.statSync(at).size;
+        } catch {
+          /* vanished mid-walk */
+        }
+      }
+    }
+  };
   for (const rel of files) {
     try {
-      const stat = fs.statSync(path.join(root, rel));
+      const stat = fs.lstatSync(path.join(root, rel));
       if (stat.isFile()) total += stat.size;
+      else if (stat.isDirectory()) walk(path.join(root, rel));
     } catch {
       /* vanished: counts as nothing */
     }
@@ -359,10 +391,14 @@ export function linkInstalls(src: string, dest: string): void {
 
 /**
  * Copy the listed worktree files from `src` to `dest`, with installs linked
- * rather than copied. Ignored build output stays behind; a link inside the
- * tree is followed only when its target is a file under `src`.
+ * rather than copied. Ignored build output stays behind. A link inside the
+ * tree is followed only when its target is under `src`: a file link becomes
+ * a regular copy, a directory link is recreated pointing at the copied
+ * target. A submodule entry is copied as its own working files (no git
+ * metadata), recursively a few levels deep — `listedFiles` names the
+ * gitlink, never its contents.
  */
-export function copyWorktree(src: string, dest: string, files: readonly string[]): void {
+export async function copyWorktree(src: string, dest: string, files: readonly string[], depth = 0): Promise<void> {
   fs.mkdirSync(dest, { recursive: true });
   const root = fs.realpathSync(src);
   for (const rel of files) {
@@ -373,18 +409,100 @@ export function copyWorktree(src: string, dest: string, files: readonly string[]
       if (stat.isSymbolicLink()) {
         const target = fs.realpathSync(from);
         if (!target.startsWith(`${root}${path.sep}`)) continue;
-        if (!fs.statSync(target).isFile()) continue;
-        const realRel = path.relative(root, target);
+        const targetStat = fs.statSync(target);
         fs.mkdirSync(path.dirname(to), { recursive: true });
-        fs.copyFileSync(target, to);
-        void realRel;
-      } else if (stat.isFile()) {
+        if (targetStat.isFile()) {
+          fs.copyFileSync(target, to);
+        } else if (targetStat.isDirectory()) {
+          fs.symlinkSync(path.join(dest, path.relative(root, target)), to, "dir");
+        }
+        continue;
+      }
+      if (stat.isFile()) {
         fs.mkdirSync(path.dirname(to), { recursive: true });
         fs.copyFileSync(from, to);
+        continue;
+      }
+      if (stat.isDirectory() && depth < 3 && fs.existsSync(path.join(from, ".git"))) {
+        await copyWorktree(from, to, await listedFiles(from), depth + 1);
       }
     } catch {
       /* vanished between listing and copying: the copy is a snapshot, not a lock */
     }
   }
   linkInstalls(src, dest);
+}
+
+/**
+ * POSIX single-quoting: the value reaches the next shell literally, with no
+ * expansion of `$(…)`, backticks, or `$VAR` by the outer shell. (Double
+ * quotes would let the outer, unsandboxed shell expand substitutions
+ * before `sandbox-exec`/`bwrap` starts — the sandbox escape this prevents.)
+ */
+export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * Content hash of one path, for binding a gate verdict to the tree it judged:
+ * a file hashes its bytes (streamed); a directory — a submodule gitlink in
+ * the changed list — hashes its HEAD plus the content of whatever `git
+ * status` reports dirty inside it, so submodule edits move the hash without
+ * hashing the whole checkout. Absent is its own value. Deterministic: the
+ * same tree always hashes the same way.
+ */
+export async function hashFileContent(file: string): Promise<string> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(file);
+  } catch {
+    return "<absent>";
+  }
+  if (stat.isDirectory()) {
+    const head = (await git(file, ["rev-parse", "HEAD"], { allowFail: true })).stdout.trim();
+    const status = (await git(file, ["status", "--porcelain", "-z"], { allowFail: true })).stdout;
+    const dirty: string[] = [];
+    const tokens = status.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!/^[ MARCU?!]{2} /.test(token)) continue;
+      if (/[RC]/.test(token.slice(0, 2))) i++;
+      if (token.slice(3)) dirty.push(token.slice(3));
+    }
+    const parts: string[] = [`head:${head}`];
+    for (const rel of dirty.sort()) parts.push(`${rel}\0${await hashFileContent(path.join(file, rel))}`);
+    return createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 32);
+  }
+  if (!stat.isFile()) return "<present>";
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const stream = fs.createReadStream(file);
+    stream.on("data", (chunk: Buffer) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", resolve);
+  });
+  return hash.digest("hex").slice(0, 32);
+}
+
+/**
+ * Fill the submodule directories of an extracted base tree with the content
+ * at the commits the base records (`git archive` leaves gitlinks empty).
+ * The recorded commit is read from the superproject's tree at `sha`; content
+ * comes from the live submodule's object store, so uncommitted edits in the
+ * working submodule never leak into the base. Nested submodules included.
+ */
+export async function materialiseSubmodulesAt(superRoot: string, destRoot: string, sha: string, depth = 0): Promise<void> {
+  if (depth > 3) return;
+  const { stdout } = await git(superRoot, ["ls-tree", "-z", sha], { allowFail: true });
+  for (const entry of stdout.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const meta = entry.slice(0, tab).split(" ");
+    if (meta[0] !== "160000" || meta[1] !== "commit" || !/^[0-9a-f]{1,64}$/.test(meta[2] ?? "")) continue;
+    const rel = entry.slice(tab + 1);
+    const recorded = meta[2];
+    const live = path.join(superRoot, rel);
+    if (!fs.existsSync(path.join(live, ".git"))) continue;
+    const dest = path.join(destRoot, rel);
+    fs.mkdirSync(dest, { recursive: true });
+    const r = await runShell(`git -C ${shellQuote(live)} archive ${shellQuote(recorded)} | tar -x -C ${shellQuote(dest)}`, superRoot, { timeoutSec: 120 });
+    if (r.exitCode === 0) await materialiseSubmodulesAt(live, dest, recorded, depth + 1);
+  }
 }

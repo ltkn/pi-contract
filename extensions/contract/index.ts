@@ -24,8 +24,9 @@ import { registerBuild, forgetBuildSession } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { readConfig } from "./config.ts";
 import { forgetPlanningSession, isPlanningSession, registerPlan, sessionKey } from "./plan.ts";
+import { readGate } from "./gate.ts";
 import { registerTry } from "./research.ts";
-import { readActive } from "./state.ts";
+import { readActive, readChange } from "./state.ts";
 
 /**
  * The one next-step derivation: the footer line and `/contract:status` both
@@ -129,10 +130,16 @@ export default function contract(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
       const next = nextStepFor(active, roleOf(ctx, active));
-      ctx.ui.notify(
-        active ? `contract · ${active.name} · ${active.phase} — next: ${next.status}` : `Contract: no active contract. ${next.status}`,
-        "info",
-      );
+      if (!active) {
+        ctx.ui.notify(`Contract: no active contract. ${next.status}`, "info");
+        return;
+      }
+      const bits = [`contract · ${active.name} · ${active.phase}`];
+      const gate = readGate(ctx.cwd, active.name);
+      if (gate) bits.push(`last gate ${gate.ok ? "PASS" : "FAIL"} (${new Date(gate.at).toLocaleString()})`, `${gate.changedFiles.length} changed file(s)`);
+      const change = readChange(ctx.cwd, active.name);
+      if (change) bits.push(`attempts ${change.attempts}`, `${change.tests.length} reported test file(s)`);
+      ctx.ui.notify(`${bits.join(" · ")} — next: ${next.status}`, "info");
     },
   });
 

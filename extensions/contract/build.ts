@@ -12,6 +12,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { readConfig } from "./config.ts";
 import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { gateSummary, runGate } from "./gate.ts";
+import { notifyDesktop } from "./notify.ts";
 import { sessionKey } from "./plan.ts";
 import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
@@ -141,7 +142,24 @@ export function registerBuild(pi: ExtensionAPI): void {
       }
 
       const { config } = readConfig(ctx.cwd);
-      const gate = await runGate(ctx.cwd, active.name, config, { signal, reportedTests: tests });
+      let gate: Awaited<ReturnType<typeof runGate>>;
+      try {
+        gate = await runGate(ctx.cwd, active.name, config, { signal, reportedTests: tests });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: `The gate did not run: ${err instanceof Error ? err.message : String(err)}. Nothing was recorded; call ct_done again once it has finished.` }],
+          details: { ok: false },
+        };
+      }
+      // An aborted gate (the human pressed Esc) is no verdict at all: record
+      // nothing — no attempts spent, no tests or assumptions overwritten, no
+      // verdict persisted for the commit step to misread.
+      if (signal?.aborted) {
+        return {
+          content: [{ type: "text", text: "The gate was aborted; nothing was recorded from it. Call ct_done again when you're ready — Contract will gate the tree as it then stands." }],
+          details: { ok: false, aborted: true },
+        };
+      }
       // The gate can run a long time; re-prove ownership against the state as
       // it is now, and account from the change as it is now. A build that
       // moved while its gate ran writes nothing back over its successor.
@@ -179,6 +197,7 @@ export function registerBuild(pi: ExtensionAPI): void {
 
       if (gate.ok) {
         writeActive(ctx.cwd, { ...currentActive, phase: "done" });
+        notifyDesktop("Contract PASS", `${active.name} — gate green, ready to commit.`);
         const report = [
           `CONTRACT PASS — gate green.`,
           ``,
@@ -194,6 +213,7 @@ export function registerBuild(pi: ExtensionAPI): void {
 
       if (attempts >= config.maxAttempts) {
         writeActive(ctx.cwd, { ...currentActive, phase: "paused" });
+        notifyDesktop("Contract paused", `${active.name} needs you — the gate stopped getting less red.`);
         return {
           content: [
             {
@@ -221,21 +241,50 @@ export function registerBuild(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
       const { config } = readConfig(ctx.cwd);
+      const notifyGateError = (err: unknown) =>
+        ctx.ui.notify(`Contract: the gate did not run (${err instanceof Error ? err.message : String(err)}).`, "error");
       if (!active) {
         ctx.ui.notify("Contract: no active contract — gating the tree against HEAD (no contract proof).", "info");
-        const gate = await runGate(ctx.cwd, "adhoc-check", config, { baseSha: await headSha(ctx.cwd), ephemeral: true });
-        ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
+        try {
+          const gate = await runGate(ctx.cwd, "adhoc-check", config, { baseSha: await headSha(ctx.cwd), ephemeral: true });
+          ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
+        } catch (err) {
+          notifyGateError(err);
+        }
         return;
+      }
+      // Gating a live build from a session that does not own it races the
+      // builder: format rewrites the tree it is editing. The owner checks
+      // freely; anyone else is asked first (or refused without a UI).
+      if (active.phase === "building" && active.builderSession && active.builderSession !== sessionKey(ctx)) {
+        if (!ctx.hasUI) {
+          ctx.ui.notify(`Contract: "${active.name}" is building in another session; refusing to gate its tree from here without anyone to ask.`, "warning");
+          return;
+        }
+        const choice = await ctx.ui.select(
+          `Contract "${active.name}" is building in another session. Run the gate here anyway? It formats the real tree the builder is editing; the builder's own ct_done gate still runs afterwards.`,
+          ["Gate it anyway", "Leave it running"],
+        );
+        if (choice !== "Gate it anyway") return;
       }
       const change = readChange(ctx.cwd, active.name);
       ctx.ui.notify("Contract: gate running…", "info");
-      const gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [] });
-      // A passed check is a verdict: move the phase, so the footer and the
-      // commit step agree with it. Re-read first — ownership may have moved
-      // while the gate ran, and the fresh record is the one to advance.
-      if (gate.ok) {
-        const now = readActive(ctx.cwd);
-        if (now?.name === active.name && now.phase !== "done") writeActive(ctx.cwd, { ...now, phase: "done" });
+      let gate: Awaited<ReturnType<typeof runGate>>;
+      try {
+        gate = await runGate(ctx.cwd, active.name, config, { reportedTests: change?.tests ?? [] });
+      } catch (err) {
+        notifyGateError(err);
+        return;
+      }
+      // A check is a verdict either way: move the phase so the footer and
+      // the commit step agree with it — pass advances to done, a fail on a
+      // done contract drops it back to paused (the built tree no longer
+      // matches the verdict that closed it). Re-read first — ownership may
+      // have moved while the gate ran, and the fresh record is the one to move.
+      const now = readActive(ctx.cwd);
+      if (now?.name === active.name) {
+        if (gate.ok && now.phase !== "done") writeActive(ctx.cwd, { ...now, phase: "done" });
+        else if (!gate.ok && now.phase === "done") writeActive(ctx.cwd, { ...now, phase: "paused" });
       }
       ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
     },

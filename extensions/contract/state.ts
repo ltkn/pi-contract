@@ -102,6 +102,41 @@ export function readActive(cwd: string): Active | undefined {
   return active;
 }
 
+/**
+ * Which session owns planning in this project, recorded when `/contract:plan`
+ * turns planning on and cleared when it turns off. One active contract means
+ * one planning conversation may freeze it: a second session taking over is
+ * the human's explicit choice, never a silent overwrite of the first's
+ * snapshot bases.
+ */
+export interface PlanningOwner {
+  session: string;
+  startedAt: number;
+}
+
+function planningOwnerPath(cwd: string): string {
+  return path.join(stateRoot(cwd), "planning.json");
+}
+
+export function readPlanningOwner(cwd: string): PlanningOwner | undefined {
+  const owner = readJson<PlanningOwner>(planningOwnerPath(cwd));
+  return owner && typeof owner.session === "string" && typeof owner.startedAt === "number" ? owner : undefined;
+}
+
+export function writePlanningOwner(cwd: string, owner: PlanningOwner): void {
+  writeJson(planningOwnerPath(cwd), owner);
+}
+
+/** Clear the planning owner, but only if it is still this session's claim. */
+export function clearPlanningOwner(cwd: string, session: string): void {
+  if (readPlanningOwner(cwd)?.session !== session) return;
+  try {
+    fs.rmSync(planningOwnerPath(cwd), { force: true });
+  } catch {
+    /* already gone */
+  }
+}
+
 export function writeActive(cwd: string, active: Active | undefined): void {
   const file = path.join(stateRoot(cwd), "active.json");
   if (!active) {
@@ -141,8 +176,11 @@ export function writeContract(cwd: string, name: string, markdown: string): void
   fs.renameSync(tmp, path.join(dir, "contract.md"));
 }
 
-/** One-line-per-behaviour checklist entries from a contract's `## Done when` section. */
-export function doneWhenItems(contract: string): string[] {
+/** The most Done-when behaviours a contract may carry; past the caps the builder prompt and gate would silently drop lines, so freeze refuses instead. */
+export const DONE_WHEN_MAX_ITEMS = 30;
+export const DONE_WHEN_MAX_CHARS = 300;
+
+function parseDoneWhen(contract: string): string[] {
   const lines = contract.split("\n");
   const start = lines.findIndex((line) => /^## Done when\s*$/.test(line));
   if (start < 0) return [];
@@ -150,7 +188,25 @@ export function doneWhenItems(contract: string): string[] {
   for (const line of lines.slice(start + 1)) {
     if (/^##\s/.test(line)) break;
     const item = line.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").trim();
-    if (item.length > 0 && item.length <= 300) items.push(item);
+    if (item.length > 0) items.push(item);
   }
-  return items.slice(0, 30);
+  return items;
+}
+
+/** One-line-per-behaviour checklist entries from a contract's `## Done when` section, capped for prompts and the gate floor. */
+export function doneWhenItems(contract: string): string[] {
+  return parseDoneWhen(contract)
+    .filter((item) => item.length <= DONE_WHEN_MAX_CHARS)
+    .slice(0, DONE_WHEN_MAX_ITEMS);
+}
+
+/** Why a contract's Done-when list would be silently truncated, or undefined when it fits whole. */
+export function doneWhenOverflow(contract: string): string | undefined {
+  const items = parseDoneWhen(contract);
+  const overLong = items.filter((item) => item.length > DONE_WHEN_MAX_CHARS).length;
+  if (items.length <= DONE_WHEN_MAX_ITEMS && overLong === 0) return undefined;
+  const parts: string[] = [];
+  if (items.length > DONE_WHEN_MAX_ITEMS) parts.push(`${items.length} Done-when lines (at most ${DONE_WHEN_MAX_ITEMS} are tracked)`);
+  if (overLong > 0) parts.push(`${overLong} line(s) over ${DONE_WHEN_MAX_CHARS} characters`);
+  return `That contract has ${parts.join(" and ")}, and anything past the caps would silently never reach the builder or the gate. Merge behaviours into at most ${DONE_WHEN_MAX_ITEMS} lines of at most ${DONE_WHEN_MAX_CHARS} characters each, then freeze again.`;
 }

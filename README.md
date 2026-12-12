@@ -14,7 +14,9 @@ parts that actually buy quality and drops the ceremony:
    evidence, recommend the cleanest design, keep a living ledger) joins every
    turn, file writes are refused, and experiments go to `ct_try` — a scratch
    copy where code can run without touching the project. Nothing is built yet,
-   so a better idea costs least now.
+   so a better idea costs least now. One session owns planning at a time —
+   a second session takes over only when you say so, and only the owner can
+   freeze.
 2. **Freeze the spec.** When you're happy you type `/contract:build` — only
    that ends planning. The planner records the contract (`contract.md`):
    Goal, Decisions, Out of scope, a **Done when** checklist (one observable
@@ -53,7 +55,7 @@ Add `.pi/` to your `.gitignore`; Contract keeps its state in `.pi/contract/`.
 | `/contract:plan [what]` | planning mode in this conversation (files stay untouched); `/contract:plan off` leaves it |
 | `/contract:build [--here] [direction]` | freeze the contract and build it in a fresh session (`--here`: this session); on a paused build, one more pass with your direction |
 | `/contract:check` | run the gate now on the active change (a pass marks it done) |
-| `/contract:commit` | commit the contract's files after you confirm (the last gate verdict is shown) |
+| `/contract:commit` | commit the contract's files: full list in an editor (remove lines to leave files out), last gate verdict shown and bound to the tree it judged |
 | `/contract:abandon` | stop tracking the active contract; its files stay as they are |
 | `/contract:status` | where the active contract stands |
 
@@ -115,8 +117,16 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
 - **No spec revision flow.** To change a frozen contract before it builds,
   keep planning and type `/contract:build` again: the planner re-freezes the
   plan as it stands (`contract.md` overwritten, bases re-snapshotted) and
-  exactly that generation builds. Once committed, a contract is closed —
-  plan the next change fresh.
+  exactly that generation builds. Once a contract is paused or done it must
+  be committed or abandoned before another freeze — freezing over it would
+  strand its files. Once committed, a contract is closed — plan the next
+  change fresh.
+- **Submodule contents are judged; submodule commits are yours.**
+  Gate/`ct_try` copies carry submodule working files (and the fail-before
+  base materialises them at the recorded commit), so builds see them. But
+  Contract commits in the superproject record only the gitlink: commit
+  inside the submodule first if the builder's changes there should ship
+  (the builder's own `.git` writes are refused, by design).
 
 ## Development
 

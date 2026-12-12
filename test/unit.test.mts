@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { DEFAULT_CONFIG, readConfig } from "../extensions/contract/config.ts";
-import { runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
+import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
+import { acquireGateLock, computeTreeHash, countAssertions, countTestCases, gateCommandEnv, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
-import { changedFiles, freezeBase, landingPath, readAt, runShell } from "../extensions/contract/git.ts";
+import { changedFiles, copyWorktree, freezeBase, landingPath, listedFiles, materialiseSubmodulesAt, readAt, runShell, worktreeBytes } from "../extensions/contract/git.ts";
+import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
-import { changeDir, doneWhenItems, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
+import { changeDir, doneWhenItems, doneWhenOverflow, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
 
 function tempRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-test-"));
@@ -144,6 +145,33 @@ test("weakeningIssue catches fewer cases or assertions", () => {
   assert.equal(weakeningIssue("x.test.mjs", base, `${base}test('b', () => { expect(3).toBe(3); });\n`), undefined);
 });
 
+test("counting sees real cases in every framework form, and none hiding in comments", () => {
+  assert.equal(countTestCases("test.each([[1]])('adds', (n) => {});"), 1);
+  assert.equal(countTestCases("it.only('adds', () => {});"), 1);
+  assert.equal(countTestCases("test.concurrent('adds', () => {});"), 1);
+  assert.equal(countTestCases("specify('adds', () => {});"), 1);
+  assert.equal(countTestCases('it "adds numbers" do\nend\n'), 1);
+  assert.equal(countTestCases("test.skip('nope', () => {});"), 0);
+  // Padding: the same words inside comments are not cases or assertions.
+  assert.equal(countTestCases("// test('fake', () => { expect(1).toBe(1); });\n"), 0);
+  assert.equal(countTestCases("/* test('fake', () => {}); assert.equal(1, 1); */\n"), 0);
+  assert.equal(countAssertions("/* assert.equal(1, 1); */\n"), 0);
+  assert.equal(countTestCases("# test('fake')\ndef test_real():\n    assert True\n"), 1);
+  assert.equal(countAssertions("# assert one\ndef test_real():\n    assert True\n"), 1);
+  // A URL in a string does not eat the code after it on the same line.
+  assert.equal(countTestCases("const u = 'https://x.test/a'; test('real', () => {});"), 1);
+});
+
+test("doneWhenOverflow names truncation instead of dropping behaviours silently", () => {
+  const many = "# C\n\n## Done when\n" + Array.from({ length: 35 }, (_, i) => `- behaviour ${i}`).join("\n") + "\n";
+  assert.match(doneWhenOverflow(many) ?? "", /35 Done-when lines \(at most 30 are tracked\)/);
+  const long = "# C\n\n## Done when\n- " + "x".repeat(400) + "\n- short one\n";
+  assert.match(doneWhenOverflow(long) ?? "", /1 line\(s\) over 300 characters/);
+  assert.equal(doneWhenOverflow("# C\n\n## Done when\n- short one\n"), undefined);
+  // The capped reader still bounds prompts and the gate floor.
+  assert.equal(doneWhenItems(many).length, 30);
+});
+
 test("doneWhenItems reads the checklist out of a contract", () => {
   const contract = "# C\n\n## Done when\n- admins can cancel a pending order\n- repeat cancel is a no-op\n\n## Pointers\n- src/x.ts\n";
   assert.deepEqual(doneWhenItems(contract), ["admins can cancel a pending order", "repeat cancel is a no-op"]);
@@ -182,6 +210,22 @@ test("config defaults, overrides, and unknown-key notes", () => {
   assert.equal(read.config.maxAttempts, 5);
   assert.equal(read.config.commands.lint, null);
   assert.ok(read.notes.some((n) => n.includes("bogus")));
+});
+
+test("a malformed config is named, not silently defaulted", () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
+  fs.writeFileSync(configPath(dir), "{ not json!!!");
+  const broken = readConfig(dir);
+  assert.equal(broken.config.maxAttempts, DEFAULT_CONFIG.maxAttempts);
+  assert.ok(broken.notes.some((n) => n.includes("not valid JSON")), broken.notes.join("; "));
+  fs.writeFileSync(configPath(dir), JSON.stringify([1, 2]));
+  const array = readConfig(dir);
+  assert.ok(array.notes.some((n) => n.includes("must contain a JSON object")), array.notes.join("; "));
+  fs.writeFileSync(configPath(dir), JSON.stringify({ extra: { planx: "hi", build: 42 } }));
+  const extra = readConfig(dir);
+  assert.ok(extra.notes.some((n) => n.includes('extra key "planx"')), extra.notes.join("; "));
+  assert.ok(extra.notes.some((n) => n.includes("extra.build must be a string")), extra.notes.join("; "));
 });
 
 test("prompts carry the planner's role, ct_try, and no pb leftovers", () => {
@@ -383,6 +427,192 @@ test("gate reuses a fail-before proof when tests are unchanged, and re-runs when
   const third = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   assert.equal(third.ok, true);
   assert.doesNotMatch(third.failBefore[0]?.detail ?? "", /cached proof/);
+});
+
+test("gateCommandEnv scrubs credential-shaped variables and leaves the rest", () => {
+  const env = gateCommandEnv({ PATH: "/bin", GITHUB_TOKEN: "x", AWS_SECRET_ACCESS_KEY: "y", MY_API_KEY: "z", APP_PASSWORD: "w", FOO: "bar", DATABASE_URL: "postgres://localhost/db" });
+  assert.equal(env.PATH, "/bin");
+  assert.equal(env.FOO, "bar");
+  assert.equal(env.DATABASE_URL, "postgres://localhost/db");
+  assert.equal(env.GITHUB_TOKEN, undefined);
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(env.MY_API_KEY, undefined);
+  assert.equal(env.APP_PASSWORD, undefined);
+});
+
+test("a cached fail-before proof does not survive excluding the test through runner config", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node run.mjs" } }));
+  fs.writeFileSync(
+    path.join(dir, "run.mjs"),
+    "import fs from 'node:fs';\nconst cfg = JSON.parse(fs.readFileSync(new URL('./runner-config.json', import.meta.url), 'utf8'));\nfor (const f of cfg.include) { await import(new URL('./' + f, import.meta.url)); }\n",
+  );
+  fs.writeFileSync(path.join(dir, "runner-config.json"), JSON.stringify({ include: ["test/add.test.mjs"] }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(
+    path.join(dir, "test/add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+
+  const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(first.ok, true);
+  // The builder now excludes the proved test via runner config: the suite
+  // goes green by not running it, and the cached proof must not ride along.
+  fs.writeFileSync(path.join(dir, "runner-config.json"), JSON.stringify({ include: [] }));
+  const second = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(second.ok, false);
+  assert.doesNotMatch(second.failBefore[0]?.detail ?? "", /cached proof/);
+});
+
+test("format runs sandboxed with a scrubbed env on a real gate, and not at all on an ephemeral check", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "fmt.mjs"), "import fs from 'node:fs';\nfs.writeFileSync('formatted.txt', process.env.CONTRACT_TEST_TOKEN ?? 'absent');\n");
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { format: "node fmt.mjs", test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  const head = commitAll(dir, "base");
+  const marker = path.join(dir, "formatted.txt");
+  process.env.CONTRACT_TEST_TOKEN = "sekrit-value";
+  try {
+    const ephemeral = await runGate(dir, "adhoc-check", DEFAULT_CONFIG, { baseSha: head, ephemeral: true });
+    assert.equal(fs.existsSync(marker), false, "an ephemeral check must not mutate the tree");
+    assert.equal(ephemeral.checks.find((c) => c.check === "format")?.status, "skipped");
+  } finally {
+    delete process.env.CONTRACT_TEST_TOKEN;
+  }
+  process.env.CONTRACT_TEST_TOKEN = "sekrit-value";
+  try {
+    fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha: head }));
+    writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+    const gate = await runGate(dir, "x", DEFAULT_CONFIG);
+    assert.equal(gate.checks.find((c) => c.check === "format")?.status, "passed");
+    assert.equal(fs.readFileSync(marker, "utf8"), "absent", "the format script must not inherit credential variables");
+  } finally {
+    delete process.env.CONTRACT_TEST_TOKEN;
+  }
+});
+
+test("copies carry submodule contents and symlinked directories", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "realdir/shared"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "realdir/shared/file.txt"), "shared\n");
+  fs.symlinkSync(path.join(dir, "realdir/shared"), path.join(dir, "linkdir"), "dir");
+  const subSrc = tempRepo();
+  fs.writeFileSync(path.join(subSrc, "subfile.txt"), "sub-content\n");
+  commitAll(subSrc, "subbase");
+  const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", encoding: "utf8" });
+  gitIn(dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "sub");
+  const head = commitAll(dir, "with-links");
+
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-copydest-"));
+  await copyWorktree(dir, dest, await listedFiles(dir));
+  assert.equal(fs.readFileSync(path.join(dest, "sub/subfile.txt"), "utf8"), "sub-content\n");
+  assert.equal(fs.readFileSync(path.join(dest, "linkdir/file.txt"), "utf8"), "shared\n");
+
+  // The size cap sees submodule bytes, or the copy bound is a fiction there.
+  const listed = await listedFiles(dir);
+  assert.ok(worktreeBytes(dir, listed, 8) > 8, "submodule bytes must count toward the cap");
+
+  // The fail-before base materialises submodules at the recorded commit,
+  // never at the working copy's uncommitted edits.
+  fs.writeFileSync(path.join(dir, "sub/subfile.txt"), "dirty-edit\n");
+  const baseDest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-basedest-"));
+  await materialiseSubmodulesAt(dir, baseDest, head);
+  assert.equal(fs.readFileSync(path.join(baseDest, "sub/subfile.txt"), "utf8"), "sub-content\n");
+});
+
+test("the gate verdict is bound to the tree it judged", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, true);
+  assert.ok(gate.treeHash, "the verdict carries its tree hash");
+  assert.equal(await computeTreeHash(dir, "x"), gate.treeHash);
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b + 1;\n");
+  assert.notEqual(await computeTreeHash(dir, "x"), gate.treeHash);
+});
+
+test("one gate at a time: a live lock refuses, a dead holder's lock is cleared", async () => {
+  const dir = tempRepo();
+  const release = acquireGateLock(dir, "x");
+  await assert.rejects(runGate(dir, "x", DEFAULT_CONFIG), /already running/);
+  release();
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/gate.lock")), false);
+  const kid = spawn(process.execPath, ["-e", ""]);
+  const deadPid = kid.pid as number;
+  await new Promise((resolve) => kid.once("exit", resolve));
+  fs.mkdirSync(path.join(dir, ".pi/contract"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/gate.lock"), `${JSON.stringify({ pid: deadPid, token: "stale", name: "y", at: 1 })}\n`);
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG);
+  assert.equal(typeof gate.ok, "boolean", "a stale lock must not block the gate");
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/gate.lock")), false, "the gate releases its lock");
+});
+
+test("an aborted gate writes no verdict", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const ac = new AbortController();
+  ac.abort();
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { signal: ac.signal });
+  assert.equal(gate.ok, false);
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/changes/x/gate.json")), false, "an aborted run is no verdict and must not be recorded as one");
+});
+
+test("freezeBase refuses instead of silently basing on HEAD when the tree cannot be read or snapshotted", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "a.txt"), "base\n");
+  const head = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "user-work.txt"), "precious\n");
+  // An index replaced by a directory makes git status itself fail; the old
+  // fallback returned HEAD with no dirty files named, sweeping the human's
+  // uncommitted work into the contract.
+  fs.rmSync(path.join(dir, ".git/index"));
+  fs.mkdirSync(path.join(dir, ".git/index"));
+  await assert.rejects(freezeBase(dir), /git status failed/);
+  assert.ok(head);
+});
+
+test("notify cleans its text, picks the channel by terminal, and can be captured", () => {
+  assert.equal(clean("a;b\nc\u0007d", 60), "a b c d");
+  assert.equal(clean("x".repeat(300), 60).length, 60);
+  assert.equal(channelFor({}, "darwin"), "bell");
+  assert.equal(channelFor({ TERM_PROGRAM: "iTerm.app" }, "darwin"), "osc777");
+  assert.equal(channelFor({ KITTY_WINDOW_ID: "1" }, "linux"), "kitty");
+  assert.equal(channelFor({ WT_SESSION: "1" }, "linux"), "windows");
+  const seen: string[] = [];
+  setNotifySink((t, b) => seen.push(`${t}|${b}`));
+  try {
+    notifyDesktop("Contract PASS", "body;with\tcontrol\nchars");
+  } finally {
+    setNotifySink(undefined);
+  }
+  assert.deepEqual(seen, ["Contract PASS|body with control chars"]);
 });
 
 test("gate spans a declared sibling repository with its own base and proof", async () => {
