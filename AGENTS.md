@@ -28,19 +28,22 @@ programmatic gate decide "done" (`ct_done`).
 - `gate.ts` — per contract repository: format in the real tree (sandboxed,
   credential-scrubbed env, skipped on ephemeral checks and refused copies),
   then build/test/lint in a private copy with linked installs; hygiene,
-  weakened-test detection (one net ledger across changed test files;
-  oversize test/config files are named failures), format re-listing so
+  weakened-test detection (one net ledger across changed test files over
+  enabled, row-expanded case counts — `.only`/skip losers excluded, `.each`/
+  parametrize/`@RepeatedTest` rows counted; oversize test/harness files are
+  named failures), format re-listing so
   format-created files are judged and named (`formatChanged`), and
   per-file fail-before proof (each new test
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
-  and rebuilt after overlay, today's runner config and lockfiles overlaid,
+  and rebuilt after overlay, today's harness (config, test files,
+  setup/mocks/fixtures — one `isHarnessLike` predicate) overlaid,
   a no-overlay baseline run attributing the failure by test identity
   (`failBeforeVerdict`: an attributable failing identity whose name the file
   did not declare at base — deletion-only consolidation excepted — with
   compile/load deaths unproved in every detected runner's spelling);
   proofs cached per file
-  by hash of base + build/test commands + test and config-like contents in
+  by hash of base + build/test commands + test and harness contents in
   `gate.json`; a base run that dies structurally — `loadFailureFile`:
   missing added module, missing export, missing added fixture — is
   unproved, never cached as proof). One gate at a

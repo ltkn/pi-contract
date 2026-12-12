@@ -86,7 +86,8 @@ the machine has `sandbox-exec`/`bwrap`.
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles |
 
 Detection reads the project's own manifests (`package.json` scripts
-(scaffold placeholders skipped; a monorepo subpackage's suite is found),
+(scaffold placeholders skipped; a monorepo runs the touched subpackage's
+suite, or workspace-wide when the root declares workspaces),
 `Cargo.toml`, `pom.xml`, Gradle (wrapper-aware), pytest (the project's
 `.venv` interpreter when one stands in the tree), `go.mod`, `Makefile`).
 Contract never installs a tool.

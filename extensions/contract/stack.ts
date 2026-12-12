@@ -38,7 +38,40 @@ function scriptCommand(cwd: string, names: string[]): string | undefined {
   return undefined;
 }
 
-export function detectCommands(cwd: string, overrides: CommandOverrides = {}): StackCommands {
+function subpackageRels(cwd: string): string[] {
+  const out: string[] = [];
+  for (const base of ["apps", "packages"]) {
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(path.join(cwd, base)).sort();
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const rel = `${base}/${name}`;
+      if (fs.existsSync(path.join(cwd, rel, "package.json"))) out.push(rel);
+    }
+  }
+  return out;
+}
+
+function workspaceCommand(cwd: string, script: string): string {
+  const has = (file: string) => fs.existsSync(path.join(cwd, file));
+  if (has("pnpm-lock.yaml")) return `pnpm -r run ${script}`;
+  if (has("yarn.lock")) return `yarn workspaces run ${script}`;
+  if (has("bun.lockb") || has("bun.lock")) return `bun run --filter '*' ${script}`;
+  return `npm run ${script} --workspaces --if-present`;
+}
+
+/**
+ * Detect a repository's commands. `changedPaths` (repo-relative) makes a
+ * monorepo root without its own suite pick the subpackage(s) the change
+ * actually touches; a root declaring `workspaces` always gets the
+ * workspace-wide command (chosen by lockfile), which covers every
+ * subpackage with the script. With no changed paths and no workspaces
+ * declaration, the first subpackage with a usable script is the suite.
+ */
+export function detectCommands(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = []): StackCommands {
   const found: StackCommands = {};
   const has = (file: string) => fs.existsSync(path.join(cwd, file));
 
@@ -83,28 +116,30 @@ export function detectCommands(cwd: string, overrides: CommandOverrides = {}): S
       if (found[key] === undefined && new RegExp(`^${key}:`, "m").test(makefile)) found[key] = `make ${key}`;
     }
   }
-  // A monorepo root with no suite of its own: the first subpackage under
-  // apps/ or packages/ that declares a usable test script is the suite.
-  if (!found.test) {
-    outer: for (const base of ["apps", "packages"]) {
-      let entries: string[] = [];
-      try {
-        entries = fs.readdirSync(path.join(cwd, base)).sort();
-      } catch {
-        continue;
-      }
-      for (const name of entries) {
-        const rel = `${base}/${name}`;
-        const pkg = readJson(path.join(cwd, rel, "package.json"));
-        if (!pkg) continue;
-        const scripts = (pkg.scripts ?? {}) as Record<string, unknown>;
-        if (!usableScript(scripts, "test")) continue;
-        found.test = `npm --prefix ${rel} run test`;
-        if (!found.build && usableScript(scripts, "build")) found.build = `npm --prefix ${rel} run build`;
-        if (!found.lint && usableScript(scripts, "lint")) found.lint = `npm --prefix ${rel} run lint`;
-        if (!found.format && usableScript(scripts, "format")) found.format = `npm --prefix ${rel} run format`;
-        break outer;
-      }
+  // A monorepo root with no suite of its own: subpackages under apps/ or
+  // packages/ carry it. Declared workspaces run workspace-wide; otherwise
+  // the subpackage(s) the change touches, chained when several.
+  const subs = subpackageRels(cwd);
+  const rootPkg = readJson(path.join(cwd, "package.json"));
+  if (rootPkg?.workspaces !== undefined) {
+    for (const key of ["format", "build", "test", "lint"] as const) {
+      if (found[key]) continue;
+      const anySub = subs.some((rel) => usableScript(((readJson(path.join(cwd, rel, "package.json"))?.scripts ?? {}) as Record<string, unknown>), key));
+      if (subs.length === 0 || anySub) found[key] = workspaceCommand(cwd, key);
+    }
+  } else if (subs.length > 0) {
+    const selected = subs.filter((rel) => changedPaths.some((p) => p === rel || p.startsWith(`${rel}/`)));
+    const candidates = selected.length > 0 ? selected : subs;
+    for (const key of ["format", "build", "test", "lint"] as const) {
+      if (found[key]) continue;
+      const withScript = candidates.filter((rel) =>
+        usableScript(((readJson(path.join(cwd, rel, "package.json"))?.scripts ?? {}) as Record<string, unknown>), key),
+      );
+      if (withScript.length === 0) continue;
+      found[key] =
+        selected.length > 0
+          ? withScript.map((rel) => `npm --prefix ${rel} run ${key}`).join(" && ")
+          : `npm --prefix ${withScript[0]} run ${key}`;
     }
   }
 

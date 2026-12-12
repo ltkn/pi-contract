@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, isConfigLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand, tempRoots } from "../extensions/contract/sandbox.ts";
@@ -236,7 +236,8 @@ test("weakeningIssue catches fewer cases or assertions", () => {
 });
 
 test("counting sees parameterized, subtest and xunit cases; the progress score punishes a broken build", () => {
-  assert.equal(countTestCases("@ParameterizedTest\nvoid a() {}\n@RepeatedTest(3)\nvoid b() {}\n"), 2);
+  // @RepeatedTest(3) executes three times, so it counts three.
+  assert.equal(countTestCases("@ParameterizedTest\nvoid a() {}\n@RepeatedTest(3)\nvoid b() {}\n"), 4);
   assert.equal(countTestCases("func TestX(t *testing.T) { t.Run(\"sub\", func(t *testing.T) {}) }\n"), 2);
   assert.equal(countTestCases("[Fact]\npublic void A() {}\n[Theory]\npublic void B() {}\n"), 2);
   const suiteRed = {
@@ -271,6 +272,22 @@ test("counting sees real cases in every framework form, and none hiding in comme
   assert.equal(countAssertions("# assert one\ndef test_real():\n    assert True\n"), 1);
   // A URL in a string does not eat the code after it on the same line.
   assert.equal(countTestCases("const u = 'https://x.test/a'; test('real', () => {});"), 1);
+  // .only filters the file: the other declarations never run.
+  assert.equal(countTestCases("it.only('a', () => {});\nit('b', () => {});\nit('c', () => {});\n"), 1);
+  // describe.skip disables its block only.
+  assert.equal(countTestCases("describe.skip('s', () => { test('a', () => {}); });\ntest('b', () => {});\n"), 1);
+  // .each counts its rows.
+  assert.equal(countTestCases("test.each([[1,2],[3,4],[5,6],[7,8]])('adds', () => {});\n"), 4);
+  // Rust: tokio tests count, ignored ones don't (either attribute order).
+  assert.equal(countTestCases("#[tokio::test]\nasync fn a() {}\n#[test]\nfn b() {}\n#[ignore]\n#[test]\nfn c() {}\n#[test]\n#[ignore]\nfn d() {}\n"), 2);
+  // Python: parametrize rows count, mark.skip excludes.
+  assert.equal(countTestCases("@pytest.mark.parametrize('a,expected', [(1,3),(2,4),(3,6)])\ndef test_adds(a, expected):\n    assert True\n"), 3);
+  assert.equal(countTestCases("@pytest.mark.skip(reason='later')\ndef test_no():\n    pass\ndef test_yes():\n    pass\n"), 1);
+  // Go: an immediate t.Skip disables its test.
+  assert.equal(countTestCases("func TestA(t *testing.T) { t.Skip('later') }\nfunc TestB(t *testing.T) {}\n"), 1);
+  // Java/C#: disabled annotations before the test annotation count out; Theory rows count.
+  assert.equal(countTestCases("@Disabled\n@Test\nvoid a() {}\n@Test\nvoid b() {}\n"), 1);
+  assert.equal(countTestCases("[Theory]\n[InlineData(1)]\n[InlineData(2)]\npublic void B() {}\n[Fact(Skip = \"x\")]\npublic void C() {}\n"), 2);
 });
 
 test("doneWhenOverflow names truncation instead of dropping behaviours silently", () => {
@@ -462,6 +479,42 @@ test("isConfigLike covers canonical runner hooks and lockfiles, not source files
   for (const rel of ["src/app.ts", "test/app.test.ts", "src/renderer.ts", "README.md"]) {
     assert.equal(isConfigLike(rel), false, rel);
   }
+});
+
+test("isHarnessLike covers setup, mock, fixture and helper files beside config", () => {
+  for (const rel of ["src/setupTests.ts", "vitest.setup.ts", "test/setup.ts", "src/__mocks__/app.ts", "tests/fixtures/users.json", "tests/support/db.ts", "src/testing/test-setup.ts", "tests/helpers.ts", "package.json", "test/app.test.ts"]) {
+    assert.equal(isHarnessLike(rel), true, rel);
+  }
+  for (const rel of ["src/app.ts", "src/renderer.ts", "src/setup-gtag.ts", "README.md"]) {
+    assert.equal(isHarnessLike(rel), false, rel);
+  }
+});
+
+test("detectCommands runs the touched subpackage, and declared workspaces run workspace-wide", () => {
+  const mono = tempRepo();
+  fs.writeFileSync(path.join(mono, "package.json"), JSON.stringify({ scripts: {} }));
+  for (const sub of ["apps/web", "packages/core"]) {
+    fs.mkdirSync(path.join(mono, sub), { recursive: true });
+    fs.writeFileSync(path.join(mono, sub, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  }
+  assert.equal(detectCommands(mono, {}, ["packages/core/src/app.mjs"]).test, "npm --prefix packages/core run test");
+  assert.equal(
+    detectCommands(mono, {}, ["apps/web/x.ts", "packages/core/y.ts"]).test,
+    "npm --prefix apps/web run test && npm --prefix packages/core run test",
+  );
+  assert.equal(detectCommands(mono).test, "npm --prefix apps/web run test", "no changed paths keeps the first-suite fallback");
+  fs.rmSync(mono, { recursive: true, force: true });
+
+  const ws = tempRepo();
+  fs.writeFileSync(path.join(ws, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  fs.mkdirSync(path.join(ws, "packages/core"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "packages/core/package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(ws, "pnpm-lock.yaml"), "");
+  assert.equal(detectCommands(ws).test, "pnpm -r run test", "pnpm workspaces run in every package with the script");
+  fs.rmSync(path.join(ws, "pnpm-lock.yaml"));
+  fs.writeFileSync(path.join(ws, "package-lock.json"), "{}");
+  assert.equal(detectCommands(ws).test, "npm run test --workspaces --if-present");
+  fs.rmSync(ws, { recursive: true, force: true });
 });
 
 test("missingAddedFile names the added file a fail-before run died loading, and nothing else", () => {
@@ -726,6 +779,111 @@ test("a red baseline lends no proof: a vacuous test beside a legacy failure is u
   const real = await scenario(head + "test('adds', () => { assert.equal(add(1, 2), 3); });\n");
   assert.equal(real.ok, true, "a real test proves by delta even when the baseline suite is red");
   assert.equal(real.proved, true);
+});
+
+test("a .only leftover cannot satisfy the coverage floor with cases that never ran", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest.only('a', () => { assert.equal(add(1, 2), 3); });\ntest('b', () => { assert.equal(add(2, 2), 4); });\ntest('c', () => { assert.equal(add(3, 3), 6); });\ntest('d', () => { assert.equal(add(4, 4), 8); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add one\n- add two\n- add three\n- add four\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.failBefore[0]?.proved, true, gate.failures.join("\n"));
+  assert.equal(gate.ok, false, "only one of four behaviours ran; the floor must hold");
+  assert.match(gate.failures.join("\n"), /coverage: contract has 4 Done-when behaviour\(s\) but only 1 test case\(s\)/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a formatter-touched pre-existing test owes no fail-before proof", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { format: "node fmt.mjs", test: "node --test" } }));
+  fs.writeFileSync(
+    path.join(dir, "fmt.mjs"),
+    "import fs from 'node:fs';\nlet s = fs.readFileSync('test/legacy.test.mjs', 'utf8');\ns = s.replaceAll('()=>{', '() => {').replaceAll('add(1,2)', 'add(1, 2)');\nfs.writeFileSync('test/legacy.test.mjs', s);\n",
+  );
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('legacy',()=>{assert.equal(add(1,2),3)});\n",
+  );
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.equal(gate.failBefore.length, 1, "only the new test file is obligated");
+  assert.ok(gate.formatChanged?.some((f) => f.includes("legacy.test.mjs")), "the reformatted file is still named");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a setup file mocking the module under test cannot carry a fail-before proof", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node run.mjs" } }));
+  fs.writeFileSync(path.join(dir, "run.mjs"), "await import('./src/setup.mjs');\nawait import('./test/add.test.mjs');\n");
+  fs.writeFileSync(path.join(dir, "src", "setup.mjs"), "// no-op\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => (globalThis.__addImpl ? globalThis.__addImpl(a, b) : a);\n");
+  const baseSha = commitAll(dir, "base");
+  // The builder never fixes app.mjs; the setup file doubles it instead.
+  fs.writeFileSync(path.join(dir, "src", "setup.mjs"), "globalThis.__addImpl = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, false, gate.failures.join("\n"));
+  assert.equal(gate.failBefore[0]?.proved, false);
+  assert.match(gate.failBefore[0]?.detail ?? "", /passes on the code as it was before/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a monorepo change gates the touched subpackage's suite, not the first one", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: {} }));
+  fs.mkdirSync(path.join(dir, "apps/web"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "apps/web/package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(
+    path.join(dir, "apps/web/web.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('web', () => { assert.ok(true); });\n",
+  );
+  fs.mkdirSync(path.join(dir, "packages/core/src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "packages/core/package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "packages/core/src/app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "packages/core/src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, "packages/core/test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "packages/core/test/add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["packages/core/test/add.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.equal(gate.checks.find((c) => c.check === "tests")?.command, "npm --prefix packages/core run test");
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("a fail-before run that dies on a missing export from an existing file proves nothing", async () => {
