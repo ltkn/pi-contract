@@ -697,9 +697,13 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
   const { verb, args } = peeled;
   // `printenv` with only named, ordinary variables prints exactly those
   // (`printenv PATH` is routine toolchain debugging, like reading
-  // process.env.NODE_ENV); bare or flag forms dump everything.
+  // process.env.NODE_ENV); bare or flag forms dump everything. A name
+  // whose tracked assignment derived from a credential (`K=$API_KEY`)
+  // prints the credential under an ordinary name — the same derived
+  // state the print-verb branch consults.
   if (verb === "printenv") {
-    const namedOnly = args.length > 0 && args.every((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a) && !isCredentialVar(a));
+    const namedOnly =
+      args.length > 0 && args.every((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a) && !isCredentialVar(a) && state.env.get(a) !== true);
     if (!namedOnly) return "would print the environment (which may include credentials)";
   }
   if (verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
@@ -1203,7 +1207,12 @@ function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext)
 function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk | undefined {
   const all = collectRisks(segments, state, ctx);
   if (all.length === 0) return undefined;
-  const reasons = [...new Set(all.map((r) => r.reason))];
+  // Flatten nested aggregates (a `bash -c` payload judges through this
+  // same function and returns one joined Risk): re-joining here would
+  // re-hide the inner segments from every reasons[] consumer — the
+  // dialog conjunction and ct_try's all-swift pass both defeated by
+  // `bash -c 'swift build; sudo true'`.
+  const reasons = [...new Set(all.flatMap((r) => r.reasons ?? [r.reason]))];
   return {
     reason: reasons.join("; "),
     reasons,

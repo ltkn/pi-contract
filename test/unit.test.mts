@@ -13,7 +13,7 @@ import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, inSiblingCheckout, sandboxCommand, siblingCheckoutRoots, tempRoots } from "../extensions/contract/sandbox.ts";
 import { tryGuardFactory } from "../extensions/contract/try.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
-import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, linkInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, worktreeBytes } from "../extensions/contract/git.ts";
+import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, linkInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectStacks } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, doneWhenOverflow, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
@@ -429,6 +429,7 @@ test("detectCommands finds Gradle, subpackage suites, scaffold placeholders and 
   fs.writeFileSync(path.join(py, "pyproject.toml"), "");
   fs.mkdirSync(path.join(py, ".venv/bin"), { recursive: true });
   fs.writeFileSync(path.join(py, ".venv/bin/python"), "");
+  fs.writeFileSync(path.join(py, ".venv/pyvenv.cfg"), "home = /usr/bin\n");
   found = detectCommands(py);
   // An empty pyproject evidences no runner: unittest is the stdlib floor,
   // never an uninstalled pytest the project never declared.
@@ -2539,6 +2540,7 @@ test("detectStacks finds nested Go modules, env/ venvs, tests/conftest.py and Dj
   fs.mkdirSync(path.join(pyDir, "env", "bin"), { recursive: true });
   fs.mkdirSync(path.join(pyDir, "tests"), { recursive: true });
   fs.writeFileSync(path.join(pyDir, "env", "bin", "python"), "");
+  fs.writeFileSync(path.join(pyDir, "env", "pyvenv.cfg"), "home = /usr/bin\n");
   fs.writeFileSync(path.join(pyDir, "tests", "conftest.py"), "");
   fs.writeFileSync(path.join(pyDir, "tests", "test_calc.py"), "def test_add():\n    assert True\n");
   fs.writeFileSync(path.join(pyDir, "requirements.txt"), "requests\n");
@@ -2944,6 +2946,7 @@ test("python detection takes its interpreter from the evidenced tree, not only t
   fs.mkdirSync(path.join(dir, "backend", "tests"), { recursive: true });
   fs.mkdirSync(path.join(dir, "backend", ".venv", "bin"), { recursive: true });
   fs.writeFileSync(path.join(dir, "backend", ".venv", "bin", "python"), "");
+  fs.writeFileSync(path.join(dir, "backend", ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
   fs.writeFileSync(path.join(dir, "backend", "tests", "conftest.py"), "");
   fs.writeFileSync(path.join(dir, "backend", "app.py"), "x = 1\n");
   const stacks = detectStacks(dir, {}, []);
@@ -3072,6 +3075,7 @@ test("a nested .venv without conftest still supplies the gate interpreter", () =
   fs.mkdirSync(path.join(dir, "backend", ".venv", "bin"), { recursive: true });
   fs.writeFileSync(path.join(dir, "backend", ".venv", "bin", "python"), "");
   fs.writeFileSync(path.join(dir, "backend", ".venv", "bin", "pytest"), "");
+  fs.writeFileSync(path.join(dir, "backend", ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
   fs.writeFileSync(path.join(dir, "backend", "test_app.py"), "def test_app():\n    assert True\n");
   fs.writeFileSync(path.join(dir, "backend", "app.py"), "x = 1\n");
   const stacks = detectStacks(dir, {}, []);
@@ -3079,4 +3083,123 @@ test("a nested .venv without conftest still supplies the gate interpreter", () =
   assert.ok(py, "python stack detected");
   assert.match(py.commands.test ?? "", /backend\/.venv\/bin\/python -m pytest/, py.commands.test ?? "");
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("bash -c payloads keep their split reasons: the conjunction survives nesting", async () => {
+  const sandboxed = { cwd: "/work/proj", writableRoots: ["/work/proj"], sandboxed: true };
+  const nested = commandRisk("bash -c 'git add .; sudo true'", sandboxed);
+  assert.deepEqual(nested?.reasons, ["modifies git state in the repository (git add)", "uses sudo"]);
+  assert.equal(nested?.reason, "modifies git state in the repository (git add); uses sudo");
+  // The dialog conjunction reads reasons[]: a nested hard tail offers no kind grant.
+  let lastChoices: string[] = [];
+  const ctx = {
+    hasUI: true,
+    ui: { select: async (_m: string, choices: string[]) => { lastChoices = choices; return choices.includes("Always this kind this session") ? "Always this kind this session" : "Run it"; } },
+  } as never;
+  const swiftNested = commandRisk("bash -c 'swift build; sudo true'", sandboxed);
+  assert.equal(await askRunCommand(ctx, "sess-nested-flat", swiftNested?.reason ?? "", "bash -c 'swift build; sudo true'", "While planning", swiftNested?.reasons), "approved");
+  assert.ok(!lastChoices.includes("Always this kind this session"), "nested sudo must not be kind-approvable");
+  forgetDecidedCommands("sess-nested-flat");
+  // And ct_try's all-swift pass sees through the nesting too.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-tryguard2-"));
+  const handlers: ((e: unknown) => unknown)[] = [];
+  const pi = { on: (_e: string, h: (e: unknown) => unknown) => handlers.push(h) } as never;
+  tryGuardFactory(scratch, { tmpRoot: scratch, cacheEnv: {}, maxSteps: 25 })(pi);
+  const handler = handlers[0] as (e: { toolName: string; input: Record<string, unknown> }) => { block?: boolean; reason?: string } | undefined;
+  assert.equal(handler({ toolName: "bash", input: { command: "bash -c 'swift build; sudo true'" } })?.block, true);
+  assert.equal(handler({ toolName: "bash", input: { command: "bash -c 'swift build'" } }), undefined);
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
+
+test("nested venvs are mirrored into copies at any depth, from the one enumeration detection uses", () => {
+  const src = tempRepo();
+  fs.mkdirSync(path.join(src, "backend", ".venv", "bin"), { recursive: true });
+  fs.mkdirSync(path.join(src, "backend", ".venv", "lib", "python3.12", "site-packages"), { recursive: true });
+  fs.writeFileSync(path.join(src, "backend", ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+  fs.writeFileSync(path.join(src, "backend", ".venv", "bin", "python"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(src, "backend", ".venv", "lib", "python3.12", "site-packages", "foo.py"), "VALUE = 1\n");
+  fs.writeFileSync(path.join(src, "backend", "app.py"), "x = 1\n");
+  assert.deepEqual(venvRootRels(src), ["backend/.venv"]);
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "contract-venvmirror-"));
+  linkInstalls(src, dest);
+  assert.ok(fs.existsSync(path.join(dest, "backend", ".venv", "bin", "python")), "the nested interpreter exists in the copy");
+  assert.equal(fs.readFileSync(path.join(dest, "backend", ".venv", "pyvenv.cfg"), "utf8"), "home = /usr/bin\n");
+  assert.ok(fs.existsSync(path.join(dest, "backend", ".venv", "lib", "python3.12", "site-packages", "foo.py")));
+  fs.rmSync(src, { recursive: true, force: true });
+  fs.rmSync(dest, { recursive: true, force: true });
+});
+
+test("Swift Testing async and parameterized shapes: declared, counted, and parsed", () => {
+  const asyncSrc = '@Test func asyncThing() async { #expect(add(1, 2) == 3) }\n';
+  assert.equal(countTestCases(asyncSrc), 1);
+  assert.ok(declaredTestNames(asyncSrc).has("asyncThing"), "async @Test declares");
+  const paramOut = '✘ Test paramAdds(a:b:c:) recorded an issue with 3 arguments at CalcTests.swift:3:2: Expectation failed\n';
+  assert.deepEqual(failingTests(paramOut).map((f) => f.id), ["paramAdds(a:b:c:)"]);
+  assert.equal(
+    failBeforeVerdict({
+      rel: "Tests/AppTests/CalcTests.swift",
+      declaredNames: new Set(["paramAdds", "legacy"]),
+      baseDeclaredNames: new Set(["legacy"]),
+      addedFiles: [],
+      changedFiles: ["Tests/AppTests/CalcTests.swift"],
+      run: { exitCode: 1, output: '✘ Test legacy() recorded an issue at L.swift:1:1\n' + paramOut },
+      baseline: { exitCode: 1, output: '✘ Test legacy() recorded an issue at L.swift:1:1\n' },
+    }).proved,
+    true,
+    "a new parameterized row proves beyond a legacy-red baseline",
+  );
+  const disabledAndRows = [
+    '@Test(.disabled("later")) func off() { #expect(true) }',
+    "@Test func on() { #expect(true) }",
+    "@Test(arguments: [1, 2, 3]) func ranged(x: Int) { #expect(x > 0) }",
+  ].join("\n");
+  assert.equal(countTestCases(disabledAndRows), 4, "disabled excluded; argument rows counted");
+});
+
+test("VSTest grammar is duration-insensitive and locale-tolerant", () => {
+  assert.deepEqual(failingTests("  Failed CalcProbe.UnitTest1.ParamAdds(a: 1, b: 2) [< 1 ms]\n").map((f) => f.id), ["CalcProbe.UnitTest1.ParamAdds(a: 1, b: 2)"]);
+  assert.deepEqual(failingTests("  Échoué CalcProbe.UnitTest1.Adds [3 ms]\n").map((f) => f.id), ["CalcProbe.UnitTest1.Adds"]);
+  assert.equal(
+    failBeforeVerdict({
+      rel: "CalcProbe.cs",
+      declaredNames: new Set(["ParamAdds"]),
+      baseDeclaredNames: new Set(["ParamAdds"]),
+      addedFiles: [],
+      changedFiles: ["CalcProbe.cs"],
+      run: { exitCode: 1, output: "  Failed CalcProbe.UnitTest1.ParamAdds(a: 1, b: 2) [< 1 ms]\n" },
+      baseline: { exitCode: 1, output: "  Failed CalcProbe.UnitTest1.ParamAdds(a: 3, b: 4) [< 1 ms]\n" },
+    }).proved,
+    true,
+    "a [< 1 ms] theory row proves by row identity",
+  );
+});
+
+test("a build failure is not also narrated as missing test detection", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { build: 'node -e "process.exit(3)"', test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("build (npm run build) failed")), gate.failures.join("\n"));
+  assert.ok(!gate.failures.some((f) => f.includes("no test command executed")), "the build failure is the named cause: " + gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("printenv of an assignment-derived credential is still an env dump", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.match(commandRisk("K=$API_KEY; printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("export K=$API_KEY; printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("bash -c 'K=$API_KEY; printenv K'", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("K=hello; printenv K", opts), undefined, "an ordinary derived value prints fine");
 });

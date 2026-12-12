@@ -572,6 +572,47 @@ export async function readAt(cwd: string, sha: string, rel: string): Promise<str
  * rewritten — otherwise a linked install resolves editable code back in
  * the real tree and the copy answers about the wrong code.
  */
+/** Whether `dir` is a real Python venv (its `pyvenv.cfg` is the marker — a source folder that happens to be named `env` is not). */
+export function isVenvDir(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory() && fs.existsSync(path.join(dir, "pyvenv.cfg"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The venv roots in a tree, relative paths at any depth (bounded walk).
+ * The one enumeration behind interpreter selection and copy mirroring:
+ * detection must never name an interpreter the copy does not carry, and
+ * mirroring must never carry a venv detection cannot name.
+ */
+export function venvRootRels(src: string): string[] {
+  const skip = new Set(["node_modules", ".git", "__pycache__", ".tox", "build", "dist", ".mypy_cache", ".pytest_cache"]);
+  const out: string[] = [];
+  const walk = (dir: string, rel: string, depth: number): void => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory() || skip.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      if ((PYTHON_VENV_DIRS as readonly string[]).includes(e.name) && isVenvDir(full)) {
+        out.push(childRel);
+        continue;
+      }
+      walk(full, childRel, depth + 1);
+    }
+  };
+  walk(src, "", 0);
+  return out;
+}
+
 export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<string, string>): void {
   const mirrorEntry = (from: string, to: string): void => {
     try {
@@ -621,50 +662,16 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       /* vanished */
     }
   };
-  const walk = (dir: string, depth: number): void => {
-    if (depth > 4) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      // Python environments are linked whole below, exactly like installs;
-      // descending into one looking for node_modules is wasted work.
-      if ((PYTHON_VENV_DIRS as readonly string[]).includes(entry.name)) continue;
-      const from = path.join(dir, entry.name);
-      if (entry.name === "node_modules") {
-        const to = path.join(dest, path.relative(src, from));
-        if (remap) mirrorDir(from, to);
-        else {
-          try {
-            fs.mkdirSync(path.dirname(to), { recursive: true });
-            fs.symlinkSync(from, to, "dir");
-          } catch {
-            /* already linked or raced */
-          }
-        }
-        continue;
-      }
-      walk(from, depth + 1);
-    }
-  };
-  walk(src, 0);
-  // A root Python environment is the project's install, mirrored per entry
-  // — never linked whole. A whole-venv (or whole-`bin`) link lets the
+  // A Python environment is the project's install, mirrored per entry —
+  // never linked whole. A whole-venv (or whole-`bin`) link lets the
   // interpreter resolve its prefix through the link into the *real* venv,
   // so editable installs in the copy import the real tree and a gate or
   // trier copy silently judges the wrong code. A real `bin/` directory of
   // per-entry links plus a real `pyvenv.cfg` keeps prefix resolution in
   // the copy (verified against CPython's getpath); site-packages mirrors
   // per entry so `.pth`/PEP 660 finders can be repointed at the copy.
-  for (const name of PYTHON_VENV_DIRS) {
-    const from = path.join(src, name);
-    const to = path.join(dest, name);
+  const mirrorVenv = (from: string, to: string): void => {
     try {
-      if (!fs.statSync(from).isDirectory()) continue;
       fs.mkdirSync(to, { recursive: true });
       for (const entry of fs.readdirSync(from)) {
         const entryFrom = path.join(from, entry);
@@ -706,7 +713,42 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
     } catch {
       /* absent or already linked */
     }
-  }
+  };
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const from = path.join(dir, entry.name);
+      // Venvs mirror per entry at any depth (a nested backend/.venv is
+      // its stack's install, exactly like a root one); a same-named
+      // source dir without pyvenv.cfg is ordinary code, descended into.
+      if ((PYTHON_VENV_DIRS as readonly string[]).includes(entry.name) && isVenvDir(from)) {
+        mirrorVenv(from, path.join(dest, path.relative(src, from)));
+        continue;
+      }
+      if (entry.name === "node_modules") {
+        const to = path.join(dest, path.relative(src, from));
+        if (remap) mirrorDir(from, to);
+        else {
+          try {
+            fs.mkdirSync(path.dirname(to), { recursive: true });
+            fs.symlinkSync(from, to, "dir");
+          } catch {
+            /* already linked or raced */
+          }
+        }
+        continue;
+      }
+      walk(from, depth + 1);
+    }
+  };
+  walk(src, 0);
 }
 
 /**

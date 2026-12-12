@@ -566,7 +566,8 @@ function javaParamRows(src: string, segment: string): number {
 function countJavaCases(src: string): number {
   let total = 0;
   for (const m of src.matchAll(/@(?:Test|ParameterizedTest|RepeatedTest)\b\s*(\([^)]*\))?/g)) {
-    if (/@(?:Disabled|Ignore)\b/.test(headerAround(src, m.index, 400))) continue;
+    // Swift Testing disables by trait (@Test(.disabled(...))), not annotation.
+    if (/@(?:Disabled|Ignore)\b|\.disabled\s*\(/.test(headerAround(src, m.index, 400))) continue;
     if (m[0].startsWith("@RepeatedTest")) {
       const n = /(\d+)/.exec(m[1] ?? "");
       total += n ? Number.parseInt(n[1], 10) : 1;
@@ -607,6 +608,15 @@ function countSwiftCases(src: string): number {
     const end = braceBlockEnd(src, m.index);
     if (/XCTSkip/.test(src.slice(m.index, end > 0 ? end : m.index + 400))) continue;
     total++;
+  }
+  // `@Test(arguments: [..])` executes per literal row; the Java counter
+  // counted the declaration once, so add the remaining rows (a `zip(...)`
+  // or range form stays 1 — its rows are not literal in the text).
+  for (const m of src.matchAll(/@Test\b[^(]*\([^)]*?arguments\s*:\s*\[/g)) {
+    if (m[0].includes(".disabled")) continue;
+    const open = m.index + m[0].length - 1;
+    const rows = topLevelParts(src.slice(open + 1, balancedEnd(src, open) - 1)).length;
+    if (rows > 1) total += rows - 1;
   }
   return total;
 }
@@ -962,9 +972,14 @@ export function failingTests(output: string): FailingTest[] {
     }
     // Swift Testing: `✘ Test adds() recorded an issue at …` — real
     // runners print the name unquoted with `()` (captured from
-    // `swift test`); the ✘ glyph is outside the Node-spec set below.
-    if ((m = /^[✘✗×✖]\s+Test\s+"?(\w+)"?(?:\(\))?\s+(?:recorded|failed)\b/.exec(t))) {
-      add(m[1]);
+    // `swift test`); a parameterized test prints its arguments
+    // (`paramAdds(a:b:c:)`), kept in the identity so rows are fresh
+    // (the declared-name match strips them). The ✘ glyph is outside
+    // the Node-spec set below.
+    if ((m = /^[✘✗×✖]\s+Test\s+"?(\w+)(\([^)]*\))?"?\s+(?:recorded|failed)\b/.exec(t))) {
+      // Empty `()` is the plain spelling (identity is the bare name);
+      // parameterized arguments stay so rows are fresh identities.
+      add(m[1] + (m[2] && m[2] !== "()" ? m[2] : ""));
       continue;
     }
     if ((m = /^test\s+(\S+)\s+\.\.\.\s+FAILED$/.exec(t))) {
@@ -1017,7 +1032,11 @@ export function failingTests(output: string): FailingTest[] {
     // VSTest: `  Failed TestName [1 ms]`; a theory row carries its
     // arguments (`Failed CalcTests.Adds(a: 1, b: 2) [2 ms]`) — kept in
     // the identity so row growth is fresh, stripped for declared-match.
-    if ((m = /^\s*Failed\s+([A-Za-z_][\w.]*(\([^)]*\))?)\s+\[[\d.]+.*\]\s*$/.exec(line))) {
+    // The duration bracket is content-free (`[< 1 ms]` for fast rows —
+    // a `[\d.]+` requirement made row proofs timing-flaky) and the verb
+    // is the runner's localized failure word (Échoué on a French
+    // machine — verified with real dotnet test output).
+    if ((m = /^\s*(?:Failed|Échoué|Fehlgeschlagen|Non ?riuscito|Falhou|失敗|失败|실패)\s+([A-Za-z_][\w.]*(\([^)]*\))?)\s+\[[^\]]*\]\s*$/.exec(line))) {
       add(m[1], currentFile);
       continue;
     }
@@ -1046,7 +1065,9 @@ export function declaredTestNames(text: string): Set<string> {
   // only `//` whole-line comments for this pattern's source.
   const rustSrc = text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, "");
   grab(/#\s*\[\s*(?:[\w:]+\s*::\s*)?\w*test\w*\s*\][\s\S]{0,240}?(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(/g, 1, rustSrc);
-  grab(/@(?:Test|ParameterizedTest|RepeatedTest|Theory|Fact)\b[\s\S]{0,300}?(?:void|[\w<>[\]]+)\s+(\w+)\s*\([^)]*\)\s*(?:throws[^{]*)?\{/g, 1);
+  // Swift Testing's async forms (`@Test func x() async {`) declare
+  // through the same grab: async/throws between `)` and the body.
+  grab(/@(?:Test|ParameterizedTest|RepeatedTest|Theory|Fact)\b[\s\S]{0,300}?(?:void|[\w<>[\]]+)\s+(\w+)\s*\([^)]*\)\s*(?:async\s+)?(?:throws[^{]*)?(?:\{|=>)/g, 1);
   // xUnit's bracket form: `[Fact]`/`[Theory]` (possibly with [InlineData]
   // rows between attribute and method), whose methods the @-grab above
   // cannot see — without this, attribution fell back to filename stems.
@@ -1095,7 +1116,7 @@ export function failingForFile(
  * Testing (`Expectation failed`, `recorded an issue`) spell it their own
  * ways, and a signature missing a runner made its baseline read clean.
  */
-const ASSERT_SIGNATURE = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed|XCTAssert\w* failed|Expectation failed|recorded an issue/i;
+const ASSERT_SIGNATURE = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed|XCTAssert\w* failed|Expectation failed|recorded an issue|Assert\.\w+\(\)\s+Failure/i;
 
 export type FailBeforeReason =
   | "proved"
@@ -1633,6 +1654,10 @@ async function runGateInner(
   // double-reports one cause and misdirects the builder to detection).
   // Static case counts alone prove nothing about the tree judged.
   let anyTestsRan = false;
+  // Tests were skipped for a cause the verdict already names (the build
+  // failed, the copy was refused): the never-executed line must not
+  // also blame detection/config for those.
+  let testsBlocked = false;
 
   // Measure every copy before anything runs: a refused copy settles here, so
   // format never mutates a tree whose copy is refused (and the listing below
@@ -1834,6 +1859,7 @@ async function runGateInner(
       failures.push(
         `${label(repo.rel)}copy refused: listed worktree is ${copyBytes} bytes (cap ${copyCap}); narrow workspace or .gitignore the bulk`,
       );
+      testsBlocked = true;
       checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
       checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
       checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
@@ -1885,6 +1911,7 @@ async function runGateInner(
           }
           await runInCopy("lint", stack.label, stack.commands.lint);
         } else {
+          testsBlocked = true;
           checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
           checks.push({ check: "lint", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
         }
@@ -2228,7 +2255,7 @@ async function runGateInner(
   // Fail-closed on missing execution evidence: a contract with behaviours
   // is not proved by a suite that never ran (undetected stack, a workspace
   // command that matched no package, tests disabled by config).
-  if (behaviours > 0 && !anyTestsRan) {
+  if (behaviours > 0 && !anyTestsRan && !testsBlocked) {
     failures.push("unproven: no test command executed in any repository — Contract could not prove the behaviours without running tests (configure commands.test, or fix stack detection for this project)");
   }
   if (behaviours > 0 && totalTestCases < behaviours) {

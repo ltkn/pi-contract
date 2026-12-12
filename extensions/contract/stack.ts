@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PYTHON_VENV_DIRS } from "./git.ts";
+import { PYTHON_VENV_DIRS, venvRootRels } from "./git.ts";
 
 export interface StackCommands {
   format?: string;
@@ -231,45 +231,30 @@ function textMentions(file: string, needle: RegExp): boolean {
  */
 function pythonInterpreterAt(cwd: string, dirRel: string): string | undefined {
   for (const dir of PYTHON_VENV_DIRS) {
-    for (const rel of [`${dir}/bin/python`, `${dir}/Scripts/python.exe`]) {
-      const full = dirRel ? `${dirRel}/${rel}` : rel;
-      if (fs.existsSync(path.join(cwd, full))) return full;
+    const venvDir = dirRel ? `${dirRel}/${dir}` : dir;
+    // A real venv carries pyvenv.cfg — the same marker copy mirroring
+    // requires, so selection never names an interpreter no copy carries.
+    if (!fs.existsSync(path.join(cwd, venvDir, "pyvenv.cfg"))) continue;
+    for (const rel of [`${venvDir}/bin/python`, `${venvDir}/Scripts/python.exe`]) {
+      if (fs.existsSync(path.join(cwd, rel))) return rel;
     }
   }
   return undefined;
 }
 
-/** The shallowest nested venv interpreter in the tree (bounded walk that descends into venv-named dirs, unlike the evidence walk). */
+/**
+ * The shallowest nested venv interpreter in the tree, from the shared
+ * enumeration (git.ts `venvRootRels`) that copy mirroring also uses:
+ * every root named here is a venv the gate/ct_try copies actually carry.
+ */
 function nestedPythonInterpreter(cwd: string): string | undefined {
-  const skip = new Set(["node_modules", ".git", "__pycache__", ".tox", "build", "dist", ".mypy_cache", ".pytest_cache"]);
-  let best: { rel: string; depth: number } | undefined;
-  let visited = 0;
-  const walk = (dir: string, rel: string, depth: number): void => {
-    if (depth > 4 || visited > 1500) return;
-    visited++;
-    if (depth > 0 && (PYTHON_VENV_DIRS as readonly string[]).includes(path.basename(dir))) {
-      for (const rel2 of [`${rel}/bin/python`, `${rel}/Scripts/python.exe`]) {
-        if (fs.existsSync(path.join(cwd, rel2)) && (!best || depth < best.depth)) best = { rel: rel2, depth };
-      }
-      return;
+  const rels = venvRootRels(cwd).sort((a, b) => a.split("/").length - b.split("/").length);
+  for (const rel of rels) {
+    for (const cand of [`${rel}/bin/python`, `${rel}/Scripts/python.exe`]) {
+      if (fs.existsSync(path.join(cwd, cand))) return cand;
     }
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      // Descend into venv-named dirs despite the dot (`.venv` is the
-      // canonical name and the dot-skip made this walk unable to reach
-      // the very directories it exists to find).
-      if (e.isDirectory() && !skip.has(e.name) && (!e.name.startsWith(".") || (PYTHON_VENV_DIRS as readonly string[]).includes(e.name))) {
-        walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
-      }
-    }
-  };
-  walk(cwd, "", 0);
-  return best?.rel;
+  }
+  return undefined;
 }
 
 function pythonInterpreter(cwd: string): string | undefined {

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fresh-iteration P0/P1 pass, by family (iteration 6 — fresh-eyes audit of f3ef319):
+  - Aggregation never re-flattens: `judgeList` flattens nested verdicts' `reasons[]` when combining, so a `bash -c` payload's hard tail (`sudo`, a push) survives into the dialog conjunction and ct_try's all-swift pass — nesting a command in `bash -c` no longer hides its segments behind the first segment's headline (iteration 5's conjunction was defeated exactly there).
+  - Detection and copying share one venv enumeration (`venvRootRels` in git.ts, `pyvenv.cfg`-marked, any depth): nested venvs mirror per-entry into gate/ct_try copies like root ones, and interpreter selection requires the same marker — a detected interpreter always exists in the copy (iteration 5 named `backend/.venv/bin/python` that no copy carried, failing every gate attempt on that layout with exit 127).
+  - Swift Testing's declaration grammar is one shape for counting and declared names: `async` forms declare, `.disabled` traits don't count, `@Test(arguments: [...])` rows count, and parameterized failure identities (`paramAdds(a:b:c:)`, captured from real `swift test` output) parse with their arguments so row growth proves.
+  - VSTest identities are duration- and locale-insensitive: any bracket content (`[< 1 ms]` fast rows no longer parse-or-not by timing) and the runner's localized failure verbs (Échoué and peers, verified against real dotnet output on a French locale); xUnit's `Assert.…() Failure:` joins the assertion signature.
+  - Blocked execution is its own fact: a build failure (or refused copy) narrates as itself instead of also claiming "no test command executed — fix stack detection" (iteration 4 fixed the ran-and-failed sibling; this is the skipped-for-cause sibling).
+  - `printenv`'s named-variable exemption honours assignment-derived credentials (`K=$API_KEY; printenv K` dumps the credential under an ordinary name — same tracked state the echo path consults).
+
 - Fresh-iteration P0/P1 pass, by family (iteration 5 — fresh-eyes audit of iteration 4):
   - Compound softness is a conjunction: the shell dialog receives every judged segment's reason and offers "Always this kind" only when *all* are soft — a hard tail (`sudo`, a push) behind a soft head (`git add`) is a hard command again, never kind-approvable. (Iteration 4 aggregated the risks but left the dialog deciding softness by the first segment's headline.)
   - Missing-surface spellings cover the canonical new-API forms: Go package-qualified `undefined: calc.Mul` (candidates normalize across `.` as well as `::`), TS2305 `has no exported member`, C# CS0117/CS1061 `does not contain a definition for`, and Go's `no required module provides package …` crediting the added file in that package directory.
