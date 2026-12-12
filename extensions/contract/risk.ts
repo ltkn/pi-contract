@@ -2,11 +2,19 @@
  * The one rule for which shell commands need a human (or are refused in a
  * scratch run): a remote write, a tool acting with the user's logins,
  * privilege elevation, a script piped into a shell, an install, a credential
- * file, hidden characters, or a literal write target outside the writable
- * roots. A write target spelled with a variable, glob, `~`, or brace
- * expansion is also named — its landing place cannot be read from the text.
- * This is a heuristic over shell text, never a sandbox; where an OS sandbox
- * wraps the command, only what a sandbox cannot contain is named.
+ * file, hidden characters, printing the environment, or a literal write
+ * target outside the writable roots. A write target spelled with a variable,
+ * glob, `~`, or brace expansion is also named — its landing place cannot be
+ * read from the text.
+ *
+ * The command is lexed as shell, not matched as raw text: quotes are removed
+ * and concatenated (`g''it` is `git`), `${IFS}` separates words, wrapper
+ * verbs (`env`, `timeout`, `sudo`, `xargs`, …) peel to the real verb,
+ * redirects include fd forms (`2>file`), heredoc bodies are data unless fed
+ * to a shell, and `$(…)`/backtick/process substitutions are judged as
+ * commands of their own. This is still a heuristic over shell text, never a
+ * sandbox; where an OS sandbox wraps the command, only what a sandbox
+ * cannot contain is named.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -31,165 +39,813 @@ export interface RiskOptions {
   sandboxed?: boolean;
 }
 
-const CREDENTIAL_PATTERNS: RegExp[] = [
-  /\.env(\.\w+)?\b/,
-  /\.ssh\b/,
-  /\bid_rsa\b/,
-  /\bid_ed25519\b/,
-  /\.aws\//,
-  /\.gnupg\//,
-  /(^|[\s/])credentials(\.json)?\b/,
-  /\bauth\.json\b/,
-  /service-account[^/\s]*\.json/,
-];
+/* ================================ lexer ================================ */
 
-const REMOTE_WRITE =
-  /(^|[\s;&|])ssh\s|\bscp\s|\bgit\s+(push|remote\s+(add|set-url|remove))\b|\bkubectl\s+(apply|delete|create|replace)\b|\bterraform\s+(apply|destroy)\b|\bdocker\s+(push|rmi)\b|\baws\s+\S+\s+\S*(create|delete|update|put|apply|deploy)\b/;
-
-const INSTALL =
-  /\b(npm|pnpm|yarn|bun)\s+(install|add|i|dlx)\b|\bpip3?\s+install\b|\bcargo\s+add\b|\bapt(-get)?\s+install\b|\bbrew\s+install\b/;
-
-const PIPE_TO_SHELL = /\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(bash|sh|zsh|fish)\b/;
-const ELEVATION = /(^|[;&|]\s*)sudo\b/;
-
-/** Split a command into simple segments on shell separators, respecting quotes. */
-function segments(command: string): string[] {
-  const out: string[] = [];
-  let current = "";
-  let quote: string | undefined;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote) {
-      current += ch;
-      if (ch === quote) quote = undefined;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === ";" || ch === "&" || ch === "|" || ch === "\n") {
-      if (current.trim()) out.push(current.trim());
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  if (current.trim()) out.push(current.trim());
-  return out;
+interface Segment {
+  words: string[];
+  redirects: { op: string; target?: string }[];
+  heredoc: boolean;
+  pipeToNext: boolean;
+  subs: Segment[][];
+  raw: string;
 }
-
-/** Whitespace-split one segment, keeping quoted runs as one word. */
-function words(segment: string): string[] {
-  const out: string[] = [];
-  let current = "";
-  let quote: string | undefined;
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i];
-    if (quote) {
-      if (ch === quote) quote = undefined;
-      else current += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current) out.push(current);
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  if (current) out.push(current);
-  return out;
-}
-
-const UNREADABLE_TARGET = /[$`~*{?[]/;
-
-/** Literal write targets named by one segment: redirects, `tee`, `sed -i` files, and writer operands. */
-function writeTargets(ws: string[]): string[] {
-  const targets: string[] = [];
-  for (let i = 0; i < ws.length; i++) {
-    const word = ws[i];
-    if (word === ">" || word === ">>") {
-      const next = ws[i + 1];
-      if (next && !next.startsWith("&")) targets.push(next);
-    } else if (/^>>?\S/.test(word) && word.length > 1) {
-      targets.push(word.replace(/^>>?/, ""));
-    }
-  }
-  const verb = ws.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
-  if (verb === "tee") {
-    for (const w of ws.slice(ws.indexOf("tee") + 1)) if (!w.startsWith("-")) targets.push(w);
-  }
-  if ((verb === "sed" || verb === "perl") && ws.some((w) => w === "-i" || w.startsWith("-i"))) {
-    const last = ws[ws.length - 1];
-    if (last && last !== verb) targets.push(last);
-  }
-  if (verb && ["cp", "mv", "rm", "mkdir", "touch", "install", "ln", "chmod", "chown"].includes(verb)) {
-    for (const w of ws.slice(ws.indexOf(verb) + 1)) if (!w.startsWith("-")) targets.push(w);
-  }
-  return targets.filter((t) => !t.startsWith("&") && t !== "/dev/null");
-}
-
-const CREDENTIAL_VAR = /\$(?:\{)?[A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|AUTH)[A-Za-z0-9_]*\}?/i;
-const ENV_READ = /\b(environ|getenv|process\.env)\b/;
-const ENV_PRINT_WORD = /\b(print|echo|console|puts|pprint|log)\b/;
 
 /**
- * Would this command *print* the environment (or a credential value from it)
- * rather than merely use it? Using a key — `curl -H "Authorization: Bearer
- * $API_KEY"` — is allowed; `env`, `printenv`, `echo $API_KEY`,
- * `python -c "print(os.environ)"` are not. In a shared process this is a
- * speed bump, not a boundary: it keeps credential values out of transcripts
- * and answers without scrubbing the environment commands legitimately use.
+ * Scan `input` into simple commands. Substitutions (`$(…)`, backticks,
+ * `<(…)`) are parsed recursively and attached to the segment whose word
+ * contained them; heredoc bodies are skipped as data (the segment records
+ * that it had one). Quotes are removed with concatenation, backslash escapes
+ * resolved, and unquoted `${IFS}`/`$IFS` treated as whitespace.
  */
-export function envLeakReason(command: string): string | undefined {
-  for (const segment of segments(command)) {
-    const ws = words(segment);
-    let verbIndex = 0;
-    while (verbIndex < ws.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[verbIndex]) || ws[verbIndex] === "command")) verbIndex++;
-    const verb = ws[verbIndex];
-    const rest = ws.slice(verbIndex + 1);
+function parseSegments(input: string): Segment[] {
+  const segments: Segment[] = [];
+  const n = input.length;
+  let i = 0;
+  let word = "";
+  let wordStarted = false;
+  let words: string[] = [];
+  let redirects: Segment["redirects"] = [];
+  let heredoc = false;
+  let subs: Segment[][] = [];
+  let segStart = 0;
+  let pendingRedirect: string | undefined;
+  let afterRedirect = false;
+  const heredocs: { delim: string; stripTabs: boolean }[] = [];
+  let heredocDelimFor: { stripTabs: boolean } | undefined;
 
-    if (verb === "printenv") return "would print the environment (which may include credentials)";
-    if (verb === "env") {
-      let i = 0;
-      while (i < rest.length) {
-        const word = rest[i];
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || word === "-i" || word === "-0" || word === "--ignore-environment" || word === "--") {
-          i++;
-        } else if (word === "-u" || word === "--unset" || word === "-C" || word === "--chdir") {
+  const flushWord = (): void => {
+    if (!wordStarted) return;
+    const value = word;
+    word = "";
+    wordStarted = false;
+    afterRedirect = false;
+    if (pendingRedirect !== undefined) {
+      redirects.push({ op: pendingRedirect, target: value });
+      if (pendingRedirect === "<<" || pendingRedirect === "<<-") {
+        heredoc = true;
+        if (heredocDelimFor) heredocs.push({ delim: value, stripTabs: heredocDelimFor.stripTabs });
+        heredocDelimFor = undefined;
+      }
+      pendingRedirect = undefined;
+    } else {
+      words.push(value);
+    }
+  };
+  const finishSegment = (pipeToNext: boolean): void => {
+    flushWord();
+    if (words.length > 0 || redirects.length > 0) {
+      segments.push({ words, redirects, heredoc, pipeToNext, subs, raw: input.slice(segStart, i) });
+    }
+    words = [];
+    redirects = [];
+    heredoc = false;
+    subs = [];
+    pendingRedirect = undefined;
+    afterRedirect = false;
+  };
+  /** Capture a parenthesised span starting just after the opening `(` at `from`; returns inner text and the index past `)`. */
+  const captureParens = (from: number): { inner: string; end: number } => {
+    let depth = 1;
+    let j = from;
+    let quote: string | undefined;
+    while (j < n) {
+      const c = input[j];
+      if (quote) {
+        if (c === "\\") {
+          j += 2;
+          continue;
+        }
+        if (c === quote) quote = undefined;
+        j++;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        quote = c;
+        j++;
+        continue;
+      }
+      if (c === "\\") {
+        j += 2;
+        continue;
+      }
+      if (c === "(") depth++;
+      else if (c === ")") {
+        depth--;
+        if (depth === 0) break;
+      }
+      j++;
+    }
+    return { inner: input.slice(from, j), end: Math.min(j + 1, n) };
+  };
+  const captureSubstitution = (openLen: number): void => {
+    const { inner, end } = captureParens(i + openLen);
+    subs.push(parseSegments(inner));
+    word += input.slice(i, end);
+    wordStarted = true;
+    i = end;
+  };
+  const skipHeredocBodies = (): void => {
+    for (const hd of heredocs.splice(0)) {
+      while (i < n) {
+        const nl = input.indexOf("\n", i);
+        const lineEnd = nl < 0 ? n : nl;
+        let line = input.slice(i, lineEnd);
+        if (hd.stripTabs) line = line.replace(/^\t+/, "");
+        i = nl < 0 ? n : nl + 1;
+        if (line.replace(/\r$/, "") === hd.delim) break;
+      }
+    }
+  };
+
+  while (i < n) {
+    const ch = input[i];
+    // Unquoted ${IFS}/$IFS is whitespace to the shell.
+    if (ch === "$" && (input.startsWith("${IFS}", i) || (input.startsWith("$IFS", i) && !/[A-Za-z0-9_]/.test(input[i + 4] ?? "")))) {
+      flushWord();
+      i += input.startsWith("${IFS}", i) ? 6 : 4;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "(") {
+      captureSubstitution(2);
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "'") {
+      wordStarted = true;
+      i += 2;
+      while (i < n && input[i] !== "'") {
+        if (input[i] === "\\" && i + 1 < n) {
+          const esc = input[i + 1];
+          word += esc === "n" ? "\n" : esc === "t" ? "\t" : esc;
           i += 2;
         } else {
-          break;
+          word += input[i];
+          i++;
         }
       }
-      if (i >= rest.length) return "would print the environment (which may include credentials)";
+      i++;
+      continue;
     }
-    if (verb === "set" && rest.length === 0) return "would print shell variables";
-    if ((verb === "export" || verb === "declare" || verb === "typeset") && rest.some((w) => /^-[a-z]*[px]/.test(w))) {
-      return "would print exported shell variables";
+    if (ch === "`") {
+      const close = input.indexOf("`", i + 1);
+      const end = close < 0 ? n : close + 1;
+      subs.push(parseSegments(input.slice(i + 1, close < 0 ? n : close)));
+      word += input.slice(i, end);
+      wordStarted = true;
+      i = end;
+      continue;
     }
-    if (verb === "compgen" && rest.some((w) => /^-[a-z]+$/.test(w) && (w.includes("e") || w.includes("v")))) {
-      return "would list shell variable names";
+    if (ch === "'") {
+      wordStarted = true;
+      i++;
+      while (i < n && input[i] !== "'") {
+        word += input[i];
+        i++;
+      }
+      i++;
+      continue;
     }
-    if (verb === "ps" && rest.some((w) => /^-?[a-z]+$/.test(w) && w.replace("-", "").includes("e"))) {
-      return "would print process environments (which may include credentials)";
+    if (ch === '"') {
+      wordStarted = true;
+      i++;
+      while (i < n && input[i] !== '"') {
+        const c = input[i];
+        if (c === "\\" && i + 1 < n && ['"', "\\", "$", "`", "\n"].includes(input[i + 1])) {
+          if (input[i + 1] !== "\n") word += input[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === "$" && input[i + 1] === "(") {
+          const { inner, end } = captureParens(i + 2);
+          subs.push(parseSegments(inner));
+          word += input.slice(i, end);
+          i = end;
+          continue;
+        }
+        if (c === "`") {
+          const close = input.indexOf("`", i + 1);
+          const end = close < 0 ? n : close + 1;
+          subs.push(parseSegments(input.slice(i + 1, close < 0 ? n : close)));
+          word += input.slice(i, end);
+          i = end;
+          continue;
+        }
+        word += c;
+        i++;
+      }
+      i++;
+      continue;
     }
-    if (/\$\{!/.test(segment)) return "would expand variable names indirectly";
-    if (/\/[^\s]*environ\b/.test(segment)) return "would read a process environment file";
-    if (CREDENTIAL_VAR.test(segment) && verb && ["echo", "printf", "cat", "head", "tail", "less", "more", "tee"].includes(verb)) {
-      return "would print a credential variable's value";
+    if (ch === "\\") {
+      if (i + 1 < n) {
+        if (input[i + 1] !== "\n") {
+          word += input[i + 1];
+          wordStarted = true;
+        }
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
     }
-    if (ENV_READ.test(segment) && ENV_PRINT_WORD.test(segment)) {
-      return "would print environment values (which may include credentials)";
+    if (ch === "#" && !wordStarted) {
+      while (i < n && input[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flushWord();
+      i++;
+      continue;
+    }
+    if (ch === "\n") {
+      finishSegment(false);
+      i++;
+      skipHeredocBodies();
+      segStart = i;
+      continue;
+    }
+    if (ch === ";") {
+      finishSegment(false);
+      i++;
+      segStart = i;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      finishSegment(false);
+      i++;
+      segStart = i;
+      continue;
+    }
+    if (ch === "&") {
+      if (afterRedirect && /[\d-]/.test(input[i + 1] ?? "")) {
+        word += "&";
+        wordStarted = true;
+        i++;
+        continue;
+      }
+      if (input[i + 1] === "&") {
+        finishSegment(false);
+        i += 2;
+        segStart = i;
+        continue;
+      }
+      if (input[i + 1] === ">") {
+        if (/^\d+$/.test(word)) {
+          word = "";
+          wordStarted = false;
+        } else {
+          flushWord();
+        }
+        pendingRedirect = input[i + 2] === ">" ? "&>>" : "&>";
+        afterRedirect = true;
+        i += pendingRedirect.length;
+        continue;
+      }
+      finishSegment(false);
+      i++;
+      segStart = i;
+      continue;
+    }
+    if (ch === "|") {
+      const dbl = input[i + 1] === "|";
+      finishSegment(!dbl);
+      i += dbl ? 2 : 1;
+      segStart = i;
+      continue;
+    }
+    if (ch === ">") {
+      if (/^\d+$/.test(word)) {
+        word = "";
+        wordStarted = false;
+      } else {
+        flushWord();
+      }
+      pendingRedirect = input[i + 1] === ">" ? ">>" : ">";
+      afterRedirect = true;
+      i += pendingRedirect.length;
+      continue;
+    }
+    if (ch === "<") {
+      if (input[i + 1] === "(") {
+        captureSubstitution(2);
+        continue;
+      }
+      if (/^\d+$/.test(word)) {
+        word = "";
+        wordStarted = false;
+      } else {
+        flushWord();
+      }
+      if (input[i + 1] === "<" && input[i + 2] === "<") {
+        pendingRedirect = "<<<";
+        i += 3;
+      } else if (input[i + 1] === "<") {
+        pendingRedirect = input[i + 2] === "-" ? "<<-" : "<<";
+        heredocDelimFor = { stripTabs: pendingRedirect === "<<-" };
+        i += pendingRedirect.length;
+      } else {
+        pendingRedirect = "<";
+        i++;
+      }
+      afterRedirect = true;
+      continue;
+    }
+    word += ch;
+    wordStarted = true;
+    i++;
+  }
+  finishSegment(false);
+  return segments;
+}
+
+/* ============================ verb peeling ============================ */
+
+const basenameOf = (word: string): string => word.split("/").pop() ?? word;
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** Advance past a wrapper option at index `i`, plus its separate value word when it is not attached with `=`. */
+function skipValue(_words: string[], i: number, attached: boolean): number {
+  return attached ? i + 1 : i + 2;
+}
+
+interface Peeled {
+  verb: string;
+  verbWord: string;
+  args: string[];
+  elevation: boolean;
+  chdir: boolean;
+  unreadableVerb: boolean;
+}
+
+const VALUE_OPTS = new Set(["-u", "-g", "-h", "-p", "-C", "-T", "-n", "-c", "-k", "-s", "-E", "-w", "-I", "-j", "-a", "-d", "-L", "-m", "-t", "-P", "--user", "--group", "--host", "--prompt", "--signal", "--kill-after"]);
+
+/**
+ * Reduce a segment's words to the command that will actually run: leading
+ * assignments aside, wrappers peel (`env`, `timeout`, `nice`, `stdbuf`,
+ * `flock`, `ionice`, `taskset`, `setsid`, `nohup`, `xargs`, `command`,
+ * `exec`, `builtin`, `time`) and `sudo`/`doas` record elevation while
+ * peeling past it, so the run checks see the command under the wrapper too.
+ */
+function peelVerb(rawWords: string[]): Peeled {
+  let words = rawWords;
+  let i = 0;
+  let elevation = false;
+  let chdir = false;
+  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+  for (let guard = 0; guard < 24; guard++) {
+    const w = words[i];
+    if (w === undefined) break;
+    const base = basenameOf(w);
+    const rest = words.slice(i + 1);
+    switch (base) {
+      case "sudo":
+      case "doas": {
+        elevation = true;
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          const opt = words[j];
+          j = skipValue(words, j, opt.includes("=") || (opt.length > 2 && !VALUE_OPTS.has(opt)));
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        continue;
+      }
+      case "env": {
+        let j = i + 1;
+        let spliced = false;
+        while (j < words.length) {
+          const a = words[j];
+          if (ASSIGNMENT.test(a)) {
+            j++;
+          } else if (a === "-i" || a === "-0" || a === "--ignore-environment" || a === "--") {
+            j++;
+          } else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
+            j = skipValue(words, j, a.includes("="));
+          } else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
+            chdir = true;
+            j = skipValue(words, j, a.includes("="));
+          } else if (a === "-S" || a === "--split-string") {
+            const parts = (words[j + 1] ?? "").split(/\s+/).filter(Boolean);
+            words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
+            spliced = true;
+            break;
+          } else {
+            break;
+          }
+        }
+        if (spliced) continue;
+        if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false };
+        i = j;
+        continue;
+      }
+      case "command": {
+        if (rest.some((a) => a === "-v" || a === "-V")) return { verb: "command", verbWord: w, args: rest, elevation, chdir, unreadableVerb: false };
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") j++;
+        if (words[j] === "--") j++;
+        i = j;
+        continue;
+      }
+      case "exec": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = words[j] === "-a" ? j + 2 : j + 1;
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        continue;
+      }
+      case "timeout": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipValue(words, j, words[j].includes("=") || (words[j].length > 2 && !VALUE_OPTS.has(words[j])));
+        }
+        if (words[j] === "--") j++;
+        j++; // the duration
+        i = j;
+        continue;
+      }
+      case "nice": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-")) {
+          j = skipValue(words, j, words[j].includes("=") || words[j].length > 2);
+        }
+        i = j;
+        continue;
+      }
+      case "stdbuf": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-")) {
+          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
+        }
+        i = j;
+        continue;
+      }
+      case "ionice": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-")) {
+          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
+        }
+        i = j;
+        continue;
+      }
+      case "taskset": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-")) {
+          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
+        }
+        j++; // the cpu mask
+        i = j;
+        continue;
+      }
+      case "flock": {
+        if (rest.includes("-c")) return { verb: "flock", verbWord: w, args: rest, elevation, chdir, unreadableVerb: false };
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-")) {
+          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
+        }
+        j++; // the lock file
+        i = j;
+        continue;
+      }
+      case "xargs": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-")) {
+          const a = words[j];
+          j = VALUE_OPTS.has(a) || a === "-I" || a === "-n" || a === "-P" || a === "-s" || a === "-L" || a === "-E" || a === "-d" || a === "-a" ? j + 2 : j + 1;
+        }
+        i = j;
+        continue;
+      }
+      case "setsid":
+      case "nohup":
+      case "time": {
+        let j = i + 1;
+        if (base === "setsid") {
+          while (j < words.length && words[j].startsWith("-")) j++;
+          if (words[j] === "--") j++;
+        }
+        i = j;
+        continue;
+      }
+      case "builtin": {
+        i += 1;
+        continue;
+      }
+      default:
+        break;
+    }
+    break;
+  }
+  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+  const verbWord = words[i] ?? "";
+  return {
+    verb: basenameOf(verbWord),
+    verbWord,
+    args: words.slice(i + 1),
+    elevation,
+    chdir,
+    unreadableVerb: i < words.length && /[$`]/.test(verbWord),
+  };
+}
+
+/** The subcommand of a `git` invocation, skipping global options (`-C path`, `-c k=v`, …). */
+function gitSubcommand(args: string[]): { sub: string; rest: string[] } {
+  const valueOpts = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"]);
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (!a.startsWith("-")) break;
+    i += valueOpts.has(a) && !a.includes("=") ? 2 : 1;
+  }
+  return { sub: args[i] ?? "", rest: args.slice(i + 1) };
+}
+
+/* ============================ judge helpers ============================ */
+
+const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|AUTH)/i;
+const CREDENTIAL_EXACT = new Set(["DATABASE_URL", "DATABASE_URI", "DB_URL", "DSN"]);
+
+function isCredentialVar(name: string): boolean {
+  return CREDENTIAL_NAME.test(name) || CREDENTIAL_EXACT.has(name.toUpperCase());
+}
+
+function varRefs(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/\$\{!?([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)/g)) {
+    out.push(m[1] ?? m[2]);
+  }
+  return out;
+}
+
+/**
+ * Whether a word (or one path segment of it) names a credential file.
+ * Segment-wise and case-insensitive, so `~/.SSH/ID_RSA` matches while
+ * `process.env.NODE_ENV` and `.env.example` do not.
+ */
+function isCredentialWord(word: string): boolean {
+  const lower = word.toLowerCase();
+  const segments = lower.split(/[/\s'";:]+/).filter(Boolean);
+  for (const s of segments) {
+    if (s === ".envrc" || s === ".netrc" || s === ".pgpass" || s === ".npmrc") return true;
+    if (s === ".env") return true;
+    if (s.startsWith(".env.") && !s.startsWith(".env.example") && !s.startsWith(".env.sample") && !s.startsWith(".env.template")) return true;
+    if (s === ".ssh" || s === ".aws" || s === ".gnupg") return true;
+    if (s.startsWith("id_rsa") || s.startsWith("id_ed25519") || s.startsWith("id_ecdsa") || s.startsWith("id_dsa")) return true;
+    if (s === "credentials" || s === "credentials.json" || s === "auth.json") return true;
+    if (/^service-account[^/]*\.json$/.test(s)) return true;
+  }
+  if (lower.includes("/.docker/") && segments.includes("config.json")) return true;
+  if (lower.includes("/.kube/") && segments.includes("config")) return true;
+  if (lower.includes("/gh/") && segments.includes("hosts.yml")) return true;
+  return false;
+}
+
+const PRINT_VERBS = new Set(["echo", "printf", "cat", "head", "tail", "less", "more", "tee"]);
+const ENV_PRINT_WORD = /\b(print|echo|console|puts|pprint|log|write|stdout)\b/;
+
+interface JudgeState {
+  dirKnown: boolean;
+  /** Variable name → its value derives from a credential-named variable. */
+  env: Map<string, boolean>;
+}
+
+/** Record leading `NAME=value` assignments (and `export NAME=value` forms) into the tracked env. */
+function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void {
+  const record = (word: string): void => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word);
+    if (!m) return;
+    const derived = varRefs(m[2]).some((name) => isCredentialVar(name) || state.env.get(name) === true);
+    state.env.set(m[1], derived);
+  };
+  for (const w of seg.words) {
+    if (!ASSIGNMENT.test(w)) break;
+    record(w);
+  }
+  if (["export", "declare", "local", "readonly", "typeset"].includes(peeled.verb)) {
+    for (const a of peeled.args) record(a);
+  }
+}
+
+/**
+ * Would this segment *print* the environment (or a credential value from
+ * it) rather than merely use it? Using a key — `curl -H "Authorization:
+ * Bearer $API_KEY"` — is allowed; `env`, `printenv`, `echo $API_KEY`,
+ * `K=$API_KEY; echo $K`, `python -c "print(os.environ)"` are not. In a
+ * shared process this is a speed bump, not a boundary: it keeps credential
+ * values out of transcripts and answers without scrubbing the environment
+ * commands legitimately use.
+ */
+function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): string | undefined {
+  const { verb, args } = peeled;
+  if (verb === "printenv") return "would print the environment (which may include credentials)";
+  if (verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
+    return "would print the environment (which may include credentials)";
+  }
+  if (verb === "set" && args.length === 0) return "would print shell variables";
+  if ((verb === "export" || verb === "declare" || verb === "typeset") && args.some((w) => /^-[a-z]*[px]/.test(w))) {
+    return "would print exported shell variables";
+  }
+  if (verb === "compgen" && args.some((w) => /^-[a-z]+$/.test(w) && (w.includes("e") || w.includes("v")))) {
+    return "would list shell variable names";
+  }
+  if (verb === "ps" && args.some((w) => /^-?[a-z]+$/.test(w) && w.replace("-", "").includes("e"))) {
+    return "would print process environments (which may include credentials)";
+  }
+  if (seg.raw.includes("${!")) return "would expand variable names indirectly";
+  for (const w of [...seg.words, ...seg.redirects.map((r) => r.target ?? "")]) {
+    const parts = w.split("/");
+    if (parts.length > 1 && parts.includes("environ")) return "would read a process environment file";
+  }
+  if (verb && PRINT_VERBS.has(verb)) {
+    for (const a of args) {
+      if (varRefs(a).some((name) => isCredentialVar(name) || state.env.get(name) === true)) {
+        return "would print a credential variable's value";
+      }
     }
   }
+  // Interpreter payloads: printing the whole environment, or a named
+  // credential variable out of it. Reading one named ordinary variable
+  // (process.env.NODE_ENV) to use it is not a leak.
+  const payload = seg.raw;
+  if (ENV_PRINT_WORD.test(payload)) {
+    const wholeEnv = /(os\.environ|process\.env)(?![\w.\[])/.test(payload);
+    const named = [...payload.matchAll(/(?:environ\s*\[\s*['"]|env\.|getenv\(\s*['"])([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
+    if (wholeEnv || named.some(isCredentialVar)) return "would print environment values (which may include credentials)";
+  }
   return undefined;
+}
+
+/** Would this segment print the environment? Exported for tests/callers that judge one command string. */
+export function envLeakReason(command: string): string | undefined {
+  const state: JudgeState = { dirKnown: true, env: new Map() };
+  const walk = (segs: Segment[]): string | undefined => {
+    for (const seg of segs) {
+      const peeled = peelVerb(seg.words);
+      trackAssignments(seg, peeled, state);
+      const leak = envLeakForSegment(seg, peeled, state);
+      if (leak) return leak;
+      for (const sub of seg.subs) {
+        const found = walk(sub);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  return walk(parseSegments(command));
+}
+
+const SHELL_VERBS = new Set(["bash", "sh", "zsh", "fish", "dash"]);
+const REMOTE_SUBCOMMANDS: Record<string, Set<string>> = {
+  kubectl: new Set(["apply", "create", "delete", "replace", "patch", "edit"]),
+  terraform: new Set(["apply", "destroy"]),
+  docker: new Set(["push", "rmi"]),
+};
+
+function remoteReason(peeled: Peeled): string | undefined {
+  const { verb, args } = peeled;
+  const firstArg = args.find((a) => !a.startsWith("-")) ?? "";
+  if (verb === "git") {
+    const { sub, rest } = gitSubcommand(args);
+    if (sub === "push") return "writes somewhere remote (not this machine)";
+    if (sub === "remote" && ["add", "set-url", "remove", "rm"].includes(rest.find((a) => !a.startsWith("-")) ?? "")) {
+      return "writes somewhere remote (not this machine)";
+    }
+    return undefined;
+  }
+  if (verb === "ssh" || verb === "scp") return "writes somewhere remote (not this machine)";
+  if (REMOTE_SUBCOMMANDS[verb]?.has(firstArg)) return "writes somewhere remote (not this machine)";
+  if (verb === "aws") {
+    const words = args.filter((a) => !a.startsWith("-"));
+    if (words.slice(0, 2).some((w) => /(create|delete|update|put|apply|deploy|sync)/.test(w))) {
+      return "writes somewhere remote (not this machine)";
+    }
+    return undefined;
+  }
+  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && firstArg === "publish") {
+    return "writes somewhere remote (not this machine)";
+  }
+  if (verb === "cargo" && firstArg === "publish") return "writes somewhere remote (not this machine)";
+  if (verb === "gem" && firstArg === "push") return "writes somewhere remote (not this machine)";
+  if (verb === "twine" && firstArg === "upload") return "writes somewhere remote (not this machine)";
+  return undefined;
+}
+
+function installReason(peeled: Peeled): string | undefined {
+  const { verb, args } = peeled;
+  const first = args.find((a) => !a.startsWith("-")) ?? "";
+  const second = args.filter((a) => !a.startsWith("-"))[1] ?? "";
+  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "dlx"].includes(first)) return "installs software";
+  if ((verb === "pip" || verb === "pip3") && first === "install") return "installs software";
+  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add")) return "installs software";
+  if (verb === "poetry" && (first === "add" || first === "install")) return "installs software";
+  if (verb === "cargo" && first === "add") return "installs software";
+  if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") return "installs software";
+  if (verb === "go" && first === "install") return "installs software";
+  return undefined;
+}
+
+const INLINE_WRITE_TOKENS = /writeFile|createWriteStream|appendFile|writeFileSync|appendFileSync|\bopen\s*\(|write_text|write_bytes|os\.remove|shutil\.|mkdir|rmSync|unlink|renameSync|File\.write|IO\.write/;
+
+function inlineWriteReason(peeled: Peeled): string | undefined {
+  if (!["node", "nodejs", "python", "python3", "ruby", "php"].includes(peeled.verb)) return undefined;
+  const hasCodeFlag = peeled.args.some((a) => a === "-e" || a === "-c" || a === "-p" || a === "--eval" || a === "-pe");
+  if (!hasCodeFlag) return undefined;
+  if (INLINE_WRITE_TOKENS.test(peeled.args.join(" "))) return "runs inline code that writes files, whose targets cannot be read from the text";
+  return undefined;
+}
+
+/** Non-option operands of a writer/package-manager invocation, `--` respected. */
+function operands(args: string[]): string[] {
+  const out: string[] = [];
+  let afterDashes = false;
+  for (const a of args) {
+    if (!afterDashes && a === "--") {
+      afterDashes = true;
+    } else if (!afterDashes && a.startsWith("-") && a.length > 1) {
+      continue;
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+/** Destination operands of a cp/mv/rsync-style invocation: the `-t`/`--target-directory` value, else the last operand. */
+function destinationOperand(args: string[]): string | undefined {
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "-t" || a === "--target-directory") return args[k + 1];
+    if (a.startsWith("--target-directory=")) return a.slice("--target-directory=".length) || undefined;
+    if (a === "--") break;
+  }
+  const ops = operands(args);
+  return ops.length > 0 ? ops[ops.length - 1] : undefined;
+}
+
+/** Files a `sed -i`/`perl -i` invocation edits: every operand after the script. */
+function inPlaceFiles(args: string[]): string[] {
+  const inPlace = args.some((a) => a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place="));
+  if (!inPlace) return [];
+  const files: string[] = [];
+  let scriptSeen = false;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "-e" || a === "-f") {
+      scriptSeen = true;
+      k++;
+      continue;
+    }
+    if (!scriptSeen) {
+      if (a.startsWith("-")) continue;
+      scriptSeen = true;
+      continue;
+    }
+    if (!a.startsWith("-")) files.push(a);
+  }
+  return files;
+}
+
+/** Write targets named by one segment (destinations and removals, never read sources). */
+function writeTargetsFor(seg: Segment, peeled: Peeled): string[] {
+  const targets: string[] = [];
+  for (const r of seg.redirects) {
+    if ([">", ">>", "&>", "&>>"].includes(r.op) && r.target && !r.target.startsWith("&") && !/^\d+$/.test(r.target) && r.target !== "/dev/null") {
+      targets.push(r.target);
+    }
+  }
+  const { verb, args } = peeled;
+  if (verb === "tee") {
+    targets.push(...operands(args));
+  } else if (verb === "cp" || verb === "install") {
+    const dest = destinationOperand(args);
+    if (dest) targets.push(dest);
+  } else if (verb === "mv" || verb === "rm" || verb === "mkdir" || verb === "touch" || verb === "truncate" || verb === "chmod" || verb === "chown") {
+    targets.push(...operands(args));
+  } else if (verb === "ln") {
+    const dest = destinationOperand(args);
+    if (dest) targets.push(dest);
+  } else if (verb === "rsync") {
+    const dest = destinationOperand(args);
+    if (dest) targets.push(dest);
+  } else if (verb === "dd") {
+    for (const a of args) if (a.startsWith("of=")) targets.push(a.slice(3));
+  }
+  if (verb === "sed" || verb === "perl") targets.push(...inPlaceFiles(args));
+  if (verb === "find") {
+    const at = args.findIndex((a) => a === "-exec" || a === "-execdir");
+    if (at >= 0) {
+      const inner: string[] = [];
+      for (const a of args.slice(at + 1)) {
+        if (a === ";" || a === "+") break;
+        inner.push(a);
+      }
+      if (inner.length > 0) {
+        const innerPeeled = peelVerb(inner);
+        targets.push(...writeTargetsFor({ words: inner, redirects: [], heredoc: false, pipeToNext: false, subs: [], raw: inner.join(" ") }, innerPeeled));
+      }
+    }
+  }
+  return targets.filter((t) => t !== "" && t !== "/dev/null");
 }
 
 type WriteVerdict = "ok" | "outside" | "protected";
@@ -207,13 +863,13 @@ function writeVerdict(target: string, cwd: string, roots: readonly string[]): Wr
   const absolute = landingPath(cwd, target);
   if (absolute === "/dev/null") return "ok";
   const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
-  const tempRoots = new Set([fsRealTmp(), realPathOrSelf("/tmp")]);
+  const tempRootSet = new Set([fsRealTmp(), realPathOrSelf("/tmp")]);
   for (const root of roots) {
     const real = realPathOrSelf(root);
-    if (tempRoots.has(real)) continue;
+    if (tempRootSet.has(real)) continue;
     if (under(real)) return hasProtectedSegment(path.relative(real, absolute)) ? "protected" : "ok";
   }
-  if (roots.some((root) => tempRoots.has(realPathOrSelf(root)) && under(realPathOrSelf(root)))) return "ok";
+  if (roots.some((root) => tempRootSet.has(realPathOrSelf(root)) && under(realPathOrSelf(root)))) return "ok";
   return under(fsRealTmp()) ? "ok" : "outside";
 }
 
@@ -229,43 +885,99 @@ function fsRealTmp(): string {
   return cachedTmp;
 }
 
-export function commandRisk(command: string, options: RiskOptions): Risk | undefined {
-  if (hasHiddenControl(command)) return { reason: "contains hidden control or bidi characters" };
-  if (PIPE_TO_SHELL.test(command)) return { reason: "pipes a downloaded script into a shell" };
-  if (ELEVATION.test(command)) return { reason: "uses sudo" };
-  if (INSTALL.test(command)) return { reason: "installs software" };
-  if (CREDENTIAL_PATTERNS.some((pattern) => pattern.test(command))) return { reason: "touches a credential file" };
-  const envLeak = envLeakReason(command);
-  if (envLeak) return { reason: envLeak };
-  if (REMOTE_WRITE.test(command)) return { reason: "writes somewhere remote (not this machine)" };
-  if (options.sandboxed) return undefined;
-  // After a cd/pushd/popd segment the command's directory is unknown (each
-  // segment is judged from its text alone), so a later relative target
-  // cannot be judged where it lands — ask, like an unreadable spelling.
-  let directoryKnown = true;
-  for (const segment of segments(command)) {
-    const ws = words(segment);
-    const verbIndex = ws.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
-    const verb = (verbIndex >= 0 ? ws[verbIndex] : "").replace(/^\(+/, "");
-    if (["cd", "pushd", "popd"].includes(verb) || (verb === "builtin" && ws[verbIndex + 1] === "cd")) {
-      directoryKnown = false;
-      continue;
+const UNREADABLE_TARGET = /[$`~*{?[]/;
+
+interface JudgeContext {
+  cwd: string;
+  writableRoots: readonly string[];
+  sandboxed: boolean;
+}
+
+function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: JudgeContext): Risk | undefined {
+  trackAssignments(seg, peeled, state);
+  if (peeled.unreadableVerb) {
+    return { reason: `runs a command named by a variable or substitution (${peeled.verbWord}), whose identity cannot be read from the text` };
+  }
+  if (peeled.elevation) return { reason: "uses sudo" };
+  const allWords = [...seg.words, ...seg.redirects.map((r) => r.target ?? "")];
+  if (allWords.some(isCredentialWord)) return { reason: "touches a credential file" };
+  const leak = envLeakForSegment(seg, peeled, state);
+  if (leak) return { reason: leak };
+  const remote = remoteReason(peeled);
+  if (remote) return { reason: remote };
+  const install = installReason(peeled);
+  if (install) return { reason: install };
+  if (SHELL_VERBS.has(peeled.verb)) {
+    const stdinRedirect = seg.redirects.some((r) => r.op === "<" && r.target && r.target !== "/dev/null");
+    if (seg.heredoc || stdinRedirect) return { reason: "reads its script from stdin, which cannot be judged from the text" };
+    if (seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
+      return { reason: "pipes a downloaded script into a shell" };
     }
-    for (const target of writeTargets(ws)) {
-      if (UNREADABLE_TARGET.test(target)) {
-        return { reason: `writes to a path spelled with a variable or glob (${target})` };
-      }
-      if (!directoryKnown && !path.isAbsolute(target)) {
-        return { reason: `writes to a relative path after cd, whose directory is unknown (${target})` };
-      }
-      const verdict = writeVerdict(target, options.cwd, options.writableRoots);
-      if (verdict === "protected") {
-        return { reason: `writes into a repository's .git or .pi (${target})` };
-      }
-      if (verdict === "outside") {
-        return { reason: `writes outside the allowed folders (${target})` };
-      }
+  }
+  if (peeled.verb === "eval" && seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
+    return { reason: "pipes a downloaded script into a shell" };
+  }
+  if (ctx.sandboxed) return undefined;
+  const inline = inlineWriteReason(peeled);
+  if (inline) return { reason: inline };
+  // A mutating `git config` writes the repository's .git/config wherever
+  // it runs; its targets are not path operands to judge.
+  if (peeled.verb === "git") {
+    const { sub, rest } = gitSubcommand(peeled.args);
+    const nonOpts = rest.filter((a) => !a.startsWith("-"));
+    const mutating =
+      rest.some((a) => ["--unset", "--unset-all", "--remove-section", "--rename-section", "--add"].includes(a)) || nonOpts.length >= 2;
+    if (sub === "config" && mutating) return { reason: "writes into a repository's .git/config (git config)" };
+  }
+  const targets = writeTargetsFor(seg, peeled);
+  // rsync to a remote destination is a remote write wherever it lands.
+  if (peeled.verb === "rsync") {
+    const dest = destinationOperand(peeled.args);
+    if (dest && /^[^/\s]+:/.test(dest)) return { reason: "writes somewhere remote (not this machine)" };
+  }
+  for (const target of targets) {
+    if (UNREADABLE_TARGET.test(target)) {
+      return { reason: `writes to a path spelled with a variable or glob (${target})` };
+    }
+    if (!state.dirKnown && !path.isAbsolute(target)) {
+      return { reason: `writes to a relative path after cd, whose directory is unknown (${target})` };
+    }
+    const verdict = writeVerdict(target, ctx.cwd, ctx.writableRoots);
+    if (verdict === "protected") {
+      return { reason: `writes into a repository's .git or .pi (${target})` };
+    }
+    if (verdict === "outside") {
+      return { reason: `writes outside the allowed folders (${target})` };
     }
   }
   return undefined;
+}
+
+function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk | undefined {
+  let prevVerb = "";
+  let prevPipe = false;
+  for (const seg of segments) {
+    const peeled = peelVerb(seg.words);
+    // Pipe into a shell: the previous segment's output is this one's stdin.
+    if (prevPipe && (prevVerb === "curl" || prevVerb === "wget") && SHELL_VERBS.has(peeled.verb)) {
+      return { reason: "pipes a downloaded script into a shell" };
+    }
+    const risk = judgeSegment(seg, peeled, state, ctx);
+    if (risk) return risk;
+    if (peeled.chdir || ["cd", "pushd", "popd"].includes(peeled.verb)) state.dirKnown = false;
+    for (const sub of seg.subs) {
+      const found = judgeList(sub, { dirKnown: true, env: new Map(state.env) }, ctx);
+      if (found) return found;
+    }
+    prevVerb = peeled.verb;
+    prevPipe = seg.pipeToNext;
+  }
+  return undefined;
+}
+
+export function commandRisk(command: string, options: RiskOptions): Risk | undefined {
+  if (hasHiddenControl(command)) return { reason: "contains hidden control or bidi characters" };
+  const ctx: JudgeContext = { cwd: options.cwd, writableRoots: options.writableRoots, sandboxed: options.sandboxed ?? false };
+  const state: JudgeState = { dirKnown: true, env: new Map() };
+  return judgeList(parseSegments(command), state, ctx);
 }

@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- Fresh `ct_try`/`ct_explore` sessions now actually load their guard and
+  prompt: the loader is reloaded and verified before the session starts
+  (Pi does not reload a caller-supplied loader, so earlier builds ran
+  unguarded), and project settings from a scratch copy are never trusted
+  (`shellPath`/package installs in a cloned repo's `.pi/settings.json`
+  cannot configure the host). `ct_try`'s sandbox no longer grants the real
+  build-tool caches.
+- Fail-before proof is per test file, on a built base: each new test is
+  overlaid alone on the base tree (build run first, rebuilt after overlay,
+  today's runner config and lockfiles overlaid) and must fail there on its
+  own account — a baseline run without it attributes the failure. A sibling
+  vacuous test, a structural load death (missing export, missing fixture),
+  or a build-to-test pipeline can no longer prove anything. Proof keys are
+  per file and cover runner configs (`conftest.py`, `.mocharc.*`, dot-rc)
+  and every lockfile.
+- `commandRisk` is a shell lexer, not text patterns: quotes/concatenation
+  and `${IFS}` are normalized, wrapper verbs peel to the real command,
+  elevation is caught through wrappers, fd redirects (`2>file`), `dd of=`,
+  `sed -i` file lists, `git -C` remote writes, credential files by segment
+  and case, and environment printing through assignments are all judged;
+  comments, heredoc data, `.env.example`, and ordinary `process.env.X`
+  reads are no longer false asks.
+- The sandbox denies `.git`/`.pi` whether or not they exist yet, so a
+  sandboxed shell cannot create `.pi/extensions/` in a repository that has
+  none. Mode-only changes (exec bit, file↔link) are changes: the gate
+  judges them, `treeHash` moves, and commit offers them. `/contract:check`
+  only moves the phase when the record it judged is still the record on
+  disk (a successor build or re-freeze underneath is reported, not
+  overwritten), and never marks a planning contract done.
 - Initial release of the spec-first flow: planning mode in the current
   conversation (planner prompt carried over from pi-plan-build, file writes
   refused, shell sandboxed or asked about), `ct_try` experiments in a scratch

@@ -27,10 +27,12 @@ parts that actually buy quality and drops the ceremony:
 4. **The gate decides "done", not the builder.** `ct_done` runs the gate in a
    private copy: format, build, the suite, lint, hygiene (secrets, conflict
    markers), weakened-test checks — and the **fail-before proof**: each new
-   test is run against the code as it was before the change and must fail
-   there, then pass on the build. (A test that cannot even load on the old
-   code because it imports a file this change adds proves nothing and fails
-   the gate — test through an entry point that already existed.) Failures come back to the builder in its
+   test file is overlaid alone on a built copy of the code as it was before
+   the change and must fail there on its own account (a baseline run without
+   it attributes the failure), then pass on the build. (A test that cannot
+   even load on the old code — importing a file this change adds, or an
+   export it adds to an existing file — proves nothing and fails the gate:
+   test through an entry point that already existed.) Failures come back to the builder in its
    session; a build that stops getting less red pauses for you.
 5. **Commit when ready.** `/contract:commit` commits exactly the contract's
    files, after you confirm.

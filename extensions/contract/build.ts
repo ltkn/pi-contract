@@ -268,6 +268,18 @@ export function registerBuild(pi: ExtensionAPI): void {
         if (choice !== "Gate it anyway") return;
       }
       const change = readChange(ctx.cwd, active.name);
+      // Snapshot the state this verdict will judge, before the long gate
+      // runs: if a build starts, a contract closes, or a same-name contract
+      // re-freezes underneath, this verdict must not move the successor's
+      // phase (marking a live build `done` would let commit close the
+      // contract under its builder). A planning contract never advances —
+      // no builder has run, so there is nothing to call done.
+      const snapshot = {
+        name: active.name,
+        phase: active.phase,
+        builderSession: active.builderSession,
+        generation: change?.specGeneration ?? 0,
+      };
       ctx.ui.notify("Contract: gate running…", "info");
       let gate: Awaited<ReturnType<typeof runGate>>;
       try {
@@ -279,11 +291,17 @@ export function registerBuild(pi: ExtensionAPI): void {
       // A check is a verdict either way: move the phase so the footer and
       // the commit step agree with it — pass advances to done, a fail on a
       // done contract drops it back to paused (the built tree no longer
-      // matches the verdict that closed it). Re-read first — ownership may
-      // have moved while the gate ran, and the fresh record is the one to move.
+      // matches the verdict that closed it). Only when the record is still
+      // exactly the one judged.
       const now = readActive(ctx.cwd);
-      if (now?.name === active.name) {
-        if (gate.ok && now.phase !== "done") writeActive(ctx.cwd, { ...now, phase: "done" });
+      const unchanged =
+        now !== undefined &&
+        now.name === snapshot.name &&
+        now.phase === snapshot.phase &&
+        now.builderSession === snapshot.builderSession &&
+        (readChange(ctx.cwd, now.name)?.specGeneration ?? 0) === snapshot.generation;
+      if (unchanged) {
+        if (gate.ok && now.phase !== "done" && now.phase !== "planning") writeActive(ctx.cwd, { ...now, phase: "done" });
         else if (!gate.ok && now.phase === "done") writeActive(ctx.cwd, { ...now, phase: "paused" });
       }
       ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");

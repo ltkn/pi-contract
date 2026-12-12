@@ -9,7 +9,7 @@ import path from "node:path";
 import { landingPath, realPathOrSelf } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
 import { tempRoots } from "./sandbox.ts";
-import { createFreshLoader, loadSdk } from "./try.ts";
+import { createFreshSession, loadSdk } from "./try.ts";
 
 export interface ExploreResult {
   answer: string;
@@ -77,30 +77,15 @@ export async function runExplore(options: {
   let steered = false;
   try {
     const sdk = await loadSdk();
-    const agentDir = sdk.getAgentDir();
-    const runtime = await sdk.ModelRuntime.create({ agentDir });
-    const slash = options.modelRef?.indexOf("/") ?? -1;
-    const model =
-      options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
-    if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
-
-    const loader = createFreshLoader(sdk, {
+    const created = await createFreshSession(sdk, {
       cwd: options.cwd,
-      agentDir,
       systemPrompt: EXPLORER_SYSTEM,
       guardName: "contract-explore-guard",
       guardFactory: exploreGuardFactory(options.roots),
-    });
-    const created = await sdk.createAgentSession({
-      cwd: options.cwd,
-      agentDir,
-      modelRuntime: runtime,
-      ...(model ? { model } : {}),
       tools: ["read", "grep", "find", "ls"],
-      resourceLoader: loader,
-      sessionManager: sdk.SessionManager.inMemory(),
+      modelRef: options.modelRef,
     });
-    session = created.session as ExploreSession;
+    session = created.session;
 
     const stop = (by: NonNullable<ExploreResult["stoppedBy"]>) => {
       stoppedBy ??= by;

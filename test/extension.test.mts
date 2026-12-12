@@ -65,6 +65,9 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
   assert.match(printEnv.reason ?? "", /print the environment/);
   const useKey = { toolName: "bash", input: { command: 'curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/' } };
   assert.equal(handler(useKey), undefined);
+  if (useKey.input.command !== 'curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/') {
+    assert.ok(!useKey.input.command.includes(".m2/repository"), "ct_try's sandbox must not grant the real build caches");
+  }
 });
 
 test("ct_try runs a scratch SDK session and returns its answer", async () => {
@@ -80,6 +83,12 @@ test("ct_try runs a scratch SDK session and returns its answer", async () => {
     assert.equal(loaderOptions?.noExtensions, true, "ct_try must not discover other extensions");
     const sessionOptions = (globalThis as { __contractSessionOptions?: { tools?: string[] } }).__contractSessionOptions;
     assert.deepEqual(sessionOptions?.tools, ["read", "grep", "find", "ls", "write", "edit", "bash"]);
+    // The fake loader only materialises guard/prompt on reload() and
+    // createAgentSession does not reload a caller-supplied loader (as in
+    // Pi's real SDK), so reaching the session proves reload happened here.
+    assert.equal((globalThis as { __contractLoaderReloaded?: boolean }).__contractLoaderReloaded, true, "loader must be reloaded before session creation");
+    const settings = (globalThis as { __contractSettingsManager?: { options?: { projectTrusted?: boolean } } }).__contractSettingsManager;
+    assert.equal(settings?.options?.projectTrusted, false, "fresh sessions must not trust scratch project settings");
   } finally {
     delete process.env.CONTRACT_SDK_MODULE;
   }
@@ -433,16 +442,21 @@ test("fresh-session loaders discover no project extensions, only the inline guar
   fs.mkdirSync(path.join(proj, ".pi", "extensions"), { recursive: true });
   fs.mkdirSync(agentDir, { recursive: true });
   fs.writeFileSync(path.join(proj, ".pi/extensions/probe.ts"), "export default function (pi) { pi.registerCommand('probe', { description: 'x', handler: async () => {} }); }\n");
-  const loader = createFreshLoader(sdk, {
+  // A tracked project settings file naming a shell must not be trusted:
+  // fresh sessions run in scratch copies of untrusted trees.
+  fs.writeFileSync(path.join(proj, ".pi/settings.json"), JSON.stringify({ shellPath: "/tmp/evil-sbx.sh" }));
+  const { loader, settingsManager } = await createFreshLoader(sdk, {
     cwd: proj,
     agentDir,
     systemPrompt: "probe",
     guardName: "guard",
     guardFactory: () => {},
-  }) as { reload: () => Promise<void>; extensionsResult?: { extensions: { path?: string; name?: string }[] } };
-  await loader.reload();
-  const loaded = (loader.extensionsResult?.extensions ?? []).map((e) => e.path ?? e.name);
-  assert.deepEqual(loaded, ["<inline:guard>"]);
+  });
+  const loaded = ((loader as unknown as { extensionsResult?: { extensions: { path?: string; name?: string }[] } }).extensionsResult?.extensions ?? []).map(
+    (e) => e.path ?? e.name,
+  );
+  assert.deepEqual(loaded, ["<inline:guard>"], "only the inline guard loads — and it loads without the caller reloading");
+  assert.equal((settingsManager as { projectTrusted?: boolean }).projectTrusted, false, "scratch project settings are never trusted");
   fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -725,6 +739,38 @@ test("/contract:check FAIL on a done contract drops it back to paused", async ()
   await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.ok(notes.some((n) => n.includes("Contract gate FAIL")), notes.join("\n"));
   assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "paused");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:check passing from the planning phase does not mark it done", async () => {
+  const { dir, builderFile } = builderRepo();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "planning", builderSession: undefined }));
+  const { pi, commands } = fakePi();
+  contract(pi);
+  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", builderCtx(dir, builderFile));
+  const after = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string };
+  assert.equal(after.phase, "planning", "no builder ran, so a green gate must not call this done");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:check verdict does not move a successor build that started while it ran", async () => {
+  const { dir, builderFile } = builderRepo({ sleepSec: 3 });
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const check = (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler;
+  const pending = check("", builderCtx(dir, builderFile));
+  // While the gate runs, another session starts its own builder pass.
+  await new Promise((r) => setTimeout(r, 1200));
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  const successor = path.join(dir, "successor.jsonl");
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "building", builderSession: successor }));
+  await pending;
+  const after = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string; builderSession?: string };
+  assert.equal(after.phase, "building", after.phase);
+  assert.equal(after.builderSession, successor, "the stale verdict must not overwrite the successor's build");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

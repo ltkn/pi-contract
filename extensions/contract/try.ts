@@ -33,10 +33,17 @@ interface TrySdkSession {
   dispose?: () => void;
 }
 
+export interface FreshLoader {
+  reload(): Promise<void>;
+  getExtensions(): { extensions: unknown[]; errors?: unknown[] };
+  getSystemPrompt(): string | undefined;
+}
+
 interface TrySdk {
   createAgentSession(options: Record<string, unknown>): Promise<{ session: TrySdkSession }>;
-  DefaultResourceLoader: new (options: Record<string, unknown>) => unknown;
+  DefaultResourceLoader: new (options: Record<string, unknown>) => FreshLoader;
   SessionManager: { create(cwd: string, dir: string): unknown; inMemory(): unknown };
+  SettingsManager: { create(cwd: string, agentDir: string, options?: { projectTrusted?: boolean }): unknown };
   ModelRuntime: { create(options?: { agentDir?: string }): Promise<{ getModel(p: string, id: string): unknown }> };
   getAgentDir(): string;
 }
@@ -62,11 +69,25 @@ export interface FreshLoaderOptions {
  * and tools from extensions the human never asked for here, and, in a
  * scratch copy, a cloned repo's tracked `.pi/extensions/*` executing
  * in-process unchecked. A fresh session loads its one guard and nothing else.
+ *
+ * Two load-bearing details, both verified against Pi's own SDK source:
+ * `createAgentSession` reloads only a loader it created itself, so a loader
+ * passed in must be reloaded here or nothing in it ever loads (no guard, no
+ * system prompt) — this function reloads and then proves the guard and the
+ * prompt actually landed, failing closed otherwise. And the settings are
+ * created with `projectTrusted: false`: a scratch copy's `.pi/settings.json`
+ * must never configure how the host spawns shells (`shellPath`) or installs
+ * packages. The same settings instance goes to the loader and the session.
  */
-export function createFreshLoader(sdk: TrySdk, options: FreshLoaderOptions): unknown {
-  return new sdk.DefaultResourceLoader({
+export async function createFreshLoader(
+  sdk: TrySdk,
+  options: FreshLoaderOptions,
+): Promise<{ loader: FreshLoader; settingsManager: unknown }> {
+  const settingsManager = sdk.SettingsManager.create(options.cwd, options.agentDir, { projectTrusted: false });
+  const loader = new sdk.DefaultResourceLoader({
     cwd: options.cwd,
     agentDir: options.agentDir,
+    settingsManager,
     extensionFactories: [{ name: options.guardName, factory: options.guardFactory }],
     noExtensions: true,
     noSkills: true,
@@ -76,6 +97,56 @@ export function createFreshLoader(sdk: TrySdk, options: FreshLoaderOptions): unk
     disabledBuiltinExtensions: ["mcp"],
     systemPrompt: options.systemPrompt,
   });
+  await loader.reload();
+  const loaded = loader.getExtensions();
+  if ((loaded.errors?.length ?? 0) > 0) {
+    throw new Error(`fresh Contract session: guard extension failed to load (${String(loaded.errors?.length)} error(s))`);
+  }
+  if (loaded.extensions.length !== 1) {
+    throw new Error(`fresh Contract session: expected exactly the guard extension, found ${loaded.extensions.length}`);
+  }
+  if (loader.getSystemPrompt() !== options.systemPrompt) {
+    throw new Error("fresh Contract session: custom system prompt did not load");
+  }
+  return { loader, settingsManager };
+}
+
+/** Create a guarded fresh SDK session (ct_try/ct_explore share this one path). */
+export async function createFreshSession(
+  sdk: TrySdk,
+  options: {
+    cwd: string;
+    systemPrompt: string;
+    guardName: string;
+    guardFactory: FreshLoaderOptions["guardFactory"];
+    tools: string[];
+    modelRef?: string;
+  },
+): Promise<{ session: TrySdkSession }> {
+  const agentDir = sdk.getAgentDir();
+  const runtime = await sdk.ModelRuntime.create({ agentDir });
+  const slash = options.modelRef?.indexOf("/") ?? -1;
+  const model =
+    options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
+  if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
+  const { loader, settingsManager } = await createFreshLoader(sdk, {
+    cwd: options.cwd,
+    agentDir,
+    systemPrompt: options.systemPrompt,
+    guardName: options.guardName,
+    guardFactory: options.guardFactory,
+  });
+  const created = await sdk.createAgentSession({
+    cwd: options.cwd,
+    agentDir,
+    modelRuntime: runtime,
+    ...(model ? { model } : {}),
+    settingsManager,
+    tools: options.tools,
+    resourceLoader: loader,
+    sessionManager: sdk.SessionManager.inMemory(),
+  });
+  return { session: created.session };
 }
 
 /** The guard loaded into every ct_try session: refuse risky shells, keep writes in the scratch. */
@@ -98,7 +169,10 @@ export function tryGuardFactory(scratch: string | readonly string[]) {
             reason: `Refused in ct_try: ${risk.reason}. Do not route around it: say in your answer what you would run and why.`,
           };
         }
-        if (sandboxed) input.command = sandboxCommand(command, home, roots);
+        // No build caches for ct_try: the scratch needs none (installs are
+        // linked, installs refused), and a trier that can write the real
+        // caches can poison later builds outside the scratch.
+        if (sandboxed) input.command = sandboxCommand(command, home, roots, undefined, { caches: false });
         return undefined;
       }
       if (tool === "write" || tool === "edit") {
@@ -162,28 +236,13 @@ export async function runTry(options: {
     }
 
     const sdk = await loadSdk();
-    const agentDir = sdk.getAgentDir();
-    const runtime = await sdk.ModelRuntime.create({ agentDir });
-    const slash = options.modelRef?.indexOf("/") ?? -1;
-    const model =
-      options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
-    if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
-
-    const loader = createFreshLoader(sdk, {
+    const created = await createFreshSession(sdk, {
       cwd: scratch,
-      agentDir,
       systemPrompt: TRIer_SYSTEM,
       guardName: "contract-try-guard",
       guardFactory: tryGuardFactory(scratchRoots),
-    });
-    const created = await sdk.createAgentSession({
-      cwd: scratch,
-      agentDir,
-      modelRuntime: runtime,
-      ...(model ? { model } : {}),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
-      resourceLoader: loader,
-      sessionManager: sdk.SessionManager.inMemory(),
+      modelRef: options.modelRef,
     });
     session = created.session;
 

@@ -1,9 +1,33 @@
 // A stand-in for @earendil-works/pi-coding-agent's SDK surface that
 // extensions/contract/try.ts loads via CONTRACT_SDK_MODULE. Records what it
 // was given on globalThis and answers with one canned assistant message.
+//
+// The loader mimics the real SDK's contract: extension factories and the
+// system prompt materialise only on reload(), and createAgentSession does
+// NOT reload a caller-supplied loader. A Contract regression that stops
+// reloading therefore fails here the way it would in production.
 export class DefaultResourceLoader {
   constructor(options) {
+    this.options = options;
+    this.reloaded = false;
     globalThis.__contractLoaderOptions = options;
+    globalThis.__contractLoaderReloaded = false;
+  }
+  async reload() {
+    this.reloaded = true;
+    globalThis.__contractLoaderReloaded = true;
+    const pi = { on() {} };
+    for (const entry of this.options.extensionFactories ?? []) entry.factory(pi);
+  }
+  getExtensions() {
+    if (!this.reloaded) return { extensions: [], errors: [] };
+    return {
+      extensions: (this.options.extensionFactories ?? []).map((f) => ({ path: `<inline:${f.name}>` })),
+      errors: [],
+    };
+  }
+  getSystemPrompt() {
+    return this.reloaded ? this.options.systemPrompt : undefined;
   }
 }
 export const SessionManager = {
@@ -12,6 +36,13 @@ export const SessionManager = {
   },
   inMemory() {
     return {};
+  },
+};
+export const SettingsManager = {
+  create(cwd, agentDir, options) {
+    const manager = { cwd, agentDir, options };
+    globalThis.__contractSettingsManager = manager;
+    return manager;
   },
 };
 export const ModelRuntime = {

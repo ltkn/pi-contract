@@ -48,18 +48,25 @@ export function tempRoots(): string[] {
   return [...new Set(roots)];
 }
 
-/** `.git` and `.pi` inside each writable root stay protected even though the root is writable. */
-function protectedPaths(writableRoots: readonly string[]): string[] {
-  const out: string[] = [];
+/**
+ * `.git` and `.pi` inside each writable root stay protected even though the
+ * root is writable — whether or not they exist yet. Existence-gating the
+ * deny would let a sandboxed shell *create* `.pi/extensions/` in any
+ * repository that has none (the normal state of a declared sibling), and a
+ * planted extension runs at the next Pi launch there.
+ */
+function protectedEntries(writableRoots: readonly string[]): { path: string; exists: boolean }[] {
+  const out: { path: string; exists: boolean }[] = [];
   for (const root of writableRoots) {
     for (const name of PROTECTED_SEGMENTS) {
       const candidate = path.join(realPathOrSelf(root), name);
+      let exists = true;
       try {
         fs.lstatSync(candidate);
-        out.push(candidate);
       } catch {
-        /* not present */
+        exists = false;
       }
+      out.push({ path: candidate, exists });
     }
   }
   return out;
@@ -89,28 +96,34 @@ function seatbeltProfile(writableRoots: readonly string[]): string {
   for (const root of writableRoots) {
     parts.push(`(allow file-write* (subpath ${JSON.stringify(realPathOrSelf(root))}))`);
   }
-  const protectedDirs = protectedPaths(writableRoots);
-  if (protectedDirs.length > 0) {
-    parts.push(`(deny file-write* ${protectedDirs.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")})`);
-  }
+  const protectedDirs = protectedEntries(writableRoots).map((e) => e.path);
+  parts.push(`(deny file-write* ${protectedDirs.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")})`);
   parts.push('(allow file-write* (literal "/dev/null"))');
   return parts.join("");
 }
 
-/** Wrap `command` so its writes stay inside `writableRoots` (plus the temp roots). Unchanged without a sandbox. */
+/**
+ * Wrap `command` so its writes stay inside `writableRoots` (plus the temp
+ * roots). Unchanged without a sandbox. `caches: false` withholds the
+ * build-tool cache roots — ct_try has no need of them (dependencies are
+ * linked, installs refused), and a scratch session that can write the real
+ * caches can poison every later build on the machine.
+ */
 export function sandboxCommand(
   command: string,
   cwd: string,
   writableRoots: readonly string[],
   kind: SandboxKind | undefined = workingSandbox(),
+  options: { caches?: boolean } = {},
 ): string {
   if (!kind) return command;
-  const roots = [...new Set([...writableRoots, ...tempRoots(), ...cacheRoots()])];
+  const caches = options.caches !== false ? cacheRoots() : [];
+  const roots = [...new Set([...writableRoots, ...tempRoots(), ...caches])];
   if (kind === "seatbelt") {
     return `/usr/bin/sandbox-exec -p ${shellQuote(seatbeltProfile(roots))} bash -c ${shellQuote(command)}`;
   }
   // bwrap can only bind paths that exist; create the cache folders first.
-  for (const cache of cacheRoots()) {
+  for (const cache of caches) {
     try {
       fs.mkdirSync(cache, { recursive: true });
     } catch {
@@ -124,7 +137,9 @@ export function sandboxCommand(
     "--proc", "/proc",
     "--tmpfs", "/tmp",
     ...roots.flatMap((root) => ["--bind", root, root]),
-    ...protectedPaths(roots).flatMap((p) => ["--ro-bind", p, p]),
+    // Existing protected dirs bind read-only; a missing one gets a tmpfs so
+    // creating it inside the sandbox is denied rather than bindable.
+    ...protectedEntries(roots).flatMap((e) => (e.exists ? ["--ro-bind", e.path, e.path] : ["--tmpfs", e.path])),
     "--chdir", cwd,
     "bash", "-c", command,
   ];

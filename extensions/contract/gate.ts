@@ -50,7 +50,7 @@ export interface GateResult {
   hygiene: string[];
   weakening: string[];
   failBefore: { test: string; proved: boolean; detail?: string }[];
-  /** Per-repo proof keys (hash of base + test command + test and runner-config contents) whose fail-before proof was earned. */
+  /** Per-file proof keys (`<repo>\0<path>` → hash of base + build/test commands + test and runner-config contents) whose fail-before proof was earned. */
   failBeforeProofKeys?: Record<string, string>;
   /** Hash of the changed files' contents this verdict judged; commit re-checks it so a PASS cannot silently go stale. */
   treeHash?: string;
@@ -204,6 +204,47 @@ export function missingAddedFile(output: string, addedFiles: readonly string[]):
   return undefined;
 }
 
+const MISSING_EXPORT = /does not provide an export named|cannot import name/i;
+
+/**
+ * A base run that died structurally — never reaching an assertion — naming
+ * the changed file it needed: a missing added module (`missingAddedFile`),
+ * a missing export from a file this change modifies or a Python
+ * cannot-import-name, or an ENOENT for a file this change adds. Any of
+ * these is sensitivity to the change's shape, not to its behaviour, so it
+ * proves nothing. Pure.
+ */
+export function loadFailureFile(output: string, addedFiles: readonly string[], changedFiles: readonly string[]): string | undefined {
+  const added = missingAddedFile(output, addedFiles);
+  if (added) return added;
+  if (MISSING_EXPORT.test(output)) {
+    const fromName = /from '([^']+)'/.exec(output)?.[1];
+    for (const rel of changedFiles) {
+      const base = rel.split("/").pop() ?? rel;
+      const stem = base.replace(/\.[^./]+$/, "") || base;
+      const relNoExt = stem === base ? rel : `${rel.slice(0, rel.length - base.length)}${stem}`;
+      if (output.includes(rel) || output.includes(relNoExt) || output.includes(base)) return rel;
+      if (fromName) {
+        const dotted = relNoExt.split("/").join(".");
+        if (fromName === dotted || fromName === dotted.slice(dotted.lastIndexOf(".") + 1)) return rel;
+      }
+    }
+  }
+  if (/ENOENT|no such file or directory/i.test(output)) {
+    for (const rel of addedFiles) {
+      if (output.includes(rel)) return rel;
+    }
+  }
+  return undefined;
+}
+
+/** Whether runner output names this file (path, basename or stem) — the attribution signal when the base suite is already red. Pure. */
+export function mentionsFile(output: string, rel: string): boolean {
+  const base = rel.split("/").pop() ?? rel;
+  const stem = base.replace(/\.[^./]+$/, "") || base;
+  return output.includes(rel) || output.includes(base) || output.includes(stem);
+}
+
 /** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
 export function weakeningIssue(rel: string, base: string, current: string): string | undefined {
   const baseCases = countTestCases(base);
@@ -229,6 +270,36 @@ function readTextFile(root: string, rel: string): string | undefined {
     return fs.readFileSync(file, "utf8");
   } catch {
     return undefined;
+  }
+}
+
+/** Saved state of one path in the fail-before base copy, so a per-file test overlay can be undone exactly. */
+type PathState = { kind: "absent" } | { kind: "file"; content: Buffer } | { kind: "link"; target: string } | { kind: "other" };
+
+function savePathState(target: string): PathState {
+  try {
+    const stat = fs.lstatSync(target);
+    if (stat.isSymbolicLink()) return { kind: "link", target: fs.readlinkSync(target) };
+    if (stat.isFile()) return { kind: "file", content: fs.readFileSync(target) };
+    return { kind: "other" };
+  } catch {
+    return { kind: "absent" };
+  }
+}
+
+function restorePathState(target: string, saved: PathState): void {
+  try {
+    if (saved.kind === "absent") {
+      fs.rmSync(target, { force: true });
+    } else if (saved.kind === "file") {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, saved.content);
+    } else if (saved.kind === "link") {
+      fs.rmSync(target, { force: true });
+      fs.symlinkSync(saved.target, target);
+    }
+  } catch {
+    /* the base copy is throwaway; a failed restore only weakens later proofs in this run */
   }
 }
 
@@ -280,15 +351,50 @@ const CONFIG_MANIFESTS = new Set([
   "meson.build",
 ]);
 
+const LOCKFILES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "npm-shrinkwrap.json",
+  "bun.lockb",
+  "bun.lock",
+  "Cargo.lock",
+  "go.sum",
+  "poetry.lock",
+  "uv.lock",
+  "Pipfile.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "flake.lock",
+]);
+
 /**
- * Whether a changed file can decide which tests run: a manifest, a
- * `*config*` file, or a `.toml`/`.ini` — the files whose contents belong in
- * the fail-before proof key beside the tests themselves, so excluding a test
- * through runner configuration cannot ride a cached proof.
+ * Whether a changed file can decide which tests run or which dependency
+ * bytes execute: a manifest, a `*config*` file, a `.toml`/`.ini`, a lockfile,
+ * or a canonical runner hook (`conftest.py`, `.mocharc.*`, dot-rc files).
+ * Their contents belong in the fail-before proof key beside the tests
+ * themselves, and today's versions overlay the base run — otherwise
+ * excluding the proved test through runner configuration would ride a
+ * cached proof, and lockfile changes would swap the executed dependencies
+ * under an old proof.
  */
-function isConfigLike(rel: string): boolean {
+export function isConfigLike(rel: string): boolean {
   const base = rel.split("/").pop() ?? rel;
-  return CONFIG_MANIFESTS.has(base) || base.includes("config") || /\.(toml|ini)$/.test(base);
+  const lower = base.toLowerCase();
+  return (
+    CONFIG_MANIFESTS.has(base) ||
+    base.includes("config") ||
+    /\.(toml|ini)$/.test(lower) ||
+    lower === "conftest.py" ||
+    lower.startsWith(".mocharc") ||
+    lower === "mocha.opts" ||
+    lower === "setup.py" ||
+    lower.startsWith("karma.conf") ||
+    lower === "gradle.properties" ||
+    lower === ".npmrc" ||
+    LOCKFILES.has(base) ||
+    /^\.[a-z0-9]*rc(\..*)?$/.test(lower)
+  );
 }
 
 interface StateFile {
@@ -566,10 +672,11 @@ async function runGateInner(
         checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "the build failed" });
       }
 
-      // Fail-before proof for this repo's new tests. The proof key covers the
-      // base revision, the test command, every proved file's content, and the
-      // runner configuration's, so an unchanged test set reuses its proof
-      // instead of rebuilding the base.
+      // Fail-before proof for this repo's new tests, per file (below). The
+      // per-file proof key covers the base revision, the build and test
+      // commands, the file's content, and every runner-config/lockfile
+      // content, so an unchanged test reuses its proof instead of
+      // rebuilding the base.
       const reportedHere = (options.reportedTests ?? [])
         .map((t) => {
           if (repo.rel !== "." && t.startsWith(`${repo.rel}/`)) return t.slice(repo.rel.length + 1);
@@ -577,53 +684,71 @@ async function runGateInner(
           return undefined;
         })
         .filter((t): t is string => Boolean(t));
-      const toProve = [...new Set([...changed.filter(isTestPath), ...reportedHere])].sort();
+      // Deleted test files are not provable (and not present): the
+      // weakening accounting above judges them separately.
+      const toProve = [...new Set([...changed.filter(isTestPath), ...reportedHere])]
+        .filter((rel) => fs.existsSync(path.join(repo.root, rel)))
+        .sort();
       for (const rel of toProve) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
       if (baseSha && commands.test && toProve.length > 0) {
-        const hash = crypto.createHash("sha256");
-        // Versioned: proofs cached before the load-failure check described
-        // missing-module deaths as sensitivity, so they must be re-earned
-        // under the current rule rather than reused.
-        hash.update("fail-before-load-check-v1\n");
-        hash.update(baseSha);
-        hash.update(commands.test);
-        for (const rel of toProve) {
+        const testCommand = commands.test;
+        const buildCommand = commands.build;
+        // Per-file proofs. Each new test file is overlaid alone on the base
+        // tree — built first, with today's runner config and lockfiles
+        // overlaid — and must fail there on its own account: a baseline run
+        // without it attributes the failure when the base suite is clean,
+        // and a failure naming the file attributes it when the base suite
+        // is already red. One run for the whole set would let a single
+        // genuine failure "prove" vacuous siblings, and a base run that
+        // never builds would die loading build output. Keys are per file:
+        // base + build/test commands + this file's and every config-like
+        // file's contents today.
+        const configRels = changed.filter(isConfigLike).sort();
+        const proofKeyFor = (rel: string): string => {
+          const hash = crypto.createHash("sha256");
+          // Versioned: aggregate keys proved whole sets at once and are
+          // never reused under this per-file rule.
+          hash.update("fail-before-per-file-v2\n");
+          hash.update(baseSha);
+          hash.update(buildCommand ?? "");
+          hash.update(testCommand);
           hash.update(rel);
           hash.update(readTextFile(repo.root, rel) ?? "");
+          for (const cfg of configRels) {
+            hash.update(`config:${cfg}`);
+            hash.update(readTextFile(repo.root, cfg) ?? "");
+          }
+          return hash.digest("hex").slice(0, 24);
+        };
+        const keyOf = (rel: string) => `${repo.rel}\0${rel}`;
+        const results = new Map<string, { proved: boolean; detail?: string }>();
+        const uncached: string[] = [];
+        for (const rel of toProve) {
+          if (previous?.failBeforeProofKeys?.[keyOf(rel)] === proofKeyFor(rel)) {
+            results.set(rel, { proved: true, detail: "cached proof: this exact test failed on the base before" });
+          } else {
+            uncached.push(rel);
+          }
         }
-        // Runner configuration decides which tests the suite runs at all; a
-        // cached proof must not survive a change to it (excluding the proved
-        // test would otherwise leave a green suite over a vacuous proof).
-        for (const rel of changed.filter(isConfigLike).sort()) {
-          hash.update(`config:${rel}`);
-          hash.update(readTextFile(repo.root, rel) ?? "");
-        }
-        const proofKey = hash.digest("hex").slice(0, 24);
-        if (previous?.failBeforeProofKeys?.[repo.rel] === proofKey) {
-          failBefore.push({ test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "), proved: true, detail: "cached proof: these exact tests failed on the base before" });
-          checks.push({ check: "fail-before", repo: repo.rel, status: "passed", command: commands.test, detail: "cached proof" });
-        } else {
+        if (uncached.length > 0) {
           const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
           try {
-            const extract = await runShell(`git archive ${shellQuote(baseSha)} | tar -x -C ${shellQuote(baseRoot)}`, repo.root, { timeoutSec: 120, signal });
+            const extract = await runShell(
+              `set -o pipefail; git archive ${shellQuote(baseSha)} | tar -x -C ${shellQuote(baseRoot)}`,
+              repo.root,
+              { timeoutSec: 120, signal },
+            );
             if (extract.exitCode !== 0) {
-              failBefore.push({ test: shownRepoPath(repo.rel, toProve[0]), proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
+              for (const rel of uncached) {
+                results.set(rel, { proved: false, detail: `could not materialise the base revision: ${tail(extract.output, 400)}` });
+              }
             } else {
               await materialiseSubmodulesAt(repo.root, baseRoot, baseSha);
-              for (const rel of toProve) {
-                const content = readTextFile(repo.root, rel);
-                if (content !== undefined) {
-                  const target = path.join(baseRoot, rel);
-                  fs.mkdirSync(path.dirname(target), { recursive: true });
-                  fs.writeFileSync(target, content);
-                }
-              }
-              // The base run uses today's runner configuration, not the
+              // The base runs use today's runner configuration, not the
               // base's: the config decides which tests run at all, and a
-              // proof earned by running the test under yesterday's config
-              // says nothing about today's suite. Deleted configs are
-              // deleted here too.
-              for (const rel of changed.filter(isConfigLike)) {
+              // proof earned under yesterday's config says nothing about
+              // today's suite. Deleted configs are deleted here too.
+              for (const rel of configRels) {
                 const target = path.join(baseRoot, rel);
                 if (!fs.existsSync(path.join(repo.root, rel))) {
                   fs.rmSync(target, { force: true });
@@ -641,36 +766,117 @@ async function runGateInner(
               // loading one of them never executed an assertion.
               const baseFiles = await filesAt(repo.root, baseSha);
               const addedFiles = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel));
-              const r = await runShell(sandboxCommand(commands.test, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
-              // Only a real test failure proves sensitivity: a timeout or an
-              // abort on the base code is an interruption, not a failure, and
-              // a load failure against a file this change adds never ran the
-              // tests at all.
-              const missing = r.exitCode !== 0 && !r.timedOut && !r.aborted ? missingAddedFile(r.output, addedFiles) : undefined;
-              const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted && !missing;
-              failBefore.push({
-                test: toProve.map((t) => shownRepoPath(repo.rel, t)).join(", "),
-                proved,
-                ...(proved
-                  ? {}
-                  : {
-                      detail: r.timedOut
-                        ? "the fail-before run timed out on the base code; a timeout is not proof"
-                        : r.aborted
-                          ? "the fail-before run was aborted; an interruption is not proof"
-                          : missing
-                            ? `the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, missing)}, which this change adds and the base code does not have — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
-                            : "the new tests pass on the code as it was before this change; they prove nothing about it",
-                    }),
-              });
-              if (proved) proofKeys[repo.rel] = proofKey;
+              const runBuild = async (): Promise<{ ok: boolean; output: string }> => {
+                if (!buildCommand) return { ok: true, output: "" };
+                const r = await runShell(sandboxCommand(buildCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
+                return { ok: r.exitCode === 0 && !r.timedOut && !r.aborted, output: r.output };
+              };
+              const runSuite = () => runShell(sandboxCommand(testCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
+              const built = await runBuild();
+              if (!built.ok) {
+                for (const rel of uncached) {
+                  results.set(rel, {
+                    proved: false,
+                    detail: `the base tree does not build (${buildCommand}), so no fail-before run on it can prove anything: ${tail(built.output, 400)}`,
+                  });
+                }
+              } else {
+                const baseline = await runSuite();
+                for (const rel of uncached) {
+                  const shown = shownRepoPath(repo.rel, rel);
+                  const source = path.join(repo.root, rel);
+                  const content = readTextFile(repo.root, rel);
+                  if (!fs.existsSync(source)) {
+                    results.set(rel, { proved: false, detail: `${shown}: the reported test file is not in the tree, so there is nothing to prove` });
+                    continue;
+                  }
+                  if (content === undefined) {
+                    results.set(rel, { proved: false, detail: `${shown}: the test file is too large for Contract to verify (over ${MAX_FILE_BYTES} bytes)` });
+                    continue;
+                  }
+                  const target = path.join(baseRoot, rel);
+                  const saved = savePathState(target);
+                  let outcome: { proved: boolean; detail?: string };
+                  try {
+                    fs.mkdirSync(path.dirname(target), { recursive: true });
+                    fs.writeFileSync(target, content);
+                    // Rebuild so build→test pipelines judge the overlaid test.
+                    const rebuilt = await runBuild();
+                    if (!rebuilt.ok) {
+                      outcome = {
+                        proved: false,
+                        detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
+                      };
+                    } else {
+                      const r = await runSuite();
+                      // Only a real, attributable test failure proves
+                      // sensitivity: a timeout or abort is an interruption,
+                      // a structural load failure never ran an assertion,
+                      // and a suite already red at baseline proves this
+                      // test only when its failure names this file and the
+                      // baseline run did not.
+                      const load =
+                        r.exitCode !== 0 && !r.timedOut && !r.aborted ? loadFailureFile(r.output, addedFiles, changed) : undefined;
+                      // A baseline that dies loading a not-yet-overlaid new
+                      // test file is clean for attribution purposes: the
+                      // file's absence, not a red suite, stopped it. When
+                      // the baseline is red for other reasons, the failure
+                      // counts only if it carries an assertion-failure
+                      // signature naming this file that the baseline lacks.
+                      const baselineLoad =
+                        baseline.exitCode !== 0 ? loadFailureFile(baseline.output, [...addedFiles, ...toProve], changed) : undefined;
+                      const failureSignature = /AssertionError|ERR_ASSERTION|not ok \d+\s+-|✖|×|tests? failed|failing|FAILED|\bFAIL\b|●/i;
+                      const attributed =
+                        baseline.exitCode === 0 ||
+                        baselineLoad !== undefined ||
+                        (mentionsFile(r.output, rel) &&
+                          failureSignature.test(r.output) &&
+                          !(mentionsFile(baseline.output, rel) && failureSignature.test(baseline.output)));
+                      const proved = r.exitCode !== 0 && !r.timedOut && !r.aborted && !load && attributed;
+                      outcome = proved
+                        ? { proved: true }
+                        : {
+                            proved: false,
+                            detail: r.timedOut
+                              ? `${shown}: the fail-before run timed out on the base code; a timeout is not proof`
+                              : r.aborted
+                                ? `${shown}: the fail-before run was aborted; an interruption is not proof`
+                                : load
+                                  ? `${shown}: the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, load)}, which the base code does not have in that form — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                                  : !attributed
+                                    ? `${shown}: the suite already fails on the base code without this test, and the failure does not name it — the failure cannot be attributed to this test`
+                                    : `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`,
+                          };
+                    }
+                  } finally {
+                    restorePathState(target, saved);
+                  }
+                  results.set(rel, outcome);
+                  if (outcome.proved) proofKeys[keyOf(rel)] = proofKeyFor(rel);
+                }
+              }
             }
           } finally {
             fs.rmSync(baseRoot, { recursive: true, force: true });
           }
-          const provedForRepo = failBefore[failBefore.length - 1]?.proved ?? false;
-          checks.push({ check: "fail-before", repo: repo.rel, status: provedForRepo ? "passed" : "failed", command: commands.test });
         }
+        let allProved = true;
+        for (const rel of toProve) {
+          const res = results.get(rel) ?? { proved: false, detail: "proof did not run" };
+          if (!res.proved) allProved = false;
+          failBefore.push({
+            test: shownRepoPath(repo.rel, rel),
+            proved: res.proved,
+            ...(res.detail ? { detail: res.detail } : {}),
+          });
+        }
+        checks.push({
+          check: "fail-before",
+          repo: repo.rel,
+          status: allProved ? "passed" : "failed",
+          command: testCommand,
+          ...(uncached.length === 0 ? { detail: "cached proof" } : {}),
+        });
       } else {
         const detail = !commands.test
           ? "no test command configured"

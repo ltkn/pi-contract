@@ -23,27 +23,41 @@ programmatic gate decide "done" (`ct_done`).
 - `gate.ts` — per contract repository: format in the real tree (sandboxed,
   credential-scrubbed env, skipped on ephemeral checks and refused copies),
   then build/test/lint in a private copy with linked installs; hygiene,
-  weakened-test detection, and fail-before proof (new tests must fail on the
-  base tree extracted from that repo's frozen base — submodules materialised
-  at their recorded commits — current tests and runner config overlaid;
-  proofs cached per hash of base + test command + test and config contents
-  in `gate.json`; a base run that dies loading a file this change adds —
-  `missingAddedFile` — is unproved, never cached as proof). One gate at a
+  weakened-test detection, and per-file fail-before proof (each new test
+  file overlaid alone on the base tree extracted from that repo's frozen
+  base — submodules materialised at their recorded commits — built first
+  and rebuilt after overlay, today's runner config and lockfiles overlaid,
+  a no-overlay baseline run attributing the failure; proofs cached per file
+  by hash of base + build/test commands + test and config-like contents in
+  `gate.json`; a base run that dies structurally — `loadFailureFile`:
+  missing added module, missing export, missing added fixture — is
+  unproved, never cached as proof). One gate at a
   time (`gate.lock` claim). Every verdict carries `treeHash`, the hash of
-  the changed files it judged (`computeTreeHash` re-derives it; commit
-  compares).
+  the changed files it judged — mode and link target included
+  (`computeTreeHash` re-derives it; commit compares).
 - `try.ts` + `research.ts` — `ct_try`: a fresh in-process SDK session in a
   scratch copy (declared/config siblings beside it as `../sibling-<name>`);
   an inline guard extension refuses `commandRisk` hits and wraps bash in the
-  OS sandbox. Known gap: no env scrub (shared process).
+  OS sandbox (with no build-tool caches — a trier must not write the real
+  ones). Fresh sessions go through one helper (`createFreshSession`): Pi
+  does not reload a caller-supplied loader, so it reloads and proves the
+  guard and prompt landed, and passes `projectTrusted: false` settings to
+  loader and session alike so a scratch copy's `.pi/settings.json` cannot
+  configure shells or installs. Known gap: no env scrub (shared process).
 - `explore.ts` — `ct_explore`: read-only SDK session in the real project
   (tools `read/grep/find/ls` only, reads guarded to the contract's repos,
   usage recorded with `pi.appendUsage`).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
-- `risk.ts` — the one command-risk rule; `sandbox.ts` — proven OS sandbox
-  (seatbelt/bwrap probe); `git.ts` — git listing/copying (submodule and
-  symlinked-dir aware; base submodules materialised at their recorded
+- `risk.ts` — the one command-risk rule, a shell lexer (quote removal and
+  concatenation, `${IFS}`, wrapper peeling with elevation recorded, fd
+  redirects, heredoc bodies as data unless fed to a shell, substitutions
+  judged recursively, per-verb destination operands, assignment-tracked
+  env printing); `sandbox.ts` — proven OS sandbox (seatbelt/bwrap probe;
+  `.git`/`.pi` denied whether or not they exist yet, caches optional per
+  caller); `git.ts` — git listing/copying (submodule and
+  symlinked-dir aware; change detection mode/type-aware so chmod and
+  file↔link swaps stay changes; base submodules materialised at their recorded
   commits; `freezeBase` throws rather than falling back to HEAD) and bounded
   shell (scrubs `NODE_TEST_CONTEXT` so nested `node --test` runs actually
   run); `notify.ts` — desktop ping when a build passes or pauses.

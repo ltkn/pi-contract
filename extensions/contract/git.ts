@@ -157,17 +157,26 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
   for (const file of untracked.stdout.split("\0").filter(Boolean)) changed.add(file);
 
   const tree = await git(cwd, ["ls-tree", "-r", "-z", baseSha], { allowFail: true });
-  const baseBlobs = new Map<string, string>();
+  const baseBlobs = new Map<string, { blob: string; mode: string }>();
   for (const entry of tree.stdout.split("\0").filter(Boolean)) {
     const tab = entry.indexOf("\t");
     const meta = entry.slice(0, tab).split(" ");
-    if (meta[1] === "blob" && meta[2]) baseBlobs.set(entry.slice(tab + 1), meta[2]);
+    if (meta[1] === "blob" && meta[2] && meta[0]) baseBlobs.set(entry.slice(tab + 1), { blob: meta[2], mode: meta[0] });
   }
   for (const file of [...changed]) {
-    const baseBlob = baseBlobs.get(file);
-    if (!baseBlob) continue;
+    const baseEntry = baseBlobs.get(file);
+    if (!baseEntry) continue;
     try {
-      if (blobId(fs.readFileSync(path.join(cwd, file))) === baseBlob) changed.delete(file);
+      // Byte-equality is not tree-equality: the exec bit and link-ness are
+      // committed content too, so a mode-only change (chmod +x, file↔link
+      // swap) must stay changed — otherwise the gate judges it, the commit
+      // offer drops it, and the fix never ships.
+      const at = path.join(cwd, file);
+      const stat = fs.lstatSync(at);
+      const mode = stat.isSymbolicLink() ? "120000" : (stat.mode & 0o111) !== 0 ? "100755" : "100644";
+      if (mode !== baseEntry.mode) continue;
+      const bytes = stat.isSymbolicLink() ? Buffer.from(fs.readlinkSync(at)) : fs.readFileSync(at);
+      if (blobId(bytes) === baseEntry.blob) changed.delete(file);
     } catch {
       /* absent on disk: a real deletion, stays changed */
     }
@@ -443,18 +452,22 @@ export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\
 
 /**
  * Content hash of one path, for binding a gate verdict to the tree it judged:
- * a file hashes its bytes (streamed); a directory — a submodule gitlink in
- * the changed list — hashes its HEAD plus the content of whatever `git
- * status` reports dirty inside it, so submodule edits move the hash without
- * hashing the whole checkout. Absent is its own value. Deterministic: the
- * same tree always hashes the same way.
+ * a file hashes its mode plus its bytes (streamed); a link hashes its target
+ * text; a directory — a submodule gitlink in the changed list — hashes its
+ * HEAD plus the content of whatever `git status` reports dirty inside it, so
+ * submodule edits move the hash without hashing the whole checkout. Absent
+ * is its own value. Deterministic: the same tree always hashes the same way.
  */
 export async function hashFileContent(file: string): Promise<string> {
   let stat: fs.Stats;
   try {
-    stat = await fs.promises.stat(file);
+    stat = await fs.promises.lstat(file);
   } catch {
     return "<absent>";
+  }
+  if (stat.isSymbolicLink()) {
+    const target = await fs.promises.readlink(file);
+    return createHash("sha256").update(`link\0${target}`).digest("hex").slice(0, 32);
   }
   if (stat.isDirectory()) {
     const head = (await git(file, ["rev-parse", "HEAD"], { allowFail: true })).stdout.trim();
@@ -473,6 +486,9 @@ export async function hashFileContent(file: string): Promise<string> {
   }
   if (!stat.isFile()) return "<present>";
   const hash = createHash("sha256");
+  // Mode is part of the judged tree: a chmod after the gate must move the
+  // hash exactly like a byte change does.
+  hash.update((stat.mode & 0o111) !== 0 ? "file:100755\0" : "file:100644\0");
   await new Promise<void>((resolve, reject) => {
     const stream = fs.createReadStream(file);
     stream.on("data", (chunk: Buffer) => hash.update(chunk));
