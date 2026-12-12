@@ -16,7 +16,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { askRunCommand, forgetDecidedCommands } from "./dialog.ts";
+import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { gateSummary, readGate, removeGate } from "./gate.ts";
 import { freezeBase, repoProblem, sweepBaseRefs } from "./git.ts";
 import {
@@ -28,8 +28,9 @@ import {
   plannerSection,
 } from "./prompts.ts";
 import { commandRisk, isCredentialWord } from "./risk.ts";
-import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
+import { sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
+  type Active,
   changeDir,
   clearPlanningOwner,
   doneWhenItems,
@@ -125,6 +126,51 @@ export function isPlanningSession(ctx: ExtensionContext): boolean {
   return planningSessions.has(sessionKey(ctx));
 }
 
+/**
+ * The one intent record every surface derives from: the /c:build router,
+ * the footer/`/c:status` next step, and the builder-addressed resume
+ * texts. Deriving subsets of it per surface is how the footer came to
+ * urge a resume the router refuses (a displaced new-topic planner) and
+ * how a paused builder's own tab was sent to a bare `/c:build` that
+ * discards its direction. Raw facts here; `buildIntent` is the router's
+ * verdict over them; guidance reads the record, never re-derives it.
+ */
+export interface SessionIntent {
+  /** This session is locally in planning mode (owner or displaced). */
+  planningSession: boolean;
+  /** Planning here owns the freeze (no other recorded owner). */
+  ownerPlanner: boolean;
+  /** This conversation named new work over the active contract. */
+  planningNewTopic: boolean;
+  /** This session is the active contract's recorded builder. */
+  builder: boolean;
+  /** What /c:build typed here would do, per buildIntentFor. */
+  buildIntent: BuildIntent;
+}
+
+export function sessionIntent(ctx: ExtensionContext, active: Active | undefined): SessionIntent {
+  const key = sessionKey(ctx);
+  const planningSession = planningSessions.has(key);
+  const owner = readPlanningOwner(ctx.cwd);
+  const ownerPlanner = planningSession && (!owner || owner.session === key);
+  const specReady = active ? readChange(ctx.cwd, active.name)?.specReady === true : false;
+  // New-topic intent is derived, not only remembered: the persisted flag
+  // is set at /c:plan entry moments, but the contract's lifecycle can
+  // move in another session while this planner sits open (frozen,
+  // built, paused elsewhere). A planning session over a frozen spec
+  // that is paused/building/done is planning new work whatever the
+  // flag remembers — trusting the flag alone silently resumed the old
+  // contract. Legitimate resumes never pass through a planning session.
+  const newTopic = planningNewTopic.has(key) || (planningSession && specReady && phaseImpliesNewTopic(active?.phase));
+  return {
+    planningSession,
+    ownerPlanner,
+    planningNewTopic: newTopic,
+    builder: Boolean(active?.builderSession && active.builderSession === key),
+    buildIntent: buildIntentFor({ phase: active?.phase, specReady, ownerPlanner, planningSession, planningNewTopic: newTopic }),
+  };
+}
+
 function setPlanning(pi: ExtensionAPI, ctx: ExtensionContext, on: boolean): void {
   const key = sessionKey(ctx);
   if (on) planningSessions.add(key);
@@ -150,6 +196,18 @@ function markPlanningNewTopic(pi: ExtensionAPI, ctx: ExtensionContext): void {
     /* in-memory only this session */
   }
 }
+/**
+ * Sessions with a Contract-spawned fresh builder in flight, keyed by the
+ * spawning session: the new session's `session_start` (reason "new",
+ * predecessor = spawner) fires before the builder claim lands in
+ * `withSession`, and build.ts's fork notice must not misread Contract's
+ * own spawn as a stray fork ("you are not the builder — /c:build --here").
+ */
+export const pendingBuilderSpawns = new Set<string>();
+export function consumePendingBuilderSpawn(spawnerKey: string): boolean {
+  return pendingBuilderSpawns.delete(spawnerKey);
+}
+
 const pendingFreeze = new Map<string, { direction?: string; here: boolean; frozenName: string | undefined; frozenGeneration: number }>();
 /** Builds armed by the settle dispatch, keyed by session: name + generation they may build. */
 const armedDispatch = new Map<string, { name: string; generation: number; direction?: string; here: boolean }>();
@@ -326,16 +384,22 @@ export async function startBuild(
     return true;
   }
   let claimLost = false;
-  const result = await ctx.newSession({
-    ...(ctx.sessionManager.getSessionFile() ? { parentSession: ctx.sessionManager.getSessionFile() as string } : {}),
-    withSession: async (next) => {
-      if (!markBuilding(next.cwd, sessionKey(next))) {
-        claimLost = true;
-        return;
-      }
-      await next.sendUserMessage(prompt);
-    },
-  });
+  pendingBuilderSpawns.add(sessionKey(ctx));
+  let result: Awaited<ReturnType<typeof ctx.newSession>>;
+  try {
+    result = await ctx.newSession({
+      ...(ctx.sessionManager.getSessionFile() ? { parentSession: ctx.sessionManager.getSessionFile() as string } : {}),
+      withSession: async (next) => {
+        if (!markBuilding(next.cwd, sessionKey(next))) {
+          claimLost = true;
+          return;
+        }
+        await next.sendUserMessage(prompt);
+      },
+    });
+  } finally {
+    pendingBuilderSpawns.delete(sessionKey(ctx));
+  }
   if (result.cancelled) {
     ctx.ui.notify("Contract: the build session was not started.", "warning");
     return false;
@@ -545,15 +609,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // spec directly instead of looping into a refused freeze, and a
       // conversation that named a new topic over a paused contract closes
       // that contract first instead of silently resuming it.
-      const planOwner = readPlanningOwner(ctx.cwd);
-      const ownerPlanner = planningSessions.has(key) && (!planOwner || planOwner.session === key);
-      const intent = buildIntentFor({
-        phase: active?.phase,
-        specReady: change?.specReady === true,
-        ownerPlanner,
-        planningSession: planningSessions.has(key),
-        planningNewTopic: planningNewTopic.has(key),
-      });
+      const intent = sessionIntent(ctx, active).buildIntent;
       if (intent === "resume" || intent === "build-frozen") {
         await startBuild(ctx, { here, direction }, pi, onPlanningChange);
         return;
@@ -604,10 +660,21 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (!usage?.tokens || !usage.contextWindow) return;
     if (usage.tokens < Math.floor(0.55 * usage.contextWindow)) return;
     compactingSessions.add(key);
-    ctx.compact({
-      customInstructions: PLANNER_SUMMARY_INSTRUCTIONS,
-      onComplete: () => compactingSessions.delete(key),
-    });
+    // Both exits clear the guard: Pi routes failures/aborts to onError,
+    // and an uncleared flag disabled Contract's ledger-preserving
+    // compaction for the rest of the session after one transient error.
+    const clear = (): void => {
+      compactingSessions.delete(key);
+    };
+    try {
+      ctx.compact({
+        customInstructions: PLANNER_SUMMARY_INSTRUCTIONS,
+        onComplete: clear,
+        onError: clear,
+      });
+    } catch {
+      clear();
+    }
   });
 
   pi.on("tool_call", async (e, ctx) => {
@@ -635,6 +702,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       };
     }
     if (ev.toolName !== "bash") return undefined;
+    defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
     const sandbox = workingSandbox();
     const repos = resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace);
@@ -647,7 +715,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run");
+      const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons);
       if (outcome === "refused") {
         return {
           block: true,
@@ -663,10 +731,10 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // Approved is not unwrapped: the sandbox stays the write boundary
       // unless the risk itself cannot run inside it (mutating git, sudo,
       // system installs, self-sandboxing toolchains).
-      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
+      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
       return undefined;
     }
-    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
+    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
     return undefined;
   });
 

@@ -13,6 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
+import { DEFAULT_BASH_TIMEOUT_SEC, defaultBashTimeout } from "./dialog.ts";
 import { trierSystem, tryBrief } from "./prompts.ts";
 import { commandRisk, isCredentialWord } from "./risk.ts";
 import { sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
@@ -30,8 +31,8 @@ export interface TryResult {
   cost: number;
 }
 
-/** Default per-bash-call timeout for trier shells that set none: a hung step dies inside the run (partial answers salvage) instead of hanging the asking turn until Esc. */
-export const DEFAULT_BASH_TIMEOUT_SEC = 600;
+/** Default per-bash-call timeout for trier shells that set none (dialog.ts policy): a hung step dies inside the run (partial answers salvage) instead of hanging the asking turn until Esc. */
+export { DEFAULT_BASH_TIMEOUT_SEC };
 
 interface TrySdkSession {
   prompt(text: string): Promise<void>;
@@ -425,13 +426,23 @@ export function tryGuardFactory(
       const tool = String(e.toolName ?? "");
       const input = (e.input ?? {}) as Record<string, unknown>;
       if (tool === "bash") {
-        if (typeof input.timeout !== "number" || !Number.isFinite(input.timeout) || input.timeout <= 0) {
-          input.timeout = DEFAULT_BASH_TIMEOUT_SEC;
-        }
+        defaultBashTimeout(input);
         const command = String(input.command ?? "");
         const sandboxed = workingSandbox() !== undefined;
         const risk = commandRisk(command, { cwd: home, writableRoots: roots, sandboxed });
-        if (risk) {
+        // A self-sandboxing toolchain (SwiftPM) cannot run inside ours —
+        // the same distinction plan/build honour. In the disposable
+        // scratch it runs unwrapped (still with the private cache env);
+        // every other risk class stays refused. Note sandboxIncompatible
+        // alone is NOT the pass: sudo, system installs and mutating git
+        // carry it too, and those stay refused here. And the pass is
+        // all-segments: `swift build; sudo true` judges both now, and
+        // only a command whose every risk is the toolchain itself runs
+        // unwrapped — the headline reason alone used to wave the tail
+        // through with it.
+        const selfSandboxing =
+          risk !== undefined && (risk.reasons ?? [risk.reason]).every((r) => r.startsWith("runs a self-sandboxing toolchain"));
+        if (risk && !selfSandboxing) {
           return {
             block: true,
             reason: `Refused in ct_try: ${risk.reason}. Do not route around it: say in your answer what you would run and why.`,
@@ -441,18 +452,21 @@ export function tryGuardFactory(
         // poison later builds): tool cache homes are redirected to a
         // private cache under the run's temp root, whose `.git` stays
         // usable because the whole scratch is disposable.
-        if (sandboxed) {
-          const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
-          // `export K=V …;` statement prefix, not a bare assignment prefix:
-          // assignments bind only to the first simple command (`cd x && cargo`
-          // would lose them) and are a syntax error before compound commands
-          // (`for…`, `(…)`, leading comments). Exports apply to the whole call.
-          const prefix = options.cacheEnv
+        // `export K=V …;` statement prefix, not a bare assignment prefix:
+        // assignments bind only to the first simple command (`cd x && cargo`
+        // would lose them) and are a syntax error before compound commands
+        // (`for…`, `(…)`, leading comments). Exports apply to the whole call.
+        const prefix =
+          options.cacheEnv && (sandboxed || selfSandboxing)
             ? `export ${Object.entries(options.cacheEnv)
                 .map(([k, v]) => `${k}=${shellQuote(v)}`)
                 .join(" ")}; `
             : "";
+        if (sandboxed && !selfSandboxing) {
+          const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
           input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, { caches: false, unprotectTemp: true });
+        } else if (prefix) {
+          input.command = `${prefix}${command}`;
         }
         return undefined;
       }
@@ -512,6 +526,12 @@ export function tryCacheEnv(cacheRoot: string): Record<string, string> {
     MAVEN_USER_HOME: path.join(cacheRoot, "maven"),
     MAVEN_OPTS: `-Dmaven.repo.local=${path.join(cacheRoot, "maven", "repository")}`,
     NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
+    // pnpm's store follows XDG_DATA_HOME on every platform (verified
+    // against `pnpm store path` on macOS, whose native default —
+    // ~/Library/pnpm/store — the sandbox never grants a trier).
+    XDG_DATA_HOME: path.join(cacheRoot, "xdg-data"),
+    YARN_CACHE_FOLDER: path.join(cacheRoot, "yarn-cache"),
+    BUN_INSTALL_CACHE_DIR: path.join(cacheRoot, "bun-cache"),
     PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
     UV_CACHE_DIR: path.join(cacheRoot, "uv"),
     PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
@@ -623,7 +643,13 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
   // somewhere writable to live.
   const cacheRoot = path.join(tmpRoot, ".contract-cache");
   const cacheEnv: Record<string, string> = tryCacheEnv(cacheRoot);
-  for (const dir of Object.values(cacheEnv)) fs.mkdirSync(dir, { recursive: true });
+  // Only path-valued entries are directories to create: MAVEN_OPTS carries
+  // a `-D…` property string, and mkdir-ing it would plant a junk tree named
+  // after the property in the real project root. Absolute-only is the guard
+  // that keeps the next non-path entry harmless by construction.
+  for (const dir of Object.values(cacheEnv)) {
+    if (path.isAbsolute(dir)) fs.mkdirSync(dir, { recursive: true });
+  }
   // The controller is the signal every long copy step checks, so an abort
   // is never decorative during the heaviest phase. (The session run's own
   // deadline — steps, optional time cap, Esc — lives in runFreshSession.)

@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PROTECTED_SEGMENTS, realPathOrSelf, shellQuote } from "./git.ts";
+import { PROTECTED_SEGMENTS, landingPath, realPathOrSelf, shellQuote } from "./git.ts";
 
 export { shellQuote };
 
@@ -129,7 +129,9 @@ export function cacheRoots(env: NodeJS.ProcessEnv = process.env): string[] {
     path.join(goPath, "pkg", "mod"),
     env.NPM_CONFIG_CACHE || path.join(home, ".npm"),
     // pnpm's store, Yarn's cache and Bun's install cache: sandboxed
-    // installs write all three or fail on their lock/store files.
+    // installs write all three or fail on their lock/store files. pnpm's
+    // macOS default store (~/Library/pnpm/store, verified against
+    // `pnpm store path`) joins the list in the darwin block below.
     path.join(xdgData, "pnpm", "store"),
     path.join(home, ".pnpm-store"),
     path.join(xdg, "yarn"),
@@ -147,12 +149,15 @@ export function cacheRoots(env: NodeJS.ProcessEnv = process.env): string[] {
     roots.push(
       path.join(path.dirname(realPathOrSelf(os.tmpdir())), "C", "clang"),
       path.join(home, "Library", "Developer", "Xcode", "DerivedData"),
+      // pnpm's native macOS store (`pnpm store path` there): without this
+      // grant an approved sandboxed `pnpm install` dies EPERM mid-install.
+      path.join(home, "Library", "pnpm", "store"),
     );
   }
   return [...new Set(roots)];
 }
 
-function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false): string {
+function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false, denyRoots: readonly string[] = []): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];
   for (const root of writableRoots) {
     const real = realPathOrSelf(root);
@@ -160,6 +165,11 @@ function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false
   }
   const protectedDirs = protectedEntries(writableRoots, unprotectTemp).map((e) => e.path);
   parts.push(`(deny file-write* ${protectedDirs.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")})`);
+  // Explicit deny roots (sibling checkouts of the project under a temp
+  // root): appended after the allows, so they win over a temp grant.
+  if (denyRoots.length > 0) {
+    parts.push(`(deny file-write* ${denyRoots.map((p) => `(subpath ${JSON.stringify(realPathOrSelf(p))})`).join(" ")})`);
+  }
   // Standard stream redirections are not file writes to confine: scripts
   // routinely tee/log to /dev/stdout and /dev/stderr.
   parts.push('(allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))');
@@ -179,13 +189,20 @@ export function sandboxCommand(
   cwd: string,
   writableRoots: readonly string[],
   kind: SandboxKind | undefined = workingSandbox(),
-  options: { caches?: boolean; unprotectTemp?: boolean } = {},
+  options: { caches?: boolean; unprotectTemp?: boolean; denyRoots?: readonly string[] } = {},
 ): string {
   if (!kind) return command;
   const caches = options.caches !== false ? cacheRoots() : [];
   const roots = [...new Set([...writableRoots, ...tempRoots(), ...caches])];
+  const denyRoots = (options.denyRoots ?? []).filter((r) => {
+    try {
+      return fs.statSync(r).isDirectory();
+    } catch {
+      return false;
+    }
+  });
   if (kind === "seatbelt") {
-    return `/usr/bin/sandbox-exec -p ${shellQuote(seatbeltProfile(roots, options.unprotectTemp))} bash -c ${shellQuote(command)}`;
+    return `/usr/bin/sandbox-exec -p ${shellQuote(seatbeltProfile(roots, options.unprotectTemp, denyRoots))} bash -c ${shellQuote(command)}`;
   }
   // bwrap can only bind paths that exist; create the cache folders (and
   // the cargo lock file) first.
@@ -209,8 +226,80 @@ export function sandboxCommand(
     // Existing protected dirs bind read-only; a missing one gets a tmpfs so
     // creating it inside the sandbox is denied rather than bindable.
     ...protectedEntries(roots, options.unprotectTemp).flatMap((e) => (e.exists ? ["--ro-bind", e.path, e.path] : ["--tmpfs", e.path])),
+    // Explicit deny roots bind read-only over any temp grant.
+    ...denyRoots.flatMap((r) => ["--ro-bind", r, r]),
     "--chdir", cwd,
     "bash", "-c", command,
   ];
   return args.map(shellQuote).join(" ");
+}
+
+/**
+ * Sibling checkouts of the project that a blanket temp grant would
+ * otherwise make writable: when the project itself lives under a temp
+ * root (a trial clone in /tmp, a CI-style workspace), every other
+ * checkout beside it sits inside the same temp grant — but only the
+ * declared contract repositories are the builder's/planner's to write.
+ * A sibling is a directory beside the project carrying `.git` that is
+ * neither the project nor a declared root. Empty unless the project's
+ * parent is under a temp root — elsewhere undeclared siblings are
+ * already outside every grant. The one derivation behind the file-tool
+ * guard, the shell judge, and the sandbox deny roots.
+ */
+function inTempTree(p: string): boolean {
+  return tempRoots().some((t) => {
+    const real = realPathOrSelf(t);
+    return p === real || p.startsWith(`${real}${path.sep}`);
+  });
+}
+
+export function siblingCheckoutRoots(cwd: string, declaredRoots: readonly string[]): string[] {
+  const realCwd = realPathOrSelf(cwd);
+  const parent = path.dirname(realCwd);
+  if (!inTempTree(parent)) return [];
+  const declared = new Set(declaredRoots.map(realPathOrSelf));
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(parent, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const entry of entries.slice(0, 1000)) {
+    if (!entry.isDirectory()) continue;
+    const candidate = path.join(parent, entry.name);
+    const real = realPathOrSelf(candidate);
+    if (real === realCwd || declared.has(real)) continue;
+    try {
+      fs.lstatSync(path.join(candidate, ".git"));
+      out.push(real);
+    } catch {
+      /* not a checkout */
+    }
+  }
+  return out;
+}
+
+/** Whether an absolute target lands inside one of those sibling checkouts. */
+export function inSiblingCheckout(absoluteInput: string, cwd: string, declaredRoots: readonly string[]): boolean {
+  const realCwd = realPathOrSelf(cwd);
+  const parent = path.dirname(realCwd);
+  if (!inTempTree(parent)) return false;
+  // Canonicalise where the bytes land (the target may not exist yet, and
+  // a non-canonical spelling must not compare unequal to the realpath'd
+  // parent — the classic /var vs /private/var miss).
+  const absolute = landingPath(cwd, absoluteInput);
+  const rel = path.relative(parent, absolute);
+  if (!rel || rel.startsWith("..")) return false;
+  const [first] = rel.split(path.sep);
+  if (!first) return false;
+  const candidate = path.join(parent, first);
+  const real = realPathOrSelf(candidate);
+  if (real === realCwd || declaredRoots.map(realPathOrSelf).includes(real)) return false;
+  try {
+    fs.lstatSync(path.join(candidate, ".git"));
+    return true;
+  } catch {
+    return false;
+  }
 }

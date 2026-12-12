@@ -10,13 +10,13 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { askRunCommand, forgetDecidedCommands } from "./dialog.ts";
+import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
-import { isPlanningSession, sessionKey } from "./plan.ts";
+import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk, isCredentialWord } from "./risk.ts";
-import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
+import { inSiblingCheckout, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
@@ -65,7 +65,7 @@ function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; 
 }
 
 /** Directory segments that hold installed dependencies, never contract source. */
-const INSTALL_SEGMENTS = new Set(["node_modules", ".venv", "venv", "site-packages"]);
+const INSTALL_SEGMENTS = new Set(["node_modules", ".venv", "venv", "env", "site-packages"]);
 
 export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
   // Fork reconciliation for the builder role (the planner's lives in
@@ -83,6 +83,10 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       const header = (ctx.sessionManager as unknown as { getHeader?: () => { parentSession?: unknown } }).getHeader?.();
       const predecessor = event.previousSessionFile ?? (typeof header?.parentSession === "string" ? header.parentSession : undefined);
       if (!predecessor || predecessor !== active.builderSession) return;
+      // Contract's own fresh-builder spawn: session_start fires before
+      // the claim lands (withSession), so the "not the builder" notice
+      // below would greet the new builder tab with wrong advice.
+      if (event.reason === "new" && consumePendingBuilderSpawn(predecessor)) return;
       if (event.reason === "fork") {
         const current = readActive(ctx.cwd);
         if (current && current.name === active.name && current.builderSession === predecessor) {
@@ -159,6 +163,12 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         }
         return undefined;
       }
+      // A sibling checkout beside the project under a temp root is not
+      // scratch space: the temp exemption must not swallow repositories
+      // the contract did not declare (edits there never reach the gate).
+      if (inSiblingCheckout(absolute, ctx.cwd, writableRoots)) {
+        return { block: true, reason: `${target} lands in a sibling checkout that is not one of this contract's repositories. Build inside the contract's repositories; put experiments in ct_try.` };
+      }
       const inTemp = tempRoots().map(realPathOrSelf).some(under);
       if (!inTemp) {
         return { block: true, reason: `${target} is outside this contract's repositories. Build inside them; put experiments in ct_try.` };
@@ -166,6 +176,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       return undefined;
     }
     if (ev.toolName !== "bash") return undefined;
+    defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
     const sandbox = workingSandbox();
     const risk = commandRisk(command, {
@@ -174,7 +185,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run");
+      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons);
       if (outcome === "refused") {
         return {
           block: true,
@@ -188,10 +199,10 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         };
       }
       // Approved stays sandboxed unless the risk cannot run inside it.
-      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
+      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
       return undefined;
     }
-    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
+    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
     return undefined;
   });
 
@@ -258,7 +269,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: `Contract "${active.name}" is paused for the human; nothing was gated. Your reported tests are recorded for the next pass. The human resumes with /c:build <direction> (add --here to stay in this session).${dropNote}`,
+              text: `Contract "${active.name}" is paused for the human; nothing was gated. Your reported tests are recorded for the next pass. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${dropNote}`,
             },
           ],
           details: { ok: false, paused: true },
@@ -367,7 +378,21 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes with /c:build <direction>.${dropNote}`,
+              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${dropNote}`,
+            },
+          ],
+          details: { ok: false },
+        };
+      }
+      // Red after a PASS: the contract just dropped to paused, where
+      // ct_done records without gating — "fix and call again" would be a
+      // dead instruction. Only a still-building contract hears it.
+      if (wasDone) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${gateSummary(gate)}\n\nThis gate is red after a PASS, so Contract has moved the contract back to paused: ct_done here no longer gates. Stop here. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${dropNote}`,
             },
           ],
           details: { ok: false },
@@ -377,7 +402,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         content: [
           {
             type: "text",
-            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${wasDone ? "\n\nContract has moved back to paused (this gate is red after a pass); the human resumes with /c:build <direction>." : ""}${dropNote}`,
+            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${dropNote}`,
           },
         ],
         details: { ok: false },
@@ -388,7 +413,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   pi.registerCommand("c:check", {
     description: "Run Contract's gate now on the active change (build, tests, lint and fail-before run in a private copy; format runs in the real tree except from a planning session, where the check is ephemeral and writes nothing).",
     handler: async (_args, ctx) => {
-      const active = readActive(ctx.cwd);
+      let active = readActive(ctx.cwd);
       const { config } = readConfig(ctx.cwd);
       const notifyGateError = (err: unknown) =>
         ctx.ui.notify(`Contract: the gate did not run (${err instanceof Error ? err.message : String(err)}).`, "error");
@@ -419,6 +444,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       // Gating a live build from a session that does not own it races the
       // builder: format rewrites the tree it is editing. The owner checks
       // freely; anyone else is asked first (or refused without a UI).
+      const beforeChange = readChange(ctx.cwd, active.name);
       if (active.phase === "building" && active.builderSession && active.builderSession !== sessionKey(ctx)) {
         if (!ctx.hasUI) {
           ctx.ui.notify(`Contract: "${active.name}" is building in another session; refusing to gate its tree from here without anyone to ask.`, "warning");
@@ -434,7 +460,28 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           return;
         }
       }
-      const change = readChange(ctx.cwd, active.name);
+      // Re-prove identity after the dialog (the commit/abandon pattern):
+      // the contract may have been committed and a successor frozen or
+      // claimed while the human decided — gating from the pre-dialog
+      // record would format and judge the successor's tree under a dead
+      // contract's name. Snapshot only from the fresh record.
+      const freshActive = readActive(ctx.cwd);
+      const freshChange = freshActive ? readChange(ctx.cwd, freshActive.name) : undefined;
+      if (
+        !freshActive ||
+        freshActive.name !== active.name ||
+        freshActive.builderSession !== active.builderSession ||
+        (freshChange?.specGeneration ?? 0) !== (beforeChange?.specGeneration ?? 0)
+      ) {
+        ctx.ui.notify(
+          `Contract: "${active.name}" changed while the confirmation was open (committed, re-frozen, or a new builder claimed it) — nothing gated here. Rerun /c:check if that is what you mean.`,
+          "warning",
+        );
+        done();
+        return;
+      }
+      active = freshActive;
+      const change = freshChange;
       // Snapshot the state this verdict will judge, before the long gate
       // runs: if a build starts, a contract closes, or a same-name contract
       // re-freezes underneath, this verdict must not move the successor's

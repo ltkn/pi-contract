@@ -32,10 +32,10 @@ parts that actually buy quality and drops the ceremony:
    the change and must fail there on its own account (a baseline run without
    it proves the failure is this test's, by identity — a baseline already red
    lends nothing), then pass on the build. (A test that cannot even load or
-   compile on the old code — importing a file this change adds, an export it
-   adds to an existing file, or a name that doesn't exist there — proves
-   nothing and fails the gate: test through an entry point that already
-   existed.) Preservation is proved differently: a test file owes fail-before only where its case count grew, so a refactor reports its existing suite and passes on it staying green. Failures come back to the builder in its
+   compile on the old code proves by *missing surface* when what it lacks is
+   a file, export or symbol this change itself provides — the only proof a
+   genuinely new entry point can offer there — and proves nothing when the
+   missing surface is not part of the change.) Preservation is proved differently: a test file owes fail-before only where its case count grew, so a refactor reports its existing suite and passes on it staying green. Failures come back to the builder in its
    session; a build that stops getting less red pauses for you.
 5. **Commit when ready.** `/c:commit` commits exactly the contract's
    files, after you confirm.

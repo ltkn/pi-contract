@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import contract from "../extensions/contract/index.ts";
-import { isPlanningSession } from "../extensions/contract/plan.ts";
+import { isPlanningSession, pendingBuilderSpawns } from "../extensions/contract/plan.ts";
 import { writeActive } from "../extensions/contract/state.ts";
 import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { registerBuild } from "../extensions/contract/build.ts";
@@ -87,6 +87,17 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
   const timed = { command: "sleep 5", timeout: 30 } as { command: string; timeout?: number };
   handler({ toolName: "bash", input: timed });
   assert.equal(timed.timeout, 30);
+
+  // A self-sandboxing toolchain (SwiftPM) cannot nest inside ours: in the
+  // disposable scratch it runs unwrapped instead of being refused —
+  // while sudo (also sandboxIncompatible) stays refused above.
+  const swift = { toolName: "bash", input: { command: "swift build" } };
+  assert.equal(handler(swift), undefined, "swift build runs in the scratch, unwrapped");
+  assert.ok(!String(swift.input.command).includes("sandbox-exec"), "swift is not nested in a second sandbox");
+  // `bash -c` payloads are judged: printenv inside one is refused.
+  const wrapped = handler({ toolName: "bash", input: { command: "bash -c 'printenv'" } }) as { block?: boolean; reason?: string };
+  assert.equal(wrapped.block, true);
+  assert.match(wrapped.reason ?? "", /print the environment/);
 });
 
 test("ct_try runs a scratch SDK session and returns its answer", async () => {
@@ -1235,6 +1246,9 @@ test("ct_try refuses a non-git folder and a missing sibling by name", async () =
   fs.writeFileSync(path.join(plain, "a.txt"), "hello\n");
   const refused = await runTry({ cwd: plain, question: "does it work?", maxSteps: 5 });
   assert.match(refused.answer, /is not a git work tree/);
+  // Cache setup runs before the refusal — and must never plant a
+  // `-Dmaven.repo.local=…` junk tree in the real project root.
+  assert.ok(!fs.readdirSync(plain).some((n) => n.startsWith("-D")), `no junk dirs in the real root: ${fs.readdirSync(plain).join(", ")}`);
   const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-missib-"));
   execFileSync("git", ["init", "-q"], { cwd: gitDir, stdio: "pipe" });
   const missing = await runTry({
@@ -1633,7 +1647,26 @@ test("/c:commit binds the PASS to its tree, and the editor list is the whole lis
   assert.ok(committed.includes("src/app.mjs"), committed);
   assert.ok(!committed.includes("test/add.test.mjs"), "a line removed in the editor stays uncommitted");
   assert.equal(git("log", "-1", "--pretty=%s").trim(), "My edited subject");
-  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false);
+  // A subset commit does not close the contract: the removed file is
+  // still tracked, and a rerun offers exactly the remainder — which
+  // then closes it when it lands.
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), true, "subset commit leaves the contract active");
+  const ctx3 = {
+    ...ctx2,
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (message: string, choices: string[]) => {
+        selects.push({ message, choices });
+        return choices[0];
+      },
+      editor: async (_title: string, prefill?: string) => prefill,
+    },
+  };
+  await commit("", ctx3);
+  const committed2 = git("show", "--name-only", "--pretty=format:", "HEAD");
+  assert.ok(committed2.includes("test/add.test.mjs"), committed2);
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false, "committing the remainder closes the contract");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -2042,4 +2075,83 @@ test("ct_try cache redirection covers Maven and the other package homes", () => 
   assert.equal(env.MAVEN_USER_HOME, "/tmp/contract-cache-probe/maven");
   assert.equal(env.NUGET_PACKAGES, "/tmp/contract-cache-probe/nuget");
   assert.equal(env.GEM_HOME, "/tmp/contract-cache-probe/gem");
+  // pnpm's store follows XDG_DATA_HOME on macOS too (its native
+  // ~/Library/pnpm/store is never granted to a trier).
+  assert.equal(env.XDG_DATA_HOME, "/tmp/contract-cache-probe/xdg-data");
+  assert.equal(env.YARN_CACHE_FOLDER, "/tmp/contract-cache-probe/yarn-cache");
+  assert.equal(env.BUN_INSTALL_CACHE_DIR, "/tmp/contract-cache-probe/bun-cache");
+});
+
+test("a planner left open while the contract paused elsewhere closes first on /c:build, never silently resumes", async () => {
+  const { dir } = repoWithDoneContract();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const original = fs.readFileSync(activePath, "utf8");
+  // Planning starts bare with no contract anywhere: no new-topic flag is
+  // (or can be) recorded at entry.
+  fs.rmSync(activePath);
+  const { pi, commands, sent } = fakePi();
+  contract(pi);
+  const counters = { newSessions: 0, builderSent: [] as string[] };
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), counters);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  // The lifecycle moves in another session: the contract now stands paused.
+  const active = JSON.parse(original) as { phase: string };
+  active.phase = "paused";
+  fs.writeFileSync(activePath, JSON.stringify(active));
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.equal(counters.newSessions, 0, "intent derives at read time: a planning session over a paused contract must not resume it");
+  assert.ok(!sent.some((t) => t.includes("[contract:freeze]")), "no freeze dispatched over the paused contract");
+  assert.equal((JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string }).phase, "paused");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a Contract-spawned fresh builder is not greeted as a stray fork", async () => {
+  const repo = builderRepo();
+  const { pi, handlers } = fakePi();
+  contract(pi);
+  pendingBuilderSpawns.add(repo.builderFile);
+  const notes: string[] = [];
+  const spawnCtx = {
+    cwd: repo.dir,
+    hasUI: true,
+    sessionManager: {
+      getSessionFile: () => path.join(repo.dir, "spawned.jsonl"),
+      getSessionId: () => "spawned-id",
+      getEntries: () => [],
+      getHeader: () => ({ parentSession: repo.builderFile }),
+    },
+    ui: { notify: (t: string) => notes.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (const h of handlers.get("session_start") ?? []) {
+    await (h as (e: unknown, c: unknown) => Promise<void>)({ reason: "new", previousSessionFile: repo.builderFile }, spawnCtx);
+  }
+  assert.ok(!notes.some((n) => n.includes("not the builder")), "the claim lands in withSession right after session_start: " + notes.join("\n"));
+  assert.equal(pendingBuilderSpawns.has(repo.builderFile), false, "the spawn marker is consumed once");
+  // Control: a manual /new from the builder tab (no Contract spawn in
+  // flight) still gets the adoption guidance.
+  const repo2 = builderRepo();
+  const { pi: pi2, handlers: handlers2 } = fakePi();
+  contract(pi2);
+  const notes2: string[] = [];
+  const manualCtx = {
+    cwd: repo2.dir,
+    hasUI: true,
+    sessionManager: {
+      getSessionFile: () => path.join(repo2.dir, "manual.jsonl"),
+      getSessionId: () => "manual-id",
+      getEntries: () => [],
+      getHeader: () => ({ parentSession: repo2.builderFile }),
+    },
+    ui: { notify: (t: string) => notes2.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (const h of handlers2.get("session_start") ?? []) {
+    await (h as (e: unknown, c: unknown) => Promise<void>)({ reason: "new", previousSessionFile: repo2.builderFile }, manualCtx);
+  }
+  assert.ok(notes2.some((n) => n.includes("not the builder")), notes2.join("\n"));
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+  fs.rmSync(repo2.dir, { recursive: true, force: true });
 });

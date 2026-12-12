@@ -148,7 +148,7 @@ export async function computeTreeHash(cwd: string, name: string): Promise<string
 }
 
 const TEST_PATH =
-  /(^|\/)(tests?|__tests__|spec|specs)\/|\.(test|spec)\.[a-z]+$|_(test|spec)\.[a-z]+$|^test_[^/]+\.py$|tests?\.java$|tests?\.cs$|_test\.go$|tests\.rs$/i;
+  /(^|\/)(tests?|__tests__|spec|specs)\/|\.(test|spec)\.[a-z]+$|_(test|spec)\.[a-z]+$|^test_[^/]+\.py$|tests?\.py$|tests?\.java$|tests?\.cs$|_test\.go$|tests\.rs$/i;
 
 export function isTestPath(rel: string): boolean {
   return TEST_PATH.test(rel) && !rel.startsWith("node_modules/");
@@ -205,11 +205,49 @@ export function transplantRustTests(base: string, current: string): string {
   return out;
 }
 
-const SECRET_PATTERNS: { label: string; pattern: RegExp }[] = [
+/**
+ * A mixed Rust file with today's test regions removed: the implementation
+ * surface it provides, for missing-surface attribution. A colocated test
+ * dying on base for a function defined in the same file's non-test region
+ * is sensitivity to surface this change provides — excluding the whole
+ * proved file from `providedNames` denied exactly that (the canonical
+ * Rust layout), while including the test regions would credit test-only
+ * identifiers. Same region scan as the transplant, inverted. Pure.
+ */
+export function stripRustTestRegions(text: string): string {
+  const spans: [number, number][] = [];
+  let coveredUntil = -1;
+  for (const m of text.matchAll(/#\s*\[\s*(cfg\s*\(\s*test\s*\)|(?:[\w:]+\s*::\s*)?\w*test\w*)/g)) {
+    const start = m.index;
+    if (start < coveredUntil) continue;
+    const head = text.slice(start, start + 400);
+    const isCfg = /cfg\s*\(\s*test\s*\)/.test(head.slice(0, 40));
+    const anchor = isCfg ? start : (() => { const f = head.search(/\bfn\b/); return f >= 0 ? start + f : -1; })();
+    if (anchor < 0) continue;
+    const end = braceBlockEnd(text, anchor);
+    if (end < 0) continue;
+    spans.push([start, end]);
+    coveredUntil = end;
+  }
+  if (spans.length === 0) return text;
+  let out = "";
+  let at = 0;
+  for (const [start, end] of spans) {
+    out += text.slice(at, start);
+    at = end;
+  }
+  return out + text.slice(at);
+}
+
+const SECRET_PATTERNS: { label: string; pattern: RegExp; testExempt?: boolean }[] = [
   { label: "a private key", pattern: /BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/ },
   { label: "an AWS access key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: "a GitHub token", pattern: /\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
-  { label: "an API key assignment", pattern: /\b(api[_-]?key|secret|password|passwd)\s*[:=]\s*['"][^'"\s]{8,}['"]/i },
+  // The assignment shape cannot tell a fixture's dummy credential from a
+  // real one, and fake credentials are the idiom in tests — so it never
+  // judges test files. The format-shaped patterns above (a real key's
+  // shape) still do.
+  { label: "an API key assignment", pattern: /\b(api[_-]?key|secret|password|passwd)\s*[:=]\s*['"][^'"\s]{8,}['"]/i, testExempt: true },
 ];
 
 /** Secrets and conflict markers in changed files, named by file — never echoed. Pure over the given contents. */
@@ -220,7 +258,8 @@ export function hygieneIssues(files: { rel: string; content: string }[]): string
     if (/^<{7} /m.test(content) || /^>{7} /m.test(content) || /^={7}$/m.test(content)) {
       issues.push(`${rel}: merge conflict marker`);
     }
-    for (const { label, pattern } of SECRET_PATTERNS) {
+    for (const { label, pattern, testExempt } of SECRET_PATTERNS) {
+      if (testExempt && isTestPath(rel)) continue;
       if (pattern.test(content)) issues.push(`${rel}: looks like ${label}`);
     }
   }
@@ -354,10 +393,32 @@ function countPyCases(src: string): number {
     while (lo + 1 < starts.length && starts[lo + 1] <= idx) lo++;
     return lo;
   };
+  // Decorator spans by bracket balance, not contiguous `@` lines: a
+  // formatter wraps a long parametrize/skip across lines, and the
+  // one-line reading counted it as a single case (rows deleted inside
+  // the wrap then netted zero in the weakening ledger).
+  const spans: { start: number; end: number; text: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*@/.test(lines[i])) continue;
+    const lineStart = starts[i];
+    const lineEnd = starts[i + 1] ?? src.length;
+    const head = src.slice(lineStart, lineEnd);
+    const at = head.indexOf("@");
+    const openRel = head.slice(at).search(/[([]/);
+    let end = i;
+    if (openRel >= 0) end = lineOf(Math.max(lineStart, balancedEnd(src, lineStart + at + openRel) - 1));
+    spans.push({ start: i, end, text: lines.slice(i, end + 1).join("\n") });
+  }
   const decoratorBlock = (li: number): string => {
-    const block: string[] = [];
-    for (let i = li - 1; i >= 0 && /^\s*@/.test(lines[i]); i--) block.unshift(lines[i]);
-    return block.join("\n");
+    const parts: string[] = [];
+    let cursor = li - 1;
+    for (;;) {
+      const span = spans.find((s) => s.end === cursor);
+      if (!span) break;
+      parts.unshift(span.text);
+      cursor = span.start - 1;
+    }
+    return parts.join("\n");
   };
   const skipped = (block: string) => /@\s*(?:pytest\.)?mark\.skip\b|@\s*(?:unittest\.)?skip(?:If|Unless)?\b/.test(block);
   let total = 0;
@@ -529,6 +590,27 @@ function countRustCases(src: string): number {
   return total;
 }
 
+/**
+ * Swift cases: XCTest `func test…()` (an `XCTSkip` in the body disables
+ * it), plus Swift Testing `@Test` functions the Java counter already
+ * counts — each `@Test` here is skipped so the sum never doubles.
+ */
+function countSwiftCases(src: string): number {
+  let total = 0;
+  // XCTest discovers only zero-argument `func test…()` methods — a
+  // `func testHelper(x:)` is a helper the runner never executes.
+  for (const m of src.matchAll(/\bfunc\s+test\w+\s*\(\s*\)/g)) {
+    const before = src.slice(Math.max(0, m.index - 200), m.index);
+    if (/@Test\b/.test(before.slice(before.lastIndexOf("}")))) continue;
+    // Skip scoped to this function's own brace span: a following
+    // test's XCTSkip must not bleed backwards over an enabled one.
+    const end = braceBlockEnd(src, m.index);
+    if (/XCTSkip/.test(src.slice(m.index, end > 0 ? end : m.index + 400))) continue;
+    total++;
+  }
+  return total;
+}
+
 /** xUnit cases: `[Ignore]`/`Skip=` excluded, a `[Theory]` counts its `[InlineData]` rows (either side of the attribute). */
 function countCSharpCases(src: string): number {
   let total = 0;
@@ -554,7 +636,7 @@ function countCSharpCases(src: string): number {
  */
 export function countTestCases(text: string): number {
   const src = stripComments(text);
-  return countJsCases(src) + countPyCases(src) + countGoCases(src) + countJavaCases(src) + countRustCases(src) + countCSharpCases(src);
+  return countJsCases(src) + countPyCases(src) + countGoCases(src) + countJavaCases(src) + countRustCases(src) + countCSharpCases(src) + countSwiftCases(src);
 }
 
 /**
@@ -568,14 +650,14 @@ export function effectiveCaseCount(text: string): number {
   return cases > 0 ? cases : countAssertions(text);
 }
 
-const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(|\bAssert\.\w+/g;
+const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(|\bAssert\.\w+|XCTAssert\w*|\#expect\b/g;
 
 /** Assertions declared in one test file's text, comments excluded. Pure. */
 export function countAssertions(text: string): number {
   return countMatches(stripComments(text), ASSERT_PATTERN);
 }
 
-const LOAD_FAILURE = /cannot find module|module not found|no module named|err_module_not_found|cannot find package|failed to load|importerror|modulenotfounderror/i;
+const LOAD_FAILURE = /cannot find module|module not found|no module named|err_module_not_found|cannot find package|no required module provides package|failed to load|importerror|modulenotfounderror/i;
 
 /**
  * The added file a fail-before run died trying to load, if any. A test that
@@ -643,6 +725,16 @@ export function loadFailureFile(output: string, addedFiles: readonly string[], c
       if (output.includes(rel)) return rel;
     }
   }
+  // Go spells a missing package by import path, never by file:
+  // `no required module provides package example.com/proj/internal/calc`
+  // credits the added file in that package's directory.
+  const pkg = /no required module provides package\s+([^\s;]+)/.exec(output)?.[1];
+  if (pkg) {
+    for (const rel of addedFiles) {
+      const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+      if (dir && (pkg === dir || pkg.endsWith(`/${dir}`))) return rel;
+    }
+  }
   return undefined;
 }
 
@@ -663,6 +755,85 @@ const COMPILE_FAILURE =
 
 export function compileFailure(output: string): boolean {
   return COMPILE_FAILURE.test(output.replace(ANSI_ESCAPE, ""));
+}
+
+/** Identifiers today's changed sources declare — the surface this change provides. Pure over the given texts. */
+export function providedIdentifiers(texts: Iterable<string>): Set<string> {
+  const names = new Set<string>();
+  const grab = (pattern: RegExp, group: number, text: string) => {
+    for (const m of text.matchAll(pattern)) {
+      const n = m[group]?.trim();
+      if (n) names.add(n);
+    }
+  };
+  for (const text of texts) {
+    grab(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)/g, 1, text);
+    grab(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g, 1, text);
+    grab(/\bclass\s+([A-Za-z_$][\w$]*)/g, 1, text);
+    grab(/\bfn\s+([A-Za-z_]\w*)/g, 1, text);
+    grab(/\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/g, 1, text);
+    grab(/\bdef\s+([A-Za-z_]\w*)/g, 1, text);
+    grab(/\bexport\s*\{([^}]*)\}/g, 1, text);
+    // Any called/declared name: a Java/C# method declaration
+    // (`public int add(`) is a call shape to every cheaper pattern.
+    grab(/\b([A-Za-z_$][\w$]*)\s*\(/g, 1, text);
+  }
+  return names;
+}
+
+/**
+ * The change-provided surface a base run died missing, if the death is
+ * attributable to this change's own new API: a missing added file or
+ * export (`loadFailureFile` — by construction provided today), or a
+ * missing symbol the compiler names that today's changed sources
+ * declare (`providedNames`). A symbol the change never provides (a
+ * typo'd import, another module's attribute) is not this change's
+ * sensitivity and stays unproved. Pure.
+ */
+export function missingSurface(
+  output: string,
+  addedFiles: readonly string[],
+  changedFiles: readonly string[],
+  providedNames?: ReadonlySet<string>,
+): { file?: string; name?: string } | undefined {
+  const loadFile = loadFailureFile(output, addedFiles, changedFiles);
+  if (loadFile) return { file: loadFile };
+  if (!providedNames) return undefined;
+  const clean = output.replace(ANSI_ESCAPE, "");
+  const candidates = new Set<string>();
+  // Candidates normalize to the last segment across both `::` (Rust)
+  // and `.` (Go-qualified `calc.Mul`, TS/C# qualified names) — the
+  // canonical spellings for a new API in those stacks.
+  const grabLast = (pattern: RegExp) => {
+    for (const m of clean.matchAll(pattern)) {
+      const raw = m[1];
+      if (raw) candidates.add(raw.split(/::|\./).pop() ?? raw);
+    }
+  };
+  grabLast(/\bundefined:\s*([A-Za-z_$][\w$.]*)/g);
+  grabLast(/cannot find (?:function|value|name|trait|struct|enum|constant)?\s*`([\w:]+)`/g);
+  grabLast(/unresolved import\s*`([\w:]+)`/g);
+  grabLast(/symbol:\s*(?:method\s+|variable\s+|constructor\s+|class\s+)?([A-Za-z_$][\w$]*)/g);
+  grabLast(/name '([^']+)' is not defined/g);
+  grabLast(/\b([A-Za-z_$][\w$]*) is not defined/g);
+  grabLast(/does not provide an export named '([^']+)'/g);
+  // TS2305: `Module '"./calc"' has no exported member 'mul'`.
+  grabLast(/has no exported member\s+['"]([\w$]+)['"]/g);
+  // C# CS0117/CS1061: `'Calc' does not contain a definition for 'Mul'`.
+  grabLast(/does not contain a definition for '([^']+)'/g);
+  grabLast(/cannot import name '([^']+)'/g);
+  // `module 'helpers' has no attribute 'mul'`: only this change's own
+  // module counts — the attribute must belong to a changed file.
+  const noAttr = /module '([^']+)' has no attribute '([^']+)'/i.exec(clean);
+  if (noAttr) {
+    const leaf = noAttr[1].split(".").pop() ?? noAttr[1];
+    const stems = changedFiles.map((rel) => (rel.split("/").pop() ?? rel).replace(/\.[^./]+$/, ""));
+    if (stems.includes(leaf)) candidates.add(noAttr[2]);
+  }
+  for (const name of candidates) {
+    if (providedNames.has(name)) return { name };
+  }
+  return undefined;
 }
 
 /** One failing test identity parsed from runner output. Pure. */
@@ -769,8 +940,30 @@ export function failingTests(output: string): FailingTest[] {
       add(m[1], m[1].split("::")[0]);
       continue;
     }
+    // unittest (Contract's own detected Python default): the summary
+    // names `FAIL: test_x (module.Class.test_x)` — identity is
+    // Class.method, whose leaf is the declared `def test_x` name.
+    if ((m = /^(?:FAIL|ERROR):\s+(\S+)\s+\(([\w.]+)\)/.exec(t))) {
+      // unittest prints the full dotted path incl. the method
+      // (`test_calc.TestCalc.test_adds`); a bare class gets the method appended.
+      add(m[2].endsWith(`.${m[1]}`) ? m[2] : `${m[2]}.${m[1]}`);
+      continue;
+    }
     // Go, and verbose/quiet Cargo.
     if ((m = /^--- FAIL:\s+(\S+)/.exec(t))) {
+      add(m[1]);
+      continue;
+    }
+    // XCTest: `Test Case '-[CalcTests testAdds]' failed (0.001 seconds)` —
+    // identity Class.method, whose leaf is the declared `func testAdds`.
+    if ((m = /Test Case '-\[([\w.]+)\s+(\w+)\]' failed/.exec(t))) {
+      add(`${m[1]}.${m[2]}`);
+      continue;
+    }
+    // Swift Testing: `✘ Test adds() recorded an issue at …` — real
+    // runners print the name unquoted with `()` (captured from
+    // `swift test`); the ✘ glyph is outside the Node-spec set below.
+    if ((m = /^[✘✗×✖]\s+Test\s+"?(\w+)"?(?:\(\))?\s+(?:recorded|failed)\b/.exec(t))) {
       add(m[1]);
       continue;
     }
@@ -791,9 +984,13 @@ export function failingTests(output: string): FailingTest[] {
       else if (/^[\w:]+$/.test(t)) add(t, currentFile);
       continue;
     }
-    // Maven Surefire: `[ERROR] method(Class) … <<< FAILURE!`
-    if ((m = /^\[ERROR\]\s+(\w+)\(([\w.$]+)\)\s.*<<< (?:FAILURE|ERROR)/.exec(t))) {
-      add(`${m[2]}.${m[1]}`);
+    // Maven Surefire: `[ERROR] method(Class) … <<< FAILURE!` — a
+    // parameterized invocation inserts its row index: `adds[1](Class)`.
+    // The row stays in the identity: freshness is by row, so a new
+    // @CsvSource row in an existing method can prove (its leaf variant
+    // still matches the declared method name for attribution).
+    if ((m = /^\[ERROR\]\s+(\w+)(?:\[(\d+)\])?\(([\w.$]+)\)\s.*<<< (?:FAILURE|ERROR)/.exec(t))) {
+      add(m[2] ? `${m[3]}.${m[1]}[${m[2]}]` : `${m[3]}.${m[1]}`);
       continue;
     }
     // Gradle: `Class > method FAILED`
@@ -817,8 +1014,10 @@ export function failingTests(output: string): FailingTest[] {
       mochaSuite = undefined;
       if (title) continue;
     }
-    // VSTest: `  Failed TestName [1 ms]`.
-    if ((m = /^\s*Failed\s+([A-Za-z_][\w.]*)\s+\[[\d.]+.*\]\s*$/.exec(line))) {
+    // VSTest: `  Failed TestName [1 ms]`; a theory row carries its
+    // arguments (`Failed CalcTests.Adds(a: 1, b: 2) [2 ms]`) — kept in
+    // the identity so row growth is fresh, stripped for declared-match.
+    if ((m = /^\s*Failed\s+([A-Za-z_][\w.]*(\([^)]*\))?)\s+\[[\d.]+.*\]\s*$/.exec(line))) {
       add(m[1], currentFile);
       continue;
     }
@@ -839,11 +1038,19 @@ export function declaredTestNames(text: string): Set<string> {
   grab(/\b(?:test|it|specify)\s*(?:\.\s*\w+\s*|\([^)]*\)\s*)*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g, 2);
   grab(/\bdef\s+(test_\w+)\s*\(/g, 1);
   grab(/\bfunc\s+(Test\w+)\s*\(/g, 1);
+  // XCTest's lowercase zero-argument `func test…()` (Go's capital-Test
+  // grab above is a different convention in a different file kind; the
+  // empty parens keep argument-taking helpers out, as the runner does).
+  grab(/\bfunc\s+(test\w+)\s*\(\s*\)/g, 1);
   // Rust attributes start with `#`, which comment-stripping would eat; strip
   // only `//` whole-line comments for this pattern's source.
   const rustSrc = text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, "");
   grab(/#\s*\[\s*(?:[\w:]+\s*::\s*)?\w*test\w*\s*\][\s\S]{0,240}?(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(/g, 1, rustSrc);
   grab(/@(?:Test|ParameterizedTest|RepeatedTest|Theory|Fact)\b[\s\S]{0,300}?(?:void|[\w<>[\]]+)\s+(\w+)\s*\([^)]*\)\s*(?:throws[^{]*)?\{/g, 1);
+  // xUnit's bracket form: `[Fact]`/`[Theory]` (possibly with [InlineData]
+  // rows between attribute and method), whose methods the @-grab above
+  // cannot see — without this, attribution fell back to filename stems.
+  grab(/\[(?:Fact|Theory)\b[^\]]*\][\s\S]{0,300}?(?:void|Task|[\w<>[\],]+)\s+(\w+)\s*\([^)]*\)\s*(?:\{|=>)/g, 1);
   return names;
 }
 
@@ -865,15 +1072,34 @@ export function failingForFile(
     const clean = file.replace(/^\.\//, "");
     return clean === rel || clean.endsWith(`/${rel}`) || clean.endsWith(`/${base}`);
   };
+  // Row-aware declared-match: a subcase/row identity (`TestAdds/new_row`,
+  // `CalcTest.adds[2]`, `CalcTests.Adds(a: 1)`) belongs to the declared
+  // parent test — attribution by parent, freshness by the full identity
+  // (in failBeforeVerdict), so row growth in an existing declaration proves.
+  const declaredMatch = (f: FailingTest): boolean => {
+    const leaf = failingKey(f.id);
+    const variants = [f.id, leaf, leaf.replace(/\[\d+\]$/, ""), leaf.replace(/\(.*$/, ""), f.id.split("/")[0] ?? ""];
+    return variants.some((v) => declaredNames.has(v));
+  };
   return failures.filter((f) => {
     if (f.file) return fileMatches(f.file);
-    if (declaredNames.has(f.id) || declaredNames.has(failingKey(f.id))) return true;
+    if (declaredMatch(f)) return true;
     return f.id.split(/[^A-Za-z0-9_$]+/).includes(stem);
   });
 }
 
+/**
+ * Output that says an assertion actually failed (the fallback proof when
+ * a runner prints no attributable identity). One signature for the run
+ * and the baseline alike — XCTest (`XCTAssertEqual failed`) and Swift
+ * Testing (`Expectation failed`, `recorded an issue`) spell it their own
+ * ways, and a signature missing a runner made its baseline read clean.
+ */
+const ASSERT_SIGNATURE = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed|XCTAssert\w* failed|Expectation failed|recorded an issue/i;
+
 export type FailBeforeReason =
   | "proved"
+  | "missing-surface"
   | "timeout"
   | "aborted"
   | "baseline-interrupted"
@@ -904,8 +1130,15 @@ export function onlyRemovals(base: string, current: string): boolean {
  * carry a failing test identity attributable to this file whose name this
  * file did not already declare at the base — a delta against the file's own
  * base, so a suite already red at baseline cannot lend its failures to a
- * vacuous test (which produces no identity at all), and a compile/load
- * death (no executed test) proves nothing. A file edited by removals only
+ * vacuous test (which produces no identity at all). A compile/load death
+ * (no executed test) proves nothing either — with one attribution: when
+ * the death is missing surface this change itself provides (a file,
+ * export or symbol today's changed sources declare, `missingSurface`),
+ * the death is sensitivity to the change's new API, the only proof a
+ * new-entry-point behaviour can offer on the base code; a death on
+ * surface the change never provides proves nothing. Either way the
+ * baseline must not itself be compile/load-dead, or the base suite —
+ * not this test — is the broken thing. A file edited by removals only
  * (a case moved to a sibling file, which proves there) needs no new name.
  * The sole fallback: a clean baseline plus a hard assertion signature and
  * no parsed identities at all (a plain-script runner Contract has no line
@@ -925,12 +1158,23 @@ export function failBeforeVerdict(args: {
   baselineFailures?: readonly FailingTest[];
   addedFiles: readonly string[];
   changedFiles: readonly string[];
-}): { proved: boolean; reason: FailBeforeReason; loadFile?: string } {
+  /** Identifiers today's changed sources declare (the surface this change provides), for missing-surface attribution. */
+  providedNames?: ReadonlySet<string>;
+}): { proved: boolean; reason: FailBeforeReason; loadFile?: string; surfaceName?: string } {
   const { run, baseline } = args;
   if (run.timedOut) return { proved: false, reason: "timeout" };
   if (run.aborted) return { proved: false, reason: "aborted" };
   if (baseline.timedOut || baseline.aborted) return { proved: false, reason: "baseline-interrupted" };
   if (run.exitCode === 0) return { proved: false, reason: "passes-on-base" };
+  // Missing-surface attribution (see the rule above): the base run died
+  // on surface this change provides, and the baseline itself was not
+  // compile/load-dead — sensitivity to the new API is the proof.
+  const baselineDead =
+    compileFailure(baseline.output) || loadFailureFile(baseline.output, args.addedFiles, args.changedFiles) !== undefined;
+  const surface = missingSurface(run.output, args.addedFiles, args.changedFiles, args.providedNames);
+  if (surface && !baselineDead) {
+    return { proved: true, reason: "missing-surface", loadFile: surface.file, surfaceName: surface.name };
+  }
   const loadFile =
     run.exitCode !== 0 ? loadFailureFile(run.output, args.addedFiles, args.changedFiles) : undefined;
   if (loadFile) return { proved: false, reason: "load", loadFile };
@@ -956,14 +1200,14 @@ export function failBeforeVerdict(args: {
   const baseNames = args.baseDeclaredNames ?? new Set<string>();
   const fresh = delta.some((f) => !baseNames.has(f.id) && !baseNames.has(failingKey(f.id)));
   const subset = args.onlyRemovals === true && delta.length > 0;
-  const assertionSignature = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed/i.test(run.output);
+  const assertionSignature = ASSERT_SIGNATURE.test(run.output);
   // A clean baseline need not exit 0: empty suites exit 5 under both
   // pytest and unittest ("NO TESTS RAN") — clean means no failing
   // identity and no assertion/compile signature in its output.
   const baselineClean =
     baseline.exitCode === 0 ||
     (baselineFailures.length === 0 &&
-      !/AssertionError|ERR_ASSERTION|panicked at|Assertion failed/i.test(baseline.output) &&
+      !ASSERT_SIGNATURE.test(baseline.output) &&
       !compileFailure(baseline.output));
   const fallback = baselineClean && failingTests(run.output).length === 0 && assertionSignature;
   return fresh || subset || fallback
@@ -1078,6 +1322,7 @@ const CONFIG_MANIFESTS = new Set([
   "settings.gradle.kts",
   "Cargo.toml",
   "pyproject.toml",
+  "Pipfile",
   "setup.cfg",
   "pytest.ini",
   "go.mod",
@@ -1122,6 +1367,10 @@ export function isConfigLike(rel: string): boolean {
     base.includes("config") ||
     /\.(toml|ini)$/.test(lower) ||
     lower === "conftest.py" ||
+    // requirements files pin the executed dependency bytes exactly like
+    // a lockfile does (the venv is linked into copies), so they belong
+    // in the proof key beside poetry.lock/uv.lock.
+    /^requirements.*\.txt$/.test(lower) ||
     lower.startsWith(".mocharc") ||
     lower === "mocha.opts" ||
     lower === "setup.py" ||
@@ -1181,7 +1430,17 @@ export function isHarnessLike(rel: string): boolean {
     /^fixtures?\./.test(base) ||
     /\.fixtures?\./.test(base) ||
     /(^|[-_.])test[-_]?util(s)?(\.|[-_]|$)/.test(base) ||
-    /^testing\./.test(base)
+    /^testing\./.test(base) ||
+    // The shapes the earlier list missed: a test-imported stub/proxy
+    // under a helper name is harness, never missing-surface credit —
+    // `src/test-helpers.mjs`, `testsupport.py`, `testing-library.owned`,
+    // `global-setup.ts`. A root-level `helpers.*` only (deeper ones are
+    // app code until a test-segment says otherwise).
+    /(^|[-_.])test[-_]?helpers?(\.|[-_]|$)/.test(base) ||
+    /^testsupport\./.test(base) ||
+    /(^|[-_.])testing[-_]?library(\.|[-_]|$)/.test(base) ||
+    /^global[-_]?setup\./.test(base) ||
+    (segments.length === 1 && /^helpers?\./.test(base))
   );
 }
 
@@ -1197,6 +1456,33 @@ export function stackOwnsTest(kind: string, rel: string): boolean {
   // stacks' files (tests/test_calc.py is a "test path" to everyone).
   if (kind === "node" || kind === "override") return /\.(?:[cm]?js|tsx?|mts|cts|jsx)$/i.test(rel);
   return false;
+}
+
+/**
+ * The stack that proves a test file: ownership by path, not kind alone.
+ * A subpackage/module stack's label is its directory; the longest label
+ * prefixing the file wins, so a second Go module's (or Node
+ * subpackage's) test is proved by its own stack — never by the first
+ * stack whose kind merely matches its extension. Falls back to the
+ * first kind-match, then the first stack with a test command.
+ */
+export function owningStackIndex(stacks: readonly DetectedStack[], rel: string): number {
+  let best = -1;
+  let bestLen = -1;
+  let firstKind = -1;
+  for (let i = 0; i < stacks.length; i++) {
+    const s = stacks[i];
+    if (!s.commands.test || !stackOwnsTest(s.kind, rel)) continue;
+    if (firstKind < 0) firstKind = i;
+    const prefix = s.label !== s.kind ? s.label : "";
+    if (prefix && (rel === prefix || rel.startsWith(`${prefix}/`)) && prefix.length > bestLen) {
+      best = i;
+      bestLen = prefix.length;
+    }
+  }
+  if (best >= 0) return best;
+  if (firstKind >= 0) return firstKind;
+  return stacks.findIndex((s) => s.commands.test);
 }
 
 interface StateFile {
@@ -1312,9 +1598,17 @@ async function runGateInner(
   const repos = resolveRepos(cwd, siblings);
   const baseFor = (rel: string): string | null => state.baseShas?.[rel] ?? (rel === "." ? (state.baseSha ?? null) : null);
   const timeoutSec = config.gateTimeoutSec > 0 ? config.gateTimeoutSec : undefined;
+  // A timeout is a fact about the run, narrated as one: without the note
+  // a killed suite reads as a plain failure and the knob that governs it
+  // (gateTimeoutSec) is undiscoverable from the verdict.
+  const timedOutNote = (timedOut?: boolean): string =>
+    timedOut ? `\n(timed out after ${timeoutSec ?? "?"}s — raise gateTimeoutSec in .pi/contract/config.json if this command legitimately takes longer)` : "";
   const signal = options.signal;
   const progress = options.onProgress;
-  const previous = options.ephemeral ? undefined : readGate(cwd, name);
+  // Ephemeral runs read the proof cache too (reading writes nothing —
+  // the ephemeral promise is no verdict persisted, kept at the end);
+  // discarding it re-paid full base proofs on every planning check.
+  const previous = readGate(cwd, name);
   const proofKeys: Record<string, string> = { ...(previous?.failBeforeProofKeys ?? {}) };
 
   const checks: CheckOutcome[] = [];
@@ -1334,9 +1628,11 @@ async function runGateInner(
     failures.push("contract file is missing or unreadable; there is no spec to prove this build against");
   }
   let totalTestCases = 0;
-  // Execution evidence: at least one repo's test command actually ran (and
-  // passed). Static case counts alone prove nothing about the tree judged.
-  let anyTestsExecuted = false;
+  // Execution evidence: at least one repo's test command actually ran —
+  // pass OR fail (a failed suite ran; reporting it as never-executed
+  // double-reports one cause and misdirects the builder to detection).
+  // Static case counts alone prove nothing about the tree judged.
+  let anyTestsRan = false;
 
   // Measure every copy before anything runs: a refused copy settles here, so
   // format never mutates a tree whose copy is refused (and the listing below
@@ -1401,8 +1697,9 @@ async function runGateInner(
           env: gateCommandEnv(),
         });
         const ok = r.exitCode === 0;
-        checks.push({ check: "format", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: ok ? "passed" : "failed", command: cmd, ...(ok ? {} : { detail: tail(r.output) }) });
-        if (!ok) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${tail(r.output)}`);
+        const detail = tail(r.output) + timedOutNote(r.timedOut);
+        checks.push({ check: "format", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: ok ? "passed" : "failed", command: cmd, ...(ok ? {} : { detail }) });
+        if (!ok) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
       }
       // The copy must judge the formatted tree: re-list and re-measure after
       // format (a formatter can create files and can blow the cap that the
@@ -1559,26 +1856,33 @@ async function runGateInner(
         continue;
       }
       await initSnapshotRepo(copyRoot, signal);
+      // Facts, derived once: ok (skip logic), ran (evidenced or not),
+      // timedOut (narrated, with the knob). Conflating them made a
+      // ran-and-failed suite also claim it never executed.
       const runInCopy = async (check: CheckOutcome["check"], stackLabel: string, command: string | undefined) => {
         const stackBit = stacks.length > 1 ? { stack: stackLabel } : {};
         if (!command) {
           checks.push({ check, repo: repo.rel, ...stackBit, status: "not configured" });
-          return true;
+          return { ok: true, ran: false, timedOut: false };
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
         const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
         const ok = r.exitCode === 0;
-        checks.push({ check, repo: repo.rel, ...stackBit, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail: tail(r.output) }) });
-        if (!ok) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${tail(r.output)}`);
-        return ok;
+        const detail = tail(r.output) + timedOutNote(r.timedOut);
+        checks.push({ check, repo: repo.rel, ...stackBit, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail }) });
+        if (!ok) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
+        return { ok, ran: true, timedOut: r.timedOut ?? false };
       };
       // Every detected stack builds/tests/lints on its own account; a repo
       // with no detected stack at all keeps the single not-configured pass.
       const effectiveStacks = stacks.length > 0 ? stacks : [{ kind: "none", label: "", commands: {} as StackCommands }];
       for (const stack of effectiveStacks) {
-        const builtOk = await runInCopy("build", stack.label, stack.commands.build);
-        if (builtOk) {
-          if (stack.commands.test && (await runInCopy("tests", stack.label, stack.commands.test))) anyTestsExecuted = true;
+        const built = await runInCopy("build", stack.label, stack.commands.build);
+        if (built.ok) {
+          if (stack.commands.test) {
+            const tested = await runInCopy("tests", stack.label, stack.commands.test);
+            if (tested.ran) anyTestsRan = true;
+          }
           await runInCopy("lint", stack.label, stack.commands.lint);
         } else {
           checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
@@ -1644,15 +1948,18 @@ async function runGateInner(
       // per file: base + build/test commands + this file's and every
       // harness file's contents today.
       const harnessRels = changed.filter((rel) => isHarnessLike(rel) && !toProve.includes(rel)).sort();
-      const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel));
+      // Missing-surface credit excludes harness files: today's harness is
+      // overlaid on the base below, so a base run dying on a missing
+      // *remaining* file dies on real provided surface — crediting the
+      // harness file itself let a stubbing helper prove by load death.
+      const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel) && !isHarnessLike(rel));
       if (toProve.length === 0) {
         const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
         checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
       } else {
       const groups = new Map<number, { stack?: DetectedStack; files: string[] }>();
       for (const rel of toProve) {
-        const owned = stacks.findIndex((s) => s.commands.test && stackOwnsTest(s.kind, rel));
-        const owner = owned >= 0 ? owned : stacks.findIndex((s) => s.commands.test);
+        const owner = owningStackIndex(stacks, rel);
         const group = groups.get(owner) ?? { stack: owner >= 0 ? stacks[owner] : undefined, files: [] as string[] };
         group.files.push(rel);
         groups.set(owner, group);
@@ -1662,7 +1969,7 @@ async function runGateInner(
           const detail = !stack?.commands.test ? "no test command configured" : "no base revision recorded";
           checks.push({ check: "fail-before", repo: repo.rel, ...(stacks.length > 1 && stack ? { stack: stack.label } : {}), status: "skipped", detail });
           // A contract with behaviours is not proved by a proof that never ran.
-          if ((behaviourCount ?? 0) > 0) failures.push(`${label(repo.rel)}unproven: fail-before proof did not run (${detail})`);
+          if ((behaviourCount ?? 0) > 0) failures.push(`${label(repo.rel)}unproven: fail-before proof did not run (${detail}${baseSha ? "" : "; re-freeze the contract so its bases are recorded, then build again"})`);
           continue;
         }
         const testCommand = stack.commands.test;
@@ -1742,15 +2049,11 @@ async function runGateInner(
                   fs.rmSync(target, { force: true });
                   continue;
                 }
-                const content = readTextFile(repo.root, rel);
+                // Always by bytes: a text round-trip corrupts binary
+                // fixtures (U+FFFD replacements) into false proofs, and
+                // text harness copies identically by bytes anyway.
                 fs.mkdirSync(path.dirname(target), { recursive: true });
-                if (content !== undefined) {
-                  fs.writeFileSync(target, content);
-                } else {
-                  // Oversize (a lockfile): overlay by bytes — the base run
-                  // must execute today's dependencies, not the base's.
-                  fs.copyFileSync(path.join(repo.root, rel), target);
-                }
+                fs.copyFileSync(path.join(repo.root, rel), target);
               }
               linkInstalls(repo.root, baseRoot, new Map([[repo.root, baseRoot]]));
               await initSnapshotRepo(baseRoot, signal);
@@ -1758,6 +2061,23 @@ async function runGateInner(
               // themselves overlaid as proved tests): a base run that dies
               // loading one of them never executed an assertion.
               const addedFiles = addedFilesAll;
+              // Today's provided surface: identifiers changed sources
+              // declare — every non-proved file, plus a proved file's
+              // non-test regions (a colocated Rust test dying on the
+              // function beside it is sensitivity to this change).
+              const providedNames = providedIdentifiers([
+                ...changed
+                  .filter((r) => !toProve.includes(r))
+                  .map((r) => readTextFile(repo.root, r))
+                  .filter((t): t is string => t !== undefined),
+                ...toProve
+                  .filter((r) => /\.rs$/i.test(r))
+                  .map((r) => {
+                    const t = readTextFile(repo.root, r);
+                    return t === undefined ? undefined : stripRustTestRegions(t);
+                  })
+                  .filter((t): t is string => t !== undefined),
+              ]);
               const runBuild = async (): Promise<{ ok: boolean; output: string }> => {
                 if (!buildCommand) return { ok: true, output: "" };
                 const r = await runShell(sandboxCommand(buildCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env: baseEnv });
@@ -1769,12 +2089,17 @@ async function runGateInner(
                 for (const rel of uncached) {
                   results.set(rel, {
                     proved: false,
-                    detail: `the base tree does not build (${buildCommand}), so no fail-before run on it can prove anything: ${tail(built.output, 400)}`,
+                    // The builder cannot act on this (the base is a frozen
+                    // extract): name the human recovery in the failure
+                    // itself, or the build stalls against an immovable base.
+                    detail: `the base tree does not build (${buildCommand}), so no fail-before run on it can prove anything: ${tail(built.output, 400)} — the base is frozen at freeze time and cannot be rebased from here; to unblock, /c:abandon this contract, land the base fix, then re-plan and re-freeze over a tree that builds`,
                   });
                 }
               } else {
                 const baseline = await runSuite();
                 const baselineFailures = failingTests(baseline.output);
+                const baselineDead =
+                  compileFailure(baseline.output) || loadFailureFile(baseline.output, addedFiles, changed) !== undefined;
                 for (const rel of uncached) {
                   const shown = shownRepoPath(repo.rel, rel);
                   progress?.(`gate: fail-before proof for ${shown} on the base code…`);
@@ -1801,10 +2126,20 @@ async function runGateInner(
                     // Rebuild so build→test pipelines judge the overlaid test.
                     const rebuilt = await runBuild();
                     if (!rebuilt.ok) {
-                      outcome = {
-                        proved: false,
-                        detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
-                      };
+                      // A build that compiles tests (dotnet) dies on the
+                      // new API exactly as a test run would: the same
+                      // missing-surface attribution applies here.
+                      const surface = missingSurface(rebuilt.output, addedFiles, changed, providedNames);
+                      outcome =
+                        surface && !baselineDead
+                          ? {
+                              proved: true,
+                              detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
+                            }
+                          : {
+                              proved: false,
+                              detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
+                            };
                     } else {
                       const r = await runSuite();
                       // The proof rule lives in failBeforeVerdict: an
@@ -1821,9 +2156,15 @@ async function runGateInner(
                         baselineFailures,
                         addedFiles,
                         changedFiles: changed,
+                        providedNames,
                       });
                       outcome = verdict.proved
-                        ? { proved: true }
+                        ? verdict.reason === "missing-surface"
+                          ? {
+                              proved: true,
+                              detail: `${shown}: proved by missing surface — the base run dies on ${verdict.loadFile ? shownRepoPath(repo.rel, verdict.loadFile) : `\`${verdict.surfaceName}\``}, which this change provides`,
+                            }
+                          : { proved: true }
                         : {
                             proved: false,
                             detail:
@@ -1834,9 +2175,9 @@ async function runGateInner(
                                   : verdict.reason === "baseline-interrupted"
                                     ? `${shown}: the baseline run without this test was ${baseline.timedOut ? "timed out" : "aborted"}, so no failure can be attributed to this test by delta`
                                     : verdict.reason === "load" && verdict.loadFile
-                                      ? `${shown}: the fail-before run could not load the new tests: they import ${shownRepoPath(repo.rel, verdict.loadFile)}, which the base code does not have in that form — a load failure proves nothing about the behaviour. If the behaviour is a new entry point (a new export or file), fail-before is unprovable by construction: a human tiers this knowingly at commit. Otherwise test through an entry point that existed before the change.`
+                                      ? `${shown}: the fail-before run could not load the new tests: they need ${shownRepoPath(repo.rel, verdict.loadFile)}, which this change does not provide (and the baseline is itself dead, so nothing can be attributed) — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
                                       : verdict.reason === "compile"
-                                        ? `${shown}: the fail-before run died compiling or loading the tests on the base code, before any assertion ran — a compile failure proves nothing about the behaviour. If the behaviour is a new entry point, fail-before is unprovable by construction (a human tiers this at commit); otherwise test through an entry point that existed before the change.`
+                                        ? `${shown}: the fail-before run died compiling or loading the tests on the base code, before any assertion ran, on surface this change does not provide — a compile failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
                                         : verdict.reason === "passes-on-base"
                                           ? `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`
                                           : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
@@ -1887,7 +2228,7 @@ async function runGateInner(
   // Fail-closed on missing execution evidence: a contract with behaviours
   // is not proved by a suite that never ran (undetected stack, a workspace
   // command that matched no package, tests disabled by config).
-  if (behaviours > 0 && !anyTestsExecuted) {
+  if (behaviours > 0 && !anyTestsRan) {
     failures.push("unproven: no test command executed in any repository — Contract could not prove the behaviours without running tests (configure commands.test, or fix stack detection for this project)");
   }
   if (behaviours > 0 && totalTestCases < behaviours) {

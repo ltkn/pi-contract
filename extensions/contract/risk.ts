@@ -27,10 +27,19 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hasProtectedSegment, landingPath, realPathOrSelf } from "./git.ts";
-import { tempRoots } from "./sandbox.ts";
+import { inSiblingCheckout, tempRoots } from "./sandbox.ts";
 
 export interface Risk {
   reason: string;
+  /**
+   * Every distinct reason across the command's segments, in order
+   * (a compound command aggregates; a single-risk command carries just
+   * its own). Consumers that need per-class judgement — ct_try's
+   * self-sandboxing pass above all — read this, never the joined
+   * headline: judging only the first segment let later segments
+   * (a push, a sudo) ride through unnamed behind a benign first risk.
+   */
+  reasons?: string[];
   /**
    * The OS sandbox cannot contain this command's legitimate work (it must
    * write a repository's `.git`, install system-wide, elevate, or runs a
@@ -686,7 +695,13 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
  */
 function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): string | undefined {
   const { verb, args } = peeled;
-  if (verb === "printenv") return "would print the environment (which may include credentials)";
+  // `printenv` with only named, ordinary variables prints exactly those
+  // (`printenv PATH` is routine toolchain debugging, like reading
+  // process.env.NODE_ENV); bare or flag forms dump everything.
+  if (verb === "printenv") {
+    const namedOnly = args.length > 0 && args.every((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a) && !isCredentialVar(a));
+    if (!namedOnly) return "would print the environment (which may include credentials)";
+  }
   if (verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
     return "would print the environment (which may include credentials)";
   }
@@ -697,8 +712,21 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
   if (verb === "compgen" && args.some((w) => /^-[a-z]+$/.test(w) && (w.includes("e") || w.includes("v")))) {
     return "would list shell variable names";
   }
-  if (verb === "ps" && args.some((w) => /^-?[a-z]+$/.test(w) && w.replace("-", "").includes("e"))) {
-    return "would print process environments (which may include credentials)";
+  // The env letter is platform-shaped: procps `ps` prints environments
+  // for a lowercase `e` in a cluster (`ps auxe`), BSD/macOS `ps` wants
+  // uppercase `-E` in a dashed cluster — there dashed `-e` means "all
+  // processes" (`ps -ef`, flagging it trains reflex approval of the
+  // real leak `ps -Eww`), but a bare BSD-style cluster keeps the
+  // lowercase spelling (`ps auxe` dumps environments on macOS too,
+  // verified against /bin/ps).
+  if (verb === "ps") {
+    const envCluster = (w: string): boolean => {
+      if (process.platform === "darwin") {
+        return w.startsWith("-") ? /^-?[A-Za-z]+$/.test(w) && w.includes("E") : /^[a-z]+$/.test(w) && w.includes("e");
+      }
+      return /^-?[a-z]+$/.test(w) && w.replace("-", "").includes("e");
+    };
+    if (args.some(envCluster)) return "would print process environments (which may include credentials)";
   }
   if (seg.raw.includes("${!")) return "would expand variable names indirectly";
   for (const w of [...seg.words, ...seg.redirects.map((r) => r.target ?? "")]) {
@@ -789,19 +817,33 @@ function remoteReason(peeled: Peeled): string | undefined {
  * roots by design — those are sandbox-incompatible; userland installs run
  * sandboxed against the granted tool caches (sandbox.ts cacheRoots).
  */
-function installRisk(peeled: Peeled): Risk | undefined {
+function installRisk(peeled: Peeled, sandboxed: boolean): Risk | undefined {
   const { verb, args } = peeled;
   const words = subcommandWords(args);
   const first = words[0] ?? "";
   const second = words[1] ?? "";
   const userland = (): Risk => ({ reason: `installs software (${verb})` });
-  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci", "dlx", "exec"].includes(first)) return userland();
-  if (verb === "npx" || verb === "bunx" || verb === "uvx") return userland();
+  // Sandbox-first: under the OS sandbox an exec-family fetch (`npx tsc`,
+  // `pnpm exec eslint`, `uvx …`) writes only to the granted (in ct_try,
+  // private) caches — the sandbox is the boundary for what it can write,
+  // so it is not an install to ask about. Judged only in the unsandboxed
+  // degraded mode, where nothing contains it. Real installs (`npm install`
+  // persisting into the tree's manifest/deps) stay judged either way.
+  const execFamily = verb === "npx" || verb === "bunx" || verb === "uvx" || ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && (first === "dlx" || first === "exec"));
+  if (execFamily) return sandboxed ? undefined : userland();
+  // Global/payload installs write their binaries outside the tree and
+  // outside every granted cache root (~/.cargo/bin, ~/go/bin): like the
+  // system installers below they are sandbox-incompatible — approved,
+  // they run unwrapped and named, never approved-then-EPERM.
+  const payload = (): Risk => ({ reason: `installs software (${verb})`, sandboxIncompatible: true });
+  const globalFlag = args.includes("-g") || args.includes("--global");
+  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci"].includes(first)) return globalFlag ? payload() : userland();
   if ((verb === "pip" || verb === "pip3") && first === "install") return userland();
   if (verb === "uv" && ((first === "pip" && second === "install") || first === "add")) return userland();
   if (verb === "poetry" && (first === "add" || first === "install")) return userland();
-  if (verb === "cargo" && (first === "add" || first === "install")) return userland();
-  if (verb === "go" && first === "install") return userland();
+  if (verb === "cargo" && first === "add") return userland();
+  if (verb === "cargo" && first === "install") return payload();
+  if (verb === "go" && first === "install") return payload();
   if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") {
     return { reason: `installs software (${verb})`, sandboxIncompatible: true };
   }
@@ -936,6 +978,9 @@ function writeVerdict(target: string, cwd: string, roots: readonly string[]): Wr
     if (tempRootSet.has(real)) continue;
     if (under(real)) return hasProtectedSegment(path.relative(real, absolute)) ? "protected" : "ok";
   }
+  // A sibling checkout beside the project under a temp root is not
+  // scratch space, temp grant or no: only declared roots are writable.
+  if (inSiblingCheckout(absolute, cwd, roots)) return "outside";
   if (roots.some((root) => tempRootSet.has(realPathOrSelf(root)) && under(realPathOrSelf(root)))) return "ok";
   return under(fsRealTmp()) ? "ok" : "outside";
 }
@@ -1052,7 +1097,7 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   if (leak) return { reason: leak };
   const remote = remoteReason(peeled);
   if (remote) return { reason: remote };
-  const install = installRisk(peeled);
+  const install = installRisk(peeled, ctx.sandboxed);
   if (install) return install;
   // SwiftPM sandboxes its own manifest compilation; nested sandbox-exec
   // always fails, so swift builds cannot run inside Contract's sandbox.
@@ -1064,6 +1109,28 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
     if (seg.heredoc || stdinRedirect) return { reason: "reads its script from stdin, which cannot be judged from the text" };
     if (seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
       return { reason: "pipes a downloaded script into a shell" };
+    }
+    // `bash -c '<payload>'` is a whole second command line in one word:
+    // judge it with the same judge (recursion, not new spellings), or
+    // every non-write class — sudo, push, env printing, `curl | sh` —
+    // sails through a wrapper word. The payload is the word after a
+    // `-c`-carrying flag cluster (`-c`, `-lc`, `-cl`), or attached to it.
+    let payload: string | undefined;
+    for (let i = 0; i < peeled.args.length; i++) {
+      const a = peeled.args[i];
+      if (/^-[a-z]*c$/.test(a)) {
+        payload = peeled.args[i + 1];
+        break;
+      }
+      const attached = /^-([a-z]*c)(.+)$/.exec(a);
+      if (attached && !/^-[a-z]*$/.test(attached[2])) {
+        payload = attached[2];
+        break;
+      }
+    }
+    if (payload) {
+      const inner = judgeList(parseSegments(payload), { dirKnown: true, env: new Map(state.env) }, ctx);
+      if (inner) return inner;
     }
   }
   if (peeled.verb === "eval" && seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
@@ -1098,26 +1165,50 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   return undefined;
 }
 
-function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk | undefined {
+/**
+ * Every segment's risk, in order. Judging stops at no segment: the
+ * first risk used to be the only one ever reached, so a benign first
+ * segment (git add, swift build) hid a push, a sudo or an env dump
+ * behind it — through the dialog headline, the kind memory, the
+ * sandbox-unwrap decision and ct_try's refusal alike.
+ */
+function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk[] {
+  const risks: Risk[] = [];
   let prevVerb = "";
   let prevPipe = false;
   for (const seg of segments) {
     const peeled = peelVerb(seg.words);
     // Pipe into a shell: the previous segment's output is this one's stdin.
     if (prevPipe && (prevVerb === "curl" || prevVerb === "wget") && SHELL_VERBS.has(peeled.verb)) {
-      return { reason: "pipes a downloaded script into a shell" };
+      risks.push({ reason: "pipes a downloaded script into a shell" });
     }
     const risk = judgeSegment(seg, peeled, state, ctx);
-    if (risk) return risk;
+    if (risk) risks.push(risk);
     if (peeled.chdir || ["cd", "pushd", "popd"].includes(peeled.verb)) state.dirKnown = false;
     for (const sub of seg.subs) {
-      const found = judgeList(sub, { dirKnown: true, env: new Map(state.env) }, ctx);
-      if (found) return found;
+      risks.push(...collectRisks(sub, { dirKnown: true, env: new Map(state.env) }, ctx));
     }
     prevVerb = peeled.verb;
     prevPipe = seg.pipeToNext;
   }
-  return undefined;
+  return risks;
+}
+
+/**
+ * The one verdict for a whole command line: every distinct reason
+ * named (segment order), sandbox-incompatible when any segment cannot
+ * run inside the sandbox. A single-risk command reads exactly as it
+ * did before aggregation existed.
+ */
+function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk | undefined {
+  const all = collectRisks(segments, state, ctx);
+  if (all.length === 0) return undefined;
+  const reasons = [...new Set(all.map((r) => r.reason))];
+  return {
+    reason: reasons.join("; "),
+    reasons,
+    ...(all.some((r) => r.sandboxIncompatible) ? { sandboxIncompatible: true } : {}),
+  };
 }
 
 export function commandRisk(command: string, options: RiskOptions): Risk | undefined {

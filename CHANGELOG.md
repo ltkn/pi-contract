@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+- Fresh-iteration P0/P1 pass, by family (iteration 5 — fresh-eyes audit of iteration 4):
+  - Compound softness is a conjunction: the shell dialog receives every judged segment's reason and offers "Always this kind" only when *all* are soft — a hard tail (`sudo`, a push) behind a soft head (`git add`) is a hard command again, never kind-approvable. (Iteration 4 aggregated the risks but left the dialog deciding softness by the first segment's headline.)
+  - Missing-surface spellings cover the canonical new-API forms: Go package-qualified `undefined: calc.Mul` (candidates normalize across `.` as well as `::`), TS2305 `has no exported member`, C# CS0117/CS1061 `does not contain a definition for`, and Go's `no required module provides package …` crediting the added file in that package directory.
+  - Runner samples are real conventions, not invented shapes: Swift Testing parses its actual output (`✘ Test adds() recorded an issue`, unquoted with `()` — captured from `swift test`); xUnit declared names come from bracket attributes (`[Fact]`/`[Theory]`), so attribution no longer falls back to filename stems; Swift counting requires the zero-argument XCTest signature (helpers are not cases) and scopes `XCTSkip` to its own function body.
+  - The nested-venv fallback can reach `.venv`: the interpreter walk descends into venv-named directories despite their leading dot (iteration 4's walk skipped dot-dirs before recursing into the very dirs it searched).
+  - macOS `ps auxe` is judged an environment dump: BSD bare clusters keep the lowercase `e` spelling (dashed `-ef` stays exempt as "all processes", dashed `-E` stays flagged).
+
+- Fresh-iteration P0/P1 pass, by family (iteration 4 — derivation seams, not variants):
+  - Compound commands judge every segment: `judgeList` collects all risks and aggregates them (joined reason, `reasons[]`, sandbox-incompatible when any segment is), so `git add . && git push` names both, kind-memory keys on the whole combination, and ct_try unwraps only when *every* risk is the self-sandboxing toolchain (`swift build; sudo true` stays refused). Exact-command dialog decisions outrank kind approvals — a refused command can no longer be resurrected by a later "Always this kind".
+  - An approved install can complete on macOS: pnpm's native store (`~/Library/pnpm/store`) joins the sandbox cache grants (verified against `pnpm store path`; ct_try redirects the store via `XDG_DATA_HOME`, plus Yarn/Bun cache envs), and payload installs (`cargo install`, `go install`, `-g`) are sandbox-incompatible like system installers instead of approved into an EPERM.
+  - Runner grammars cover every detected stack, row-granular: Swift counts XCTest (`func test…`, `XCTAssert*`) and parses XCTest/Swift Testing failures (the stack was detected but could never pass); Go subcase, Maven parameterized-row and xUnit theory growth prove by row identity (attribution by declared parent, freshness by full identity). A profile-completeness test pins one counting+parsing sample per runner detection can select.
+  - One traveling/provided derivation: test-support shapes (`test-helpers`, `testsupport`, `testing-library`, `global-setup`, root `helpers.*`) travel to the base as harness and earn no missing-surface credit; `requirements*.txt`/`Pipfile` join the proof key as dependency manifests; the base overlay copies bytes (binary fixtures no longer corrupt into false proofs); provided surface includes a proved file's non-test regions (colocated Rust tests credit the function beside them).
+  - Gate facts derive once: a suite that ran and failed is no longer also reported as never executed, timeouts are named as timeouts with the `gateTimeoutSec` knob, a non-building frozen base names the human recovery (abandon, land the fix, re-freeze), and ephemeral checks reuse on-disk fail-before proofs instead of re-paying them.
+  - Stack detection and execution share one inventory for Python: the interpreter comes from the evidenced tree (nearest venv at/above the pytest evidence, else the shallowest nested venv), not root-only against tree-wide evidence.
+  - Intent derives at read time: a planning session over a frozen spec that is paused/building/done is new-topic work even when the entry-moment flag was never set (lifecycle moved in another session) — `/c:build` closes first instead of silently resuming. The planner compaction watchdog clears on `onError` too (one failed compaction no longer disables it for the session), and a Contract-spawned fresh builder is no longer greeted with the stray-fork notice (session_start precedes the claim).
+  - Builder confinement treats sibling checkouts under a temp workspace as repositories, not scratch: one derivation (`siblingCheckoutRoots`) behind the file-tool guard, the shell judge, and sandbox deny roots.
+
+- Fresh-iteration P0/P1 pass, by family:
+  - Fail-before deaths are attributed by *what* is missing: a load/compile
+    death on surface this change provides (added file/export, or a symbol
+    today's changed sources declare — `missingSurface`/`providedIdentifiers`,
+    same rule on the rebuild-after-overlay path) proves, named
+    "proved by missing surface"; surface the change never provides stays
+    unproved, and a compile/load-dead baseline lends nothing. "Add X + test"
+    contracts now pass the gate cleanly instead of pausing to commit-anyway.
+  - Stack detection and execution share one inventory: `PYTHON_VENV_DIRS`
+    (`.venv`/`venv`/`env`) drives both interpreter selection and per-entry
+    copy mirroring; a Poetry-cache interpreter is evidence only, never a
+    gate command. pytest evidence is the bounded tree walk (any
+    `conftest.py`), Django gets `manage.py test`, `app/tests.py` is a test
+    path, nested `go.mod` modules are discovered without `go.work`,
+    `pnpm-workspace.yaml` globs declare workspaces, and the Yarn Berry
+    dialect comes from the lockfile header. Fail-before ownership is by
+    longest path prefix (`owningStackIndex`).
+  - Runner grammars cover the runners detection selects: unittest
+    `FAIL:`/`ERROR:` identities and parameterized Surefire rows parse;
+    Python decorator spans are bracket-balanced (formatter-wrapped
+    `parametrize` rows and wrapped skips count correctly).
+  - One intent derivation (`sessionIntent` in plan.ts) feeds the
+    `/c:build` router, footer/`/c:status`, and builder resume texts: a
+    displaced new-topic planner is never urged to resume, a paused
+    builder's tab is prescribed `/c:build --here`, red-after-PASS no longer
+    says "call ct_done again", and `/c:check` re-proves identity after its
+    confirmation dialog before gating.
+  - `/c:commit` closes a contract only when the commit is complete: files
+    removed in the editor stay tracked, and a rerun offers the remainder.
+  - Sandbox-first shell policy, one rule: sandboxed exec-family fetches
+    (`npx`, `pnpm exec`, `uvx`) are not installs to ask about (judged only
+    unsandboxed); `bash -c` payloads recurse into the same judge (sudo,
+    push, env printing inside a payload are judged); `ct_try` runs
+    self-sandboxing toolchains (Swift) unwrapped in the scratch while all
+    other risk classes stay refused. Plan/build shells get the same
+    default bash timeout `ct_try` already had.
+  - `ct_try` cache setup mkdirs only absolute path-valued dirs — the
+    `MAVEN_OPTS=-D…` property string no longer plants a junk tree in the
+    real project root. Hygiene's assignment-secret pattern no longer
+    hard-fails dummy credentials in test files (format-shaped patterns
+    still judge everywhere).
+
 - Fresh-iteration P0/P1 pass, by family:
   - Fail-before proof is scoped to the file it proves: proved files are
     excluded from the harness overlay (each is overlaid alone over a base

@@ -18,6 +18,15 @@ export interface ShellResult {
   aborted?: boolean;
 }
 
+/**
+ * The directory names that are a project's Python environment, wherever
+ * they sit at a repo root. The one inventory: stack detection picks an
+ * interpreter from exactly these, and copy mirroring (`linkInstalls`)
+ * mirrors exactly these per entry — detection must never name an
+ * interpreter the copy does not carry.
+ */
+export const PYTHON_VENV_DIRS = [".venv", "venv", "env"] as const;
+
 /** Output cap for one command's captured text; the tail is kept, the middle cut. */
 const OUTPUT_CAP = 200_000;
 
@@ -624,7 +633,7 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       if (!entry.isDirectory()) continue;
       // Python environments are linked whole below, exactly like installs;
       // descending into one looking for node_modules is wasted work.
-      if (entry.name === ".venv" || entry.name === "venv") continue;
+      if ((PYTHON_VENV_DIRS as readonly string[]).includes(entry.name)) continue;
       const from = path.join(dir, entry.name);
       if (entry.name === "node_modules") {
         const to = path.join(dest, path.relative(src, from));
@@ -651,7 +660,7 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
   // per-entry links plus a real `pyvenv.cfg` keeps prefix resolution in
   // the copy (verified against CPython's getpath); site-packages mirrors
   // per entry so `.pth`/PEP 660 finders can be repointed at the copy.
-  for (const name of [".venv", "venv"]) {
+  for (const name of PYTHON_VENV_DIRS) {
     const from = path.join(src, name);
     const to = path.join(dest, name);
     try {

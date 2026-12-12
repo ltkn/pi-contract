@@ -23,44 +23,23 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { registerBuild, forgetBuildSession } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { readConfig } from "./config.ts";
-import { forgetPlanningSession, isPlanningNewTopic, isPlanningSession, registerPlan, sessionKey } from "./plan.ts";
+import { forgetPlanningSession, registerPlan, sessionIntent, type SessionIntent } from "./plan.ts";
 import { computeTreeHash, readGate } from "./gate.ts";
 import { registerTry } from "./research.ts";
 import { workingSandbox } from "./sandbox.ts";
-import { readActive, readChange, readPlanningOwner } from "./state.ts";
+import { readActive, readChange } from "./state.ts";
 
 /**
  * The one next-step derivation: the footer line and `/c:status` both
- * read it, so they can never disagree about what to type next. `footer` is
- * the short token for the status line; `status` is the full sentence with a
- * concrete example for the command.
+ * read it, so they can never disagree about what to type next. It reads
+ * the same `SessionIntent` the /c:build router routes on (plan.ts) —
+ * guidance can never diverge from routing, owner or displaced alike.
+ * `footer` is the short token for the status line; `status` is the full
+ * sentence with a concrete example for the command.
  */
-export interface NextStepSession {
-  /** This session is in planning mode (and owns it). */
-  planning: boolean;
-  /** This session is the build's owning session. */
-  builder: boolean;
-  /** This planning conversation is new work over the active contract — /c:build routes close-first, so the footer must say so. */
-  planningNewTopic?: boolean;
-}
-
-export function roleOf(ctx: ExtensionContext, active: { builderSession?: string; name?: string } | undefined): NextStepSession {
-  const key = sessionKey(ctx);
-  // Ownership-aware: a displaced planner session is still in planning mode
-  // locally, but it is not the session that can freeze — the footer must
-  // not promise /c:build will freeze from here.
-  const owner = readPlanningOwner(ctx.cwd);
-  const planning = isPlanningSession(ctx) && (!owner || owner.session === key);
-  return {
-    planning,
-    builder: Boolean(active?.builderSession && active.builderSession === key),
-    planningNewTopic: planning && isPlanningNewTopic(ctx),
-  };
-}
-
-export function nextStepFor(active: { phase: string } | undefined, session: NextStepSession): { footer: string; status: string } {
+export function nextStepFor(active: { phase: string } | undefined, intent: SessionIntent): { footer: string; status: string } {
   if (!active) {
-    return session.planning
+    return intent.ownerPlanner
       ? {
           footer: "next: /c:build",
           status: "keep planning, then `/c:build` freezes the spec — e.g. `/c:build --here` builds in this session instead of a fresh one",
@@ -72,7 +51,7 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
   }
   switch (active.phase) {
     case "planning":
-      return session.planning
+      return intent.ownerPlanner
         ? {
             footer: "next: /c:build",
             status: "keep planning, then `/c:build` freezes the spec and starts the fresh build — e.g. `/c:build keep the public API`",
@@ -82,15 +61,16 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
             status: "the spec is frozen — `/c:build` starts the build from it, no planning needed in this conversation",
           };
     case "building":
-      // Same new-topic derivation the intent table uses: this conversation
-      // plans something else, so /c:build must not read as "resume".
-      if (session.planningNewTopic) {
+      // The router's own verdict: a new-topic conversation (owner or
+      // displaced) routes close-first, so the footer must say so instead
+      // of promising a builder-displacing `/c:build` ask.
+      if (intent.buildIntent === "close-first") {
         return {
           footer: "next: wait for builder, then commit/abandon",
           status: "this conversation is planning new work over a still-building contract — let the builder reach `ct_done`, then `/c:commit` lands it (or `/c:abandon` closes it); after that `/c:build` freezes this plan. To displace the builder instead: `/c:plan off`, then `/c:build`",
         };
       }
-      return session.builder
+      return intent.builder
         ? {
             footer: "next: gate at ct_done",
             status: "nothing to type — the builder works until `ct_done`, when the gate runs",
@@ -100,13 +80,18 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
             status: "a build is already running in another session — `/c:build` here asks before starting another builder; `ct_done` belongs to that session",
           };
     case "paused":
-      // Same intent the /c:build router sees: a new-topic plan over a paused
-      // contract closes it first — the footer must never urge the refused
-      // resume. A plain resume names --here for the owning/zombie tab too.
-      if (session.planningNewTopic) {
+      if (intent.buildIntent === "close-first") {
         return {
           footer: "next: /c:commit or /c:abandon",
           status: "this conversation is planning new work over a paused contract — `/c:commit` lands it (or `/c:abandon` closes it), then `/c:build` freezes this plan. To resume instead: `/c:plan off`, then `/c:build`",
+        };
+      }
+      // The paused builder's own tab: a bare /c:build there opens the
+      // own-tab dialog and discards the direction — prescribe --here.
+      if (intent.builder) {
+        return {
+          footer: "next: /c:build --here <direction>",
+          status: "`/c:build --here keep the public API` resumes the paused build in this session (bare `/c:build` from here would discard your direction; from another session it starts a fresh pass)",
         };
       }
       return {
@@ -126,9 +111,10 @@ function refreshStatus(ctx: ExtensionContext): void {
     const active = readActive(ctx.cwd);
     // One role derivation for both tokens: a displaced planner's footer must
     // not read "planning" while its next-step token says otherwise.
-    const where = active ? `${active.name} · ${active.phase}` : roleOf(ctx, active).planning ? "planning" : "idle";
+    const intent = sessionIntent(ctx, active);
+    const where = active ? `${active.name} · ${active.phase}` : intent.ownerPlanner ? "planning" : "idle";
     const sandboxBit = workingSandbox() === undefined ? " · no OS sandbox" : "";
-    ctx.ui.setStatus("contract", `contract · ${where}${sandboxBit} · ${nextStepFor(active, roleOf(ctx, active)).footer}`);
+    ctx.ui.setStatus("contract", `contract · ${where}${sandboxBit} · ${nextStepFor(active, intent).footer}`);
   } catch {
     /* a replaced session must never throw */
   }
@@ -185,7 +171,7 @@ export default function contract(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       refresh(ctx);
       const active = readActive(ctx.cwd);
-      const next = nextStepFor(active, roleOf(ctx, active));
+      const next = nextStepFor(active, sessionIntent(ctx, active));
       if (!active) {
         ctx.ui.notify(`Contract: no active contract. ${next.status}`, "info");
         return;

@@ -247,6 +247,24 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           return;
         }
       }
+      // Close is atomic with completeness: only a commit covering
+      // everything offered closes the contract (base refs + active
+      // pointer). An editor subset leaves the contract active — the
+      // removed files are still this contract's, and a rerun offers
+      // exactly the remainder (base-minus-uncommitted) instead of
+      // stranding them as the next freeze's pre-existing dirt.
+      if (dropped > 0) {
+        if (!stillOurs()) {
+          ctx.ui.notify(`Contract: committed ${chosenTotal} file(s): ${subject}. But "${identity.name}" is no longer the active contract — its successor was left untouched, and the ${dropped} removed file(s) are no longer tracked by it.`, "warning");
+          return;
+        }
+        onPhaseChange?.(ctx);
+        ctx.ui.notify(
+          `Contract: committed ${chosenTotal} file(s): ${subject}. The ${dropped} file(s) removed in the editor are not committed and still belong to "${identity.name}" — rerun /c:commit to commit the remainder, or /c:abandon to stop tracking them.`,
+          "info",
+        );
+        return;
+      }
       for (const repo of repos) await deleteBaseRefs(repo.root, [baseShas[repo.rel] ?? (repo.rel === "." ? active.baseSha : "")].filter(Boolean) as string[]);
       if (!stillOurs()) {
         ctx.ui.notify(`Contract: committed ${chosenTotal} file(s): ${subject}. But "${identity.name}" is no longer the active contract — its successor was left untouched.`, "warning");

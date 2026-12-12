@@ -61,13 +61,15 @@ programmatic gate decide "done" (`ct_done`).
   (`failBeforeVerdict`: an attributable failing identity whose name the file
   did not declare at base — deletion-only consolidation excepted — with
   output file attribution vetoing name-matching, compile/load deaths
-  unproved in every detected runner's spelling, and bare `error:` never a
+  unproved in every detected runner's spelling unless the death is
+  missing surface this change provides (`missingSurface` + today's
+  `providedIdentifiers` — then it proves, named as such, in the verdict
+  and in the rebuild-after-overlay path alike; a baseline itself
+  compile/load-dead lends nothing), and bare `error:` never a
   death signal: cargo's failure trailer is one);
   proofs cached per file
   by hash of base + build/test commands + test and harness contents in
-  `gate.json`; a base run that dies structurally — `loadFailureFile`:
-  missing added module, missing export, missing added fixture — is
-  unproved, never cached as proof). One gate at a
+  `gate.json`). One gate at a
   time (`gate.lock` claim). Every verdict carries `treeHash`, the hash of
   the changed files it judged — mode and link target included
   (`computeTreeHash` re-derives it; commit compares).
@@ -126,8 +128,13 @@ programmatic gate decide "done" (`ct_done`).
   a build passes or pauses. `stack.ts` detects stacks per toolchain (never
   precedence-merged): Node scripts/subpackages (scaffold placeholders
   skipped), Cargo, Maven/Gradle wrapper-aware, evidence-based Python
-  (pytest only when declared, else unittest; venv interpreters incl.
-  `env/`/Poetry cache), Go modules via `go.mod`/`go.work`, .NET, Swift,
+  (pytest only when evidenced anywhere in the bounded tree walk, else
+  unittest — or `manage.py test` for Django; venv interpreters from the
+  one `PYTHON_VENV_DIRS` inventory copy-mirroring also uses, Poetry cache
+  as evidence only, never a gate command), Go modules via `go.mod`
+  (nested discovery when no `go.work`), pnpm workspaces from
+  `pnpm-workspace.yaml`, Yarn Berry dialect from the lockfile header,
+  .NET, Swift,
   and Makefile fillers. Repository roots are proven by one predicate
   (`repoRootProblem`: toplevel == root) at every entry point; gate/fail-before copies mirror venvs per entry (bin + real `pyvenv.cfg`) so
   prefix resolution stays in the copy.
