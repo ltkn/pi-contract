@@ -3,6 +3,54 @@
 ## Unreleased
 
 - Fresh-iteration P0/P1 pass, by family:
+  - Fail-before proof is scoped to the file it proves: proved files are
+    excluded from the harness overlay (each is overlaid alone over a base
+    carrying today's harness), the baseline run is genuinely overlay-free
+    and its failing identities subtract by file+leaf, output file
+    attribution vetoes name-matching, and bare `error:` is no longer a
+    compile-death signal (cargo's failure trailer meant no Rust test could
+    ever prove); base proofs also run against their own cargo target —
+    sharing one with the fixed copy lets cargo reuse the fixed test
+    binary in the base. A clean baseline is judged by its output, not its
+    exit code (empty suites exit 5 under pytest/unittest).
+  - Stack detection is per-stack evidence: hybrid repos gate every
+    declared stack and prove each file under its owning stack; `go.work`
+    modules, top-level subpackages, `./mvnw`, .NET and Swift are detected;
+    Python names pytest only when evidenced (else `unittest discover`,
+    venv incl. `env/`/Poetry cache). Executed-row counting covers Go
+    tables, Java parameterized sources, and JS/Python table variables;
+    declaration-free assert scripts count their assertions.
+  - Shell judging skips option values when finding subcommands
+    (`kubectl -n prod apply`, `npm --prefix ../sib install`,
+    `python3 -m pip install` all judge), git verbs are sub-aware
+    (`stash list`/`tag -l`/`clean -n` read-only; `remote update`/
+    `worktree add`/`update-index` ask instead of dying sandboxed), and an
+    approved command stays sandboxed unless the risk carries
+    `sandboxIncompatible` (mutating git, sudo, system installers, Swift).
+    Install dialog kinds are per-installer. Seatbelt allows
+    `/dev/stdout|stderr`; cache roots gain pnpm/Yarn/Bun stores, Maven's
+    wrapper dir, SwiftPM and Darwin clang caches; `ct_try` redirects
+    Maven/NuGet/Gem/Bundler caches privately.
+  - Repository roots are one predicate (`repoRootProblem`: the work-tree
+    top level must be the root) at config, planning, freeze and `ct_try` —
+    a subdirectory launch is refused by name instead of judging a
+    subtree-scoped tree. Venvs mirror per entry (`bin/` + real
+    `pyvenv.cfg`) so copies import their own code, editable installs
+    included. `ct_try`/`ct_explore` replay the asking session's provider
+    registrations into the fresh runtime and fall back to the default
+    model with a note instead of failing outright.
+  - Roles reconcile on fork: an in-window fork of the builder adopts the
+    claim in place (CAS, no re-prompt); a branched file is told once it is
+    not the builder/planner. New-topic planning over a *building* contract
+    routes close-first like paused/done (intent table, entry warning and
+    footer share the derivation). `/c:commit` over a live build names the
+    orphaned builder; `ct_done` after a close names the close; `/c:check`
+    narrates its verdict effect and lets the owning tab's PASS complete
+    its own build. Planning change-naming measures with `-z` listings
+    (untracked dirs and spacey names included), and credential reads are
+    refused on the main sessions' read tools too.
+
+- Fresh-iteration P0/P1 pass, by family:
   - Planning intent is one persisted record: entering planning over a
     paused/done/building contract (bare `/c:plan` included, after restart,
     fork, or takeover) marks new-topic work in the session entry, so

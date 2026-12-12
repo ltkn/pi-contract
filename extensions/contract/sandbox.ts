@@ -107,29 +107,49 @@ function isFileRoot(p: string): boolean {
 export function cacheRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const home = os.homedir();
   const xdg = env.XDG_CACHE_HOME || path.join(home, ".cache");
+  const xdgData = env.XDG_DATA_HOME || path.join(home, ".local", "share");
   const cargoHome = env.CARGO_HOME || path.join(home, ".cargo");
   const goPath = (env.GOPATH || path.join(home, "go")).split(path.delimiter)[0];
   const gradleHome = env.GRADLE_USER_HOME || path.join(home, ".gradle");
-  return [
-    ...new Set([
-      path.join(home, ".m2", "repository"),
-      path.join(gradleHome, "caches"),
-      path.join(gradleHome, "wrapper"),
-      path.join(gradleHome, "daemon"),
-      path.join(gradleHome, "native"),
-      path.join(cargoHome, "registry"),
-      path.join(cargoHome, "git"),
-      path.join(cargoHome, ".package-cache"),
-      ...(env.GOCACHE ? [env.GOCACHE] : []),
-      path.join(home, "Library", "Caches", "go-build"),
-      path.join(home, ".cache", "go-build"),
-      path.join(goPath, "pkg", "mod"),
-      env.NPM_CONFIG_CACHE || path.join(home, ".npm"),
-      env.PIP_CACHE_DIR || path.join(xdg, "pip"),
-      env.UV_CACHE_DIR || path.join(xdg, "uv"),
-      env.PRE_COMMIT_HOME || path.join(xdg, "pre-commit-home"),
-    ]),
+  const roots = [
+    path.join(home, ".m2", "repository"),
+    // The Maven wrapper downloads its distribution here (Gradle's wrapper
+    // dir is granted above); without it ./mvnw dies under the sandbox.
+    path.join(home, ".m2", "wrapper"),
+    path.join(gradleHome, "caches"),
+    path.join(gradleHome, "wrapper"),
+    path.join(gradleHome, "daemon"),
+    path.join(gradleHome, "native"),
+    path.join(cargoHome, "registry"),
+    path.join(cargoHome, "git"),
+    path.join(cargoHome, ".package-cache"),
+    ...(env.GOCACHE ? [env.GOCACHE] : []),
+    path.join(home, "Library", "Caches", "go-build"),
+    path.join(home, ".cache", "go-build"),
+    path.join(goPath, "pkg", "mod"),
+    env.NPM_CONFIG_CACHE || path.join(home, ".npm"),
+    // pnpm's store, Yarn's cache and Bun's install cache: sandboxed
+    // installs write all three or fail on their lock/store files.
+    path.join(xdgData, "pnpm", "store"),
+    path.join(home, ".pnpm-store"),
+    path.join(xdg, "yarn"),
+    path.join(home, ".bun", "install", "cache"),
+    env.PIP_CACHE_DIR || path.join(xdg, "pip"),
+    env.UV_CACHE_DIR || path.join(xdg, "uv"),
+    env.PRE_COMMIT_HOME || path.join(xdg, "pre-commit-home"),
+    // SwiftPM's user cache (its builds still self-sandbox; see risk.ts).
+    path.join(home, ".swiftpm"),
+    path.join(xdg, "org.swift.swiftpm"),
   ];
+  if (process.platform === "darwin") {
+    // Clang's module cache lives in the per-user Caches dir beside TMPDIR
+    // (/var/folders/…/<rand>/C/clang); Xcode writes DerivedData there too.
+    roots.push(
+      path.join(path.dirname(realPathOrSelf(os.tmpdir())), "C", "clang"),
+      path.join(home, "Library", "Developer", "Xcode", "DerivedData"),
+    );
+  }
+  return [...new Set(roots)];
 }
 
 function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false): string {
@@ -140,7 +160,9 @@ function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false
   }
   const protectedDirs = protectedEntries(writableRoots, unprotectTemp).map((e) => e.path);
   parts.push(`(deny file-write* ${protectedDirs.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")})`);
-  parts.push('(allow file-write* (literal "/dev/null"))');
+  // Standard stream redirections are not file writes to confine: scripts
+  // routinely tee/log to /dev/stdout and /dev/stderr.
+  parts.push('(allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))');
   return parts.join("");
 }
 

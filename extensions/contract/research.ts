@@ -10,7 +10,7 @@ import { readConfig } from "./config.ts";
 import { runExplore } from "./explore.ts";
 import { workingSandbox } from "./sandbox.ts";
 import { readActive, readChange, resolveRepos } from "./state.ts";
-import { runTry } from "./try.ts";
+import { providerRegistrationsOf, runTry } from "./try.ts";
 
 export function registerTry(pi: ExtensionAPI): void {
   /** Both sub-sessions spend the asking session's model budget; record either, or the usage view undercounts ct_try. */
@@ -70,6 +70,7 @@ export function registerTry(pi: ExtensionAPI): void {
         roots,
         signal,
         modelRef,
+        registrations: providerRegistrationsOf(ctx),
         onActivity: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
       recordUsage(result, "ct_explore");
@@ -106,6 +107,7 @@ export function registerTry(pi: ExtensionAPI): void {
         maxSteps: config.trySteps,
         signal,
         modelRef,
+        registrations: providerRegistrationsOf(ctx),
         siblings,
         onActivity: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });

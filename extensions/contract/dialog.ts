@@ -17,12 +17,13 @@ export type DialogOutcome = "approved" | "refused" | "dismissed";
 
 const remembered = new Map<string, DialogOutcome>();
 
-/** Risk classes a human can allow wholesale for this session: both are routine, reversible-ish work inside the contract's own trees. */
+/** Risk classes a human can allow wholesale for this session: routine, reversible-ish work inside the contract's own trees. The reason string is the kind key — installs carry their installer (`installs software (npm)`) so kinds stay per-tool like git's per-subcommand. */
 export function isSoftReason(reason: string): boolean {
   return (
     reason.startsWith("modifies git state") ||
     reason.startsWith("writes into a repository's .git/config") ||
-    reason === "installs software"
+    reason.startsWith("installs software") ||
+    reason.startsWith("runs a self-sandboxing toolchain")
   );
 }
 

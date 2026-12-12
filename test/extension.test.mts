@@ -11,7 +11,8 @@ import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { registerBuild } from "../extensions/contract/build.ts";
 import { setNotifySink } from "../extensions/contract/notify.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
-import { createFreshLoader, runTry, tryGuardFactory } from "../extensions/contract/try.ts";
+import { createFreshLoader, createFreshSession, providerRegistrationsOf, runTry, tryCacheEnv, tryGuardFactory } from "../extensions/contract/try.ts";
+import { workingSandbox } from "../extensions/contract/sandbox.ts";
 
 /** The fake SDK fixture (untyped .mjs), injected into runTry/runExplore via their `sdk` option. */
 async function loadFakeSdk(): Promise<never> {
@@ -1394,7 +1395,7 @@ test("/c:commit aborts when files change under the editor on a commit-anyway", a
     ui: {
       notify: (t: string) => notes.push(t),
       setStatus: () => {},
-      select: async () => "Commit anyway",
+      select: async (_m: string, choices: string[]) => choices[0],
       editor: async (_title: string, prefill?: string) => {
         fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b + 1;\n");
         return prefill;
@@ -1689,7 +1690,8 @@ test("/c:commit warns that the files are mid-work while the build is still runni
   };
   await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   assert.match(shown[0]?.message ?? "", /still running in another session/);
-  assert.equal(shown[0]?.choices[0], "Commit anyway");
+  assert.match(shown[0]?.message ?? "", /loses ct_done and its guards/, "committing over a live build must name the orphaned builder");
+  assert.equal(shown[0]?.choices[0], "Commit and stop the builder");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1852,4 +1854,192 @@ test("ct_explore runs a read-only SDK session and returns its answer", async () 
   } finally {
     void 0; // sdk injected via options
   }
+});
+
+test("an in-window fork of the builder adopts the claim; a branched file only notices", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, handlers } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const forkFile = path.join(dir, "fork.jsonl");
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: {
+      getSessionFile: () => forkFile,
+      getSessionId: () => "fork-id",
+      getEntries: () => [],
+      getHeader: () => ({ parentSession: builderFile }),
+    },
+    ui: { notify: (t: string) => notes.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (const h of handlers.get("session_start") ?? []) {
+    await (h as (e: unknown, c: unknown) => Promise<void>)({ reason: "fork", previousSessionFile: builderFile }, ctx);
+  }
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { builderSession?: string; phase: string };
+  assert.equal(active.builderSession, forkFile, "the fork adopts the builder claim in place (no re-prompt, no attempt reset)");
+  assert.ok(notes.some((n) => n.includes("adopted the builder")), notes.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  // The branched file opened in a second window: predecessor may still be
+  // live, so no adoption — but the session is told, once.
+  const repo2 = builderRepo();
+  const { pi: pi2, handlers: handlers2 } = fakePi();
+  contract(pi2);
+  const notes2: string[] = [];
+  const ctx2 = {
+    cwd: repo2.dir,
+    hasUI: true,
+    sessionManager: {
+      getSessionFile: () => path.join(repo2.dir, "branch.jsonl"),
+      getSessionId: () => "branch-id",
+      getEntries: () => [],
+      getHeader: () => ({ parentSession: repo2.builderFile }),
+    },
+    ui: { notify: (t: string) => notes2.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  for (const h of handlers2.get("session_start") ?? []) {
+    await (h as (e: unknown, c: unknown) => Promise<void>)({ reason: "startup" }, ctx2);
+  }
+  const active2 = JSON.parse(fs.readFileSync(path.join(repo2.dir, ".pi/contract/active.json"), "utf8")) as { builderSession?: string };
+  assert.equal(active2.builderSession, repo2.builderFile, "a branched file must not displace a possibly-live builder");
+  assert.ok(notes2.some((n) => n.includes("not the builder")), notes2.join("\n"));
+  fs.rmSync(repo2.dir, { recursive: true, force: true });
+});
+
+test("/c:check from the owning builder tab advances a PASS to done and says so", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = builderCtx(dir, builderFile);
+  (ctx.ui as { notify: (t: string) => void }).notify = (t) => notes.push(t);
+  await (commands.get("c:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as { phase: string };
+  assert.equal(active.phase, "done", "the owning tab's PASS completes its own build");
+  assert.ok(notes.some((n) => n.includes("marks the contract done")), notes.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_done after the contract closed names the close, not adoption", async () => {
+  const { dir, builderFile } = builderRepo();
+  fs.rmSync(path.join(dir, ".pi/contract/active.json"));
+  const { pi, tools } = fakePi();
+  contract(pi);
+  const done = tools.get("ct_done") as unknown as { execute: ToolExecute };
+  const result = await done.execute("1", { tests: ["test/add.test.mjs"] }, undefined, undefined, builderCtx(dir, builderFile));
+  assert.match(result.content[0].text, /committed or abandoned/);
+  assert.doesNotMatch(result.content[0].text, /adopt this session/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("builder and planner guards refuse credential reads; approved installs stay sandboxed", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, commands, handlers } = fakePi();
+  contract(pi);
+  const toolCalls = handlers.get("tool_call") ?? [];
+  const ctx = {
+    ...builderCtx(dir, builderFile),
+    ui: { notify: () => {}, setStatus: () => {}, select: async () => "Run it" },
+  };
+  // Builder handler is the second registered (plan first). Invoke all and
+  // take any block verdict: exactly one handler owns this session.
+  const call = async (e: unknown) => {
+    let blocked: { block?: boolean; reason?: string } | undefined;
+    for (const h of toolCalls) {
+      const r = (await (h as (ev: unknown, c: unknown) => Promise<unknown>)(e, ctx)) as { block?: boolean; reason?: string } | undefined;
+      if (r?.block) blocked = r;
+    }
+    return blocked;
+  };
+  assert.equal((await call({ toolName: "read", input: { path: ".env" } }))?.block, true, "builder read of .env refused");
+  assert.match((await call({ toolName: "read", input: { path: ".env" } }))?.reason ?? "", /credential file/);
+  assert.equal(await call({ toolName: "read", input: { path: "src/app.mjs" } }), undefined, "ordinary reads pass");
+
+  const install = { toolName: "bash", input: { command: "npm install" } };
+  for (const h of toolCalls) await (h as (ev: unknown, c: unknown) => Promise<unknown>)(install, ctx);
+  if (workingSandbox() !== undefined) {
+    assert.ok(install.input.command.includes("sandbox-exec") || install.input.command.includes("bwrap"), `approved install stays wrapped: ${install.input.command.slice(0, 60)}`);
+  }
+  // (Mutating git is exempt here — the fixture repo sits under the temp
+  // dir, where git is scratch semantics; a system installer exercises the
+  // same sandboxIncompatible path unambiguously.)
+  const brew = { toolName: "bash", input: { command: "brew install wget" } };
+  for (const h of toolCalls) await (h as (ev: unknown, c: unknown) => Promise<unknown>)(brew, ctx);
+  assert.equal(brew.input.command, "brew install wget", "sandbox-incompatible risks run unwrapped after approval");
+
+  // Planner side: same credential rule on its read surface.
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  assert.equal((await call({ toolName: "read", input: { path: "keys/id_rsa" } }))?.block, true, "planner credential read refused");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("planning measurement names writes into new untracked dirs and spacey filenames", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-measure2-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "t");
+  fs.writeFileSync(path.join(dir, "seed.txt"), "seed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  fs.writeFileSync(path.join(dir, "new file.txt"), "before\n");
+  const { pi, commands, handlers } = fakePi();
+  contract(pi);
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "plan.jsonl"), getEntries: () => [] },
+    ui: { notify: () => {}, setStatus: () => {}, select: async () => "Run it" },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  const toolCall = (handlers.get("tool_call") ?? [])[0] as (e: unknown, c: unknown) => Promise<unknown>;
+  const toolResult = (handlers.get("tool_result") ?? [])[0] as (e: unknown, c: unknown) => { content: { text: string }[] } | undefined;
+  await toolCall({ toolName: "bash", toolCallId: "m1", input: { command: "true" } }, ctx);
+  fs.writeFileSync(path.join(dir, "new file.txt"), "after\n");
+  fs.mkdirSync(path.join(dir, "out"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "out", "x.txt"), "x\n");
+  const result = toolResult({ toolCallId: "m1", content: [{ type: "text", text: "ok" }] }, ctx);
+  const text = (result?.content ?? []).map((c) => c.text).join("\n");
+  assert.match(text, /new file\.txt/, text);
+  assert.match(text, /out\/x\.txt/, text);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("fresh sessions replay asking-session provider registrations, and degrade with a note", async () => {
+  const fakeSdk = await loadFakeSdk();
+  const base = { cwd: os.tmpdir(), systemPrompt: "x", guardName: "g", guardFactory: () => {}, tools: [] as string[] };
+  const resolved = await createFreshSession(fakeSdk as never, {
+    ...base,
+    modelRef: "myproxy/model-x",
+    registrations: [{ id: "myproxy", config: { models: [{ id: "model-x" }] } }],
+  });
+  assert.equal(resolved.unresolvedModel, undefined, "registered provider's model resolves");
+  const unresolved = await createFreshSession(fakeSdk as never, { ...base, modelRef: "nope/model-x", registrations: [] });
+  assert.equal(unresolved.unresolvedModel, "nope/model-x", "unresolvable models fall back instead of throwing");
+  await resolved.session.dispose?.();
+  await unresolved.session.dispose?.();
+  const regs = providerRegistrationsOf({
+    modelRegistry: {
+      getRegisteredProviderIds: () => ["p1"],
+      getRegisteredProviderConfig: (id: string) => ({ id }),
+      getRegisteredNativeProvider: () => undefined,
+    },
+  });
+  assert.deepEqual(regs.map((r) => r.id), ["p1"]);
+  assert.deepEqual(providerRegistrationsOf({}), []);
+});
+
+test("ct_try cache redirection covers Maven and the other package homes", () => {
+  const env = tryCacheEnv("/tmp/contract-cache-probe");
+  assert.match(env.MAVEN_OPTS ?? "", /maven\.repo\.local=\/tmp\/contract-cache-probe\/maven\/repository/);
+  assert.equal(env.MAVEN_USER_HOME, "/tmp/contract-cache-probe/maven");
+  assert.equal(env.NUGET_PACKAGES, "/tmp/contract-cache-probe/nuget");
+  assert.equal(env.GEM_HOME, "/tmp/contract-cache-probe/gem");
 });

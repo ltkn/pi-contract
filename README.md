@@ -86,11 +86,17 @@ the machine has `sandbox-exec`/`bwrap`.
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
-Detection reads the project's own manifests (`package.json` scripts
-(scaffold placeholders skipped; a monorepo runs the touched subpackage's
-suite, or workspace-wide when the root declares workspaces),
-`Cargo.toml`, `pom.xml`, Gradle (wrapper-aware), pytest (the project's
-`.venv` interpreter when one stands in the tree), `go.mod`, `Makefile`).
+Detection reads the project's own manifests, per stack — a hybrid repo
+(Node + Python, Go + Node) gates every stack it declares and proves each
+test file under its owning stack: `package.json` scripts (scaffold
+placeholders skipped; a monorepo runs the touched subpackages' suites, or
+workspace-wide when the root declares workspaces), `Cargo.toml`, `pom.xml`
+and Gradle (wrapper-aware: `./mvnw`, `./gradlew`), Python (pytest only
+when evidenced by config, dependency or venv, else `unittest discover`;
+the project's venv interpreter — `.venv`, `venv`, `env`, Poetry's cache),
+`go.mod`/`go.work` (one stack per module), `*.csproj`, `Package.swift`,
+and `Makefile` targets for keys nothing else provides. Contract must be
+launched at a repository root (a subdirectory launch is refused by name).
 Contract never installs a tool.
 
 ## Multi-repository changes

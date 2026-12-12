@@ -35,12 +35,14 @@ import {
   worktreeBytes,
 } from "./git.ts";
 import { sandboxCommand, shellQuote } from "./sandbox.ts";
-import { detectCommands } from "./stack.ts";
+import { detectStacks, type DetectedStack, type StackCommands } from "./stack.ts";
 import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
   repo: string;
+  /** The stack that ran it, when a repository declares several. */
+  stack?: string;
   status: "passed" | "failed" | "skipped" | "not configured";
   command?: string;
   detail?: string;
@@ -93,7 +95,8 @@ export function gateProgressScore(gate: GateResult): number {
 
 /** One-block human/builder summary of a gate result; bounds keep prompts lean. */
 export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxChars?: number } = {}): string {
-  const checks = gate.checks.map((c) => `${c.check}: ${c.status}`).join(" · ");
+  const multiStack = new Set(gate.checks.map((c) => c.stack).filter(Boolean)).size > 1;
+  const checks = gate.checks.map((c) => `${c.check}${multiStack && c.stack ? ` (${c.stack})` : ""}: ${c.status}`).join(" · ");
   const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
   if (gate.formatChanged?.length) {
     lines.push(`Format changed: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
@@ -145,7 +148,7 @@ export async function computeTreeHash(cwd: string, name: string): Promise<string
 }
 
 const TEST_PATH =
-  /(^|\/)(tests?|__tests__|spec|specs)\/|\.(test|spec)\.[a-z]+$|_test\.[a-z]+$|^test_[^/]+\.py$|Test\.java$|_test\.go$|tests\.rs$/i;
+  /(^|\/)(tests?|__tests__|spec|specs)\/|\.(test|spec)\.[a-z]+$|_(test|spec)\.[a-z]+$|^test_[^/]+\.py$|tests?\.java$|tests?\.cs$|_test\.go$|tests\.rs$/i;
 
 export function isTestPath(rel: string): boolean {
   return TEST_PATH.test(rel) && !rel.startsWith("node_modules/");
@@ -312,6 +315,19 @@ function countJsCases(src: string): number {
       const open = m.index + m[0].length - 1;
       const args = src.slice(open + 1, balancedEnd(src, open) - 1).trim();
       if (args.startsWith("[")) rows = topLevelParts(args.slice(1, balancedEnd(args, 0) - 1)).length;
+      else {
+        // `.each(variable)`: resolve a same-file literal array bound before
+        // the declaration — the idiomatic table shape must not count as 1.
+        const ident = /^([A-Za-z_$][\w$]*)$/.exec(args)?.[1];
+        if (ident) {
+          let assign: RegExpExecArray | null = null;
+          for (const m2 of src.slice(0, m.index).matchAll(new RegExp(`\\b(?:const|let|var)\\s+${ident}\\s*=\\s*\\[`, "g"))) assign = m2;
+          if (assign) {
+            const openAt = assign.index + assign[0].length - 1;
+            rows = Math.max(1, topLevelParts(src.slice(openAt + 1, balancedEnd(src, openAt) - 1)).length);
+          }
+        }
+      }
     }
     decls.push({ only: /\.only\b/.test(mods), rows });
   }
@@ -364,19 +380,65 @@ function countPyCases(src: string): number {
       const values = args[1]?.trim();
       if (values?.startsWith("[")) rows *= Math.max(1, topLevelParts(values.slice(1, balancedEnd(values, 0) - 1)).length);
       else if (values?.startsWith("(")) rows *= Math.max(1, topLevelParts(values.slice(1, balancedEnd(values, 0) - 1)).length);
+      else {
+        // `parametrize("x", CASES)`: a same-file literal bound above the test.
+        const ident = /^([A-Za-z_][\w]*)$/.exec(values ?? "")?.[1];
+        if (ident) {
+          let found: RegExpExecArray | null = null;
+          for (const am of src.slice(0, m.index).matchAll(new RegExp(`\\b${ident}\\s*=\\s*[[(]`, "g"))) found = am;
+          if (found) {
+            const openAt = found.index + found[0].length - 1;
+            rows *= Math.max(1, topLevelParts(src.slice(openAt + 1, balancedEnd(src, openAt) - 1)).length);
+          }
+        }
+      }
     }
     total += rows;
   }
   return total;
 }
 
-/** Go cases: `func Test…` (an immediate `t.Skip(` disables it) plus each `t.Run` call site. */
+/** Element count of the composite literal starting at/after `from` (skipping a `struct{…}`/`map[…]` type's own braces). */
+function goLiteralRows(src: string, from: number): number {
+  let open = src.indexOf("{", from);
+  if (open < 0) return 1;
+  if (src.slice(from, open).includes("struct")) {
+    const typeEnd = braceBlockEnd(src, open);
+    if (typeEnd < 0) return 1;
+    open = src.indexOf("{", typeEnd);
+    if (open < 0) return 1;
+  }
+  const end = braceBlockEnd(src, open);
+  if (end < 0) return 1;
+  return topLevelParts(src.slice(open + 1, end - 1)).length;
+}
+
+/** Go cases: `func Test…` (an immediate `t.Skip(` disables it) plus each `t.Run`, expanded by the rows of any literal table its enclosing `range` iterates — the idiomatic Go test shape. */
 function countGoCases(src: string): number {
   let total = 0;
   for (const m of src.matchAll(/^\s*func\s+Test\w+\s*\(/gm)) {
     if (!/t\.Skip\(/.test(src.slice(m.index, m.index + 400))) total++;
   }
-  return total + countMatches(src, /\bt\s*\.\s*Run\s*\(/g);
+  const ranges: { start: number; end: number; expr: string; exprAt: number }[] = [];
+  for (const m of src.matchAll(/\bfor\s+([^;{}]*?)\brange\s+([^{]+)\{/g)) {
+    const blockStart = m.index + m[0].length - 1;
+    ranges.push({ start: blockStart, end: braceBlockEnd(src, blockStart), expr: m[2].trim(), exprAt: m.index + m[0].lastIndexOf(m[2]) });
+  }
+  const rowsForRun = (site: number): number => {
+    let enclosing: (typeof ranges)[number] | undefined;
+    for (const r of ranges) if (site > r.start && site < r.end && (!enclosing || r.start > enclosing.start)) enclosing = r;
+    if (!enclosing) return 1;
+    const ident = /^([A-Za-z_][\w]*)$/.exec(enclosing.expr)?.[1];
+    if (ident) {
+      let from = -1;
+      for (const am of src.slice(0, enclosing.exprAt).matchAll(new RegExp(`\\b${ident}\\s*(?::=|=)\\s*`, "g"))) from = am.index + am[0].length;
+      return from >= 0 ? goLiteralRows(src, from) : 1;
+    }
+    if (enclosing.expr.startsWith("[") || enclosing.expr.startsWith("map[")) return goLiteralRows(src, enclosing.exprAt);
+    return 1;
+  };
+  for (const m of src.matchAll(/\bt\s*\.\s*Run\s*\(/g)) total += rowsForRun(m.index);
+  return total;
 }
 
 /** The annotation/signature text around a match, back to the previous method boundary. */
@@ -386,7 +448,60 @@ function headerAround(src: string, index: number, forward: number): string {
   return back.slice(cut + 1) + src.slice(index, index + forward).split("{")[0];
 }
 
-/** JUnit cases: `@Disabled`/`@Ignore` excluded, `@RepeatedTest(n)` counts n. */
+/** The annotation block around a Java annotation: preceding annotations plus everything up to the method body (annotation braces at paren depth >0 don't end it). */
+function javaAnnotationSegment(src: string, index: number): string {
+  const back = headerAround(src, index, 0);
+  let depth = 0;
+  let i = index;
+  while (i < src.length && i < index + 1200) {
+    const c = src[i];
+    if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (c === "{" && depth === 0) break;
+    i++;
+  }
+  return back + src.slice(index, i);
+}
+
+/** Executed rows of a `@ParameterizedTest`: `@CsvSource` rows, `@ValueSource` elements, or a same-file `@MethodSource` provider's literal elements. */
+function javaParamRows(src: string, segment: string): number {
+  const csv = /@CsvSource\s*\(/.exec(segment);
+  if (csv) {
+    const open = csv.index + csv[0].length - 1;
+    const inner = segment.slice(open + 1, balancedEnd(segment, open) - 1);
+    const brace = inner.indexOf("{");
+    if (brace >= 0) {
+      const body = inner.slice(brace + 1, balancedEnd(inner, brace) - 1);
+      return Math.max(1, body.match(/"([^"\\]|\\.)*"/g)?.length ?? 1);
+    }
+    return 1;
+  }
+  const val = /@(?:ValueSource|EnumSource)\s*\(/.exec(segment);
+  if (val) {
+    const open = val.index + val[0].length - 1;
+    const inner = segment.slice(open + 1, balancedEnd(segment, open) - 1);
+    const brace = inner.indexOf("{");
+    if (brace >= 0) return Math.max(1, topLevelParts(inner.slice(brace + 1, balancedEnd(inner, brace) - 1)).length);
+    return 1;
+  }
+  const ms = /@MethodSource\s*\(\s*(?:value\s*=\s*)?(?:\{\s*)?"(\w+)"/.exec(segment);
+  if (ms) {
+    const name = ms[1];
+    for (const mm of src.matchAll(new RegExp(`\\b${name}\\s*\\([^)]*\\)\\s*(?:throws[^{]*)?\\{`, "g"))) {
+      const body = src.slice(mm.index, mm.index + 2000);
+      const of = /\.(?:of|asList)\s*\(/.exec(body);
+      if (of) {
+        const open = of.index + of[0].length - 1;
+        return Math.max(1, topLevelParts(body.slice(open + 1, balancedEnd(body, open) - 1)).length);
+      }
+      const arr = /\{\s*$/.exec(body.slice(0, body.indexOf(";") >= 0 ? body.indexOf(";") : body.length));
+      if (arr) return Math.max(1, topLevelParts(body.slice(arr.index + 1, balancedEnd(body, arr.index) - 1)).length);
+    }
+  }
+  return 1;
+}
+
+/** JUnit cases: `@Disabled`/`@Ignore` excluded, `@RepeatedTest(n)` counts n, `@ParameterizedTest` counts its rows. */
 function countJavaCases(src: string): number {
   let total = 0;
   for (const m of src.matchAll(/@(?:Test|ParameterizedTest|RepeatedTest)\b\s*(\([^)]*\))?/g)) {
@@ -394,6 +509,8 @@ function countJavaCases(src: string): number {
     if (m[0].startsWith("@RepeatedTest")) {
       const n = /(\d+)/.exec(m[1] ?? "");
       total += n ? Number.parseInt(n[1], 10) : 1;
+    } else if (m[0].startsWith("@ParameterizedTest")) {
+      total += javaParamRows(src, javaAnnotationSegment(src, m.index));
     } else total++;
   }
   return total;
@@ -438,6 +555,17 @@ function countCSharpCases(src: string): number {
 export function countTestCases(text: string): number {
   const src = stripComments(text);
   return countJsCases(src) + countPyCases(src) + countGoCases(src) + countJavaCases(src) + countRustCases(src) + countCSharpCases(src);
+}
+
+/**
+ * Cases for obligation/coverage purposes: a declaration-free plain assert
+ * script executes its assertions as its cases, so where no framework
+ * declaration counts, assertions are the floor. (Weakening keeps the two
+ * counts separate, above.)
+ */
+export function effectiveCaseCount(text: string): number {
+  const cases = countTestCases(text);
+  return cases > 0 ? cases : countAssertions(text);
 }
 
 const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(|\bAssert\.\w+/g;
@@ -525,10 +653,13 @@ const ANSI_ESCAPE = /\x1b\[[0-9;]*m/g;
  * the spellings of the runners Contract detects: Rust `error[E…]:`, Go
  * `undefined:`, javac/Maven `cannot find symbol`, Python missing
  * attribute/name. Any of these in a fail-before run means no test executed —
- * the run proves nothing however it exited. Pure.
+ * the run proves nothing however it exited. Pure. Bare `error:` is
+ * deliberately absent: cargo ends *every* failing test run with
+ * `error: test failed, to rerun pass …`, which matched here and read each
+ * genuine Rust failure as a compile death.
  */
 const COMPILE_FAILURE =
-  /^\s*error(?:\[E\d+\])?:|could not compile|COMPILATION ERROR|cannot find symbol|package [\w./-]+ does not exist|no required module provides package|\bundefined: [A-Za-z_]|has no attribute|is not defined|not found in this scope/im;
+  /^\s*error\[E\d+\]:|could not compile|COMPILATION ERROR|cannot find symbol|package [\w./-]+ does not exist|no required module provides package|\bundefined: [A-Za-z_]|has no attribute|is not defined|not found in this scope/im;
 
 export function compileFailure(output: string): boolean {
   return COMPILE_FAILURE.test(output.replace(ANSI_ESCAPE, ""));
@@ -719,7 +850,9 @@ export function declaredTestNames(text: string): Set<string> {
 /**
  * The parsed failures belonging to one test file: named by the output itself
  * (path or basename), by a test name the file declares, or by the class its
- * filename names (JUnit). Pure.
+ * filename names (JUnit). When the output *does* attribute a failure to a
+ * file, that attribution is authoritative — a failure named for another
+ * file is never re-attributed by a coincidentally shared test name. Pure.
  */
 export function failingForFile(
   failures: readonly FailingTest[],
@@ -728,11 +861,12 @@ export function failingForFile(
 ): FailingTest[] {
   const base = rel.split("/").pop() ?? rel;
   const stem = base.replace(/\.[^./]+$/, "") || base;
+  const fileMatches = (file: string): boolean => {
+    const clean = file.replace(/^\.\//, "");
+    return clean === rel || clean.endsWith(`/${rel}`) || clean.endsWith(`/${base}`);
+  };
   return failures.filter((f) => {
-    if (f.file) {
-      const file = f.file.replace(/^\.\//, "");
-      if (file === rel || file.endsWith(`/${rel}`) || file.endsWith(`/${base}`)) return true;
-    }
+    if (f.file) return fileMatches(f.file);
     if (declaredNames.has(f.id) || declaredNames.has(failingKey(f.id))) return true;
     return f.id.split(/[^A-Za-z0-9_$]+/).includes(stem);
   });
@@ -787,6 +921,8 @@ export function failBeforeVerdict(args: {
   baseDeclaredNames?: ReadonlySet<string>;
   /** The change to this file only removed lines from its base text. */
   onlyRemovals?: boolean;
+  /** Failing identities of the no-overlay baseline run; derived from `baseline.output` when omitted. */
+  baselineFailures?: readonly FailingTest[];
   addedFiles: readonly string[];
   changedFiles: readonly string[];
 }): { proved: boolean; reason: FailBeforeReason; loadFile?: string } {
@@ -800,12 +936,36 @@ export function failBeforeVerdict(args: {
   if (loadFile) return { proved: false, reason: "load", loadFile };
   if (compileFailure(run.output)) return { proved: false, reason: "compile" };
   const mine = failingForFile(failingTests(run.output), args.rel, args.declaredNames);
+  // Baseline delta: an identity already failing in the no-overlay baseline
+  // (same leaf, file-compatible — attributed to the same file or to
+  // neither) lends no proof, whatever name this file declares. A failure
+  // the baseline attributes to a *different* file is a different identity
+  // and stays a delta when this file's run attributes it here.
+  const baselineFailures = args.baselineFailures ?? failingTests(baseline.output);
+  const beyondBaseline = (f: FailingTest): boolean =>
+    !baselineFailures.some((b) => {
+      if (failingKey(b.id) !== failingKey(f.id)) return false;
+      // Both unattributed, or attributed to the same file: the same
+      // identity. Mixed attribution is a different representation of a
+      // failure (runners print some failures twice, once bare) — the
+      // file-attributed copy is the precise one and stays a delta.
+      if (b.file === undefined || f.file === undefined) return b.file === undefined && f.file === undefined;
+      return b.file.replace(/^\.\//, "") === f.file.replace(/^\.\//, "");
+    });
+  const delta = mine.filter(beyondBaseline);
   const baseNames = args.baseDeclaredNames ?? new Set<string>();
-  const fresh = mine.some((f) => !baseNames.has(f.id) && !baseNames.has(failingKey(f.id)));
-  const subset = args.onlyRemovals === true && mine.length > 0;
+  const fresh = delta.some((f) => !baseNames.has(f.id) && !baseNames.has(failingKey(f.id)));
+  const subset = args.onlyRemovals === true && delta.length > 0;
   const assertionSignature = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed/i.test(run.output);
-  const fallback =
-    baseline.exitCode === 0 && failingTests(run.output).length === 0 && assertionSignature;
+  // A clean baseline need not exit 0: empty suites exit 5 under both
+  // pytest and unittest ("NO TESTS RAN") — clean means no failing
+  // identity and no assertion/compile signature in its output.
+  const baselineClean =
+    baseline.exitCode === 0 ||
+    (baselineFailures.length === 0 &&
+      !/AssertionError|ERR_ASSERTION|panicked at|Assertion failed/i.test(baseline.output) &&
+      !compileFailure(baseline.output));
+  const fallback = baselineClean && failingTests(run.output).length === 0 && assertionSignature;
   return fresh || subset || fallback
     ? { proved: true, reason: "proved" }
     : { proved: false, reason: "unattributed" };
@@ -871,13 +1031,19 @@ function restorePathState(target: string, saved: PathState): void {
 
 /**
  * Extra environment for gate commands in this repo. Rust builds keep their
- * artifacts in a per-repo target directory under the temp dir, shared between
- * the gate copy and the fail-before base, so dependency crates compile once
- * per machine instead of once per gate run. The copies themselves stay fresh.
+ * artifacts in a per-repo target directory under the temp dir, so dependency
+ * crates compile once per machine instead of once per gate run; the copies
+ * themselves stay fresh. The fail-before base gets a *separate* target keyed
+ * by the base revision: sharing one target between the (fixed) gate copy
+ * and the base copy lets cargo's mtime fingerprint reuse the fixed test
+ * binary in the base — archive-extracted sources carry commit-time mtimes
+ * older than that binary, so cargo reads it as fresh and the proof
+ * "passes on base" (verified). Main copies are safe under sharing: copied
+ * files always carry fresh mtimes.
  */
-function repoEnv(root: string): NodeJS.ProcessEnv {
+function repoEnv(root: string, keySuffix = ""): NodeJS.ProcessEnv {
   if (!fs.existsSync(path.join(root, "Cargo.toml"))) return process.env;
-  const key = crypto.createHash("sha256").update(fs.realpathSync(root)).digest("hex").slice(0, 16);
+  const key = crypto.createHash("sha256").update(`${fs.realpathSync(root)}\0${keySuffix}`).digest("hex").slice(0, 16);
   const targetDir = path.join(os.tmpdir(), "contract-cargo-target", key);
   fs.mkdirSync(targetDir, { recursive: true });
   return { ...process.env, CARGO_TARGET_DIR: targetDir };
@@ -985,6 +1151,11 @@ const TEST_SUPPORT_SEGMENTS = new Set([
   "test_support",
   "testdata",
   "test-data",
+  "testing",
+  "testutils",
+  "test-utils",
+  "testutil",
+  "test-util",
 ]);
 
 /**
@@ -1008,8 +1179,24 @@ export function isHarnessLike(rel: string): boolean {
     /^setup\./.test(base) ||
     /(^|[-_.])mocks?(\.|[-_]|$)/.test(base) ||
     /^fixtures?\./.test(base) ||
-    /\.fixtures?\./.test(base)
+    /\.fixtures?\./.test(base) ||
+    /(^|[-_.])test[-_]?util(s)?(\.|[-_]|$)/.test(base) ||
+    /^testing\./.test(base)
   );
+}
+
+/** Whether a test file belongs to a stack kind (fail-before grouping); `make` owns nothing specifically and only ever runs as fallback. */
+export function stackOwnsTest(kind: string, rel: string): boolean {
+  if (kind === "python") return /\.py$/i.test(rel);
+  if (kind === "cargo") return /\.rs$/i.test(rel);
+  if (kind === "go") return /_test\.go$/i.test(rel);
+  if (kind === "maven" || kind === "gradle") return /\.(java|kt|kts|scala|groovy)$/i.test(rel);
+  if (kind === "dotnet") return /\.cs$/i.test(rel);
+  if (kind === "swift") return /\.swift$/i.test(rel);
+  // By extension only: the generic test-path predicate would claim other
+  // stacks' files (tests/test_calc.py is a "test path" to everyone).
+  if (kind === "node" || kind === "override") return /\.(?:[cm]?js|tsx?|mts|cts|jsx)$/i.test(rel);
+  return false;
 }
 
 interface StateFile {
@@ -1193,22 +1380,30 @@ async function runGateInner(
       continue;
     }
     // Detection is change-aware (a monorepo root runs the touched
-    // subpackage's suite), here against the pre-format tree.
+    // subpackage's suite), here against the pre-format tree. Every stack's
+    // formatter runs in the real tree; the copy below judges the result.
     const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
     // Overrides describe the project repository (config lives there);
     // siblings always auto-detect from their own manifests.
-    const commands = detectCommands(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
-    if (commands.format) {
+    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
+    const formatStacks = stacks.filter((s) => s.commands.format);
+    if (formatStacks.length > 0) {
       const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
-      progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
-      const r = await runShell(sandboxCommand(commands.format, repo.root, [repo.root]), repo.root, {
-        timeoutSec,
-        signal,
-        env: gateCommandEnv(),
-      });
-      const ok = r.exitCode === 0;
-      checks.push({ check: "format", repo: repo.rel, status: ok ? "passed" : "failed", command: commands.format, ...(ok ? {} : { detail: tail(r.output) }) });
-      if (!ok) failures.push(`${label(repo.rel)}format (${commands.format}) failed:\n${tail(r.output)}`);
+      const seenFormat = new Set<string>();
+      for (const stack of formatStacks) {
+        const cmd = stack.commands.format!;
+        if (seenFormat.has(cmd)) continue;
+        seenFormat.add(cmd);
+        progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
+        const r = await runShell(sandboxCommand(cmd, repo.root, [repo.root]), repo.root, {
+          timeoutSec,
+          signal,
+          env: gateCommandEnv(),
+        });
+        const ok = r.exitCode === 0;
+        checks.push({ check: "format", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: ok ? "passed" : "failed", command: cmd, ...(ok ? {} : { detail: tail(r.output) }) });
+        if (!ok) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${tail(r.output)}`);
+      }
       // The copy must judge the formatted tree: re-list and re-measure after
       // format (a formatter can create files and can blow the cap that the
       // pre-format measurement settled), and name what it changed.
@@ -1236,7 +1431,7 @@ async function runGateInner(
       failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
     }
     const changed = await changedFiles(repo.root, baseSha);
-    const commands = detectCommands(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...reportedFor(repo.rel)]);
+    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...reportedFor(repo.rel)]);
     const env = gateCommandEnv(repoEnv(repo.root));
     for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
     for (const rel of changed) {
@@ -1364,25 +1559,31 @@ async function runGateInner(
         continue;
       }
       await initSnapshotRepo(copyRoot, signal);
-      const runInCopy = async (check: CheckOutcome["check"], command: string | undefined) => {
+      const runInCopy = async (check: CheckOutcome["check"], stackLabel: string, command: string | undefined) => {
+        const stackBit = stacks.length > 1 ? { stack: stackLabel } : {};
         if (!command) {
-          checks.push({ check, repo: repo.rel, status: "not configured" });
+          checks.push({ check, repo: repo.rel, ...stackBit, status: "not configured" });
           return true;
         }
-        progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}…`);
+        progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
         const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
         const ok = r.exitCode === 0;
-        checks.push({ check, repo: repo.rel, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail: tail(r.output) }) });
-        if (!ok) failures.push(`${label(repo.rel)}${check} (${command}) failed:\n${tail(r.output)}`);
+        checks.push({ check, repo: repo.rel, ...stackBit, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail: tail(r.output) }) });
+        if (!ok) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${tail(r.output)}`);
         return ok;
       };
-      const builtOk = await runInCopy("build", commands.build);
-      if (builtOk) {
-        if (commands.test && (await runInCopy("tests", commands.test))) anyTestsExecuted = true;
-        await runInCopy("lint", commands.lint);
-      } else {
-        checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "the build failed" });
-        checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "the build failed" });
+      // Every detected stack builds/tests/lints on its own account; a repo
+      // with no detected stack at all keeps the single not-configured pass.
+      const effectiveStacks = stacks.length > 0 ? stacks : [{ kind: "none", label: "", commands: {} as StackCommands }];
+      for (const stack of effectiveStacks) {
+        const builtOk = await runInCopy("build", stack.label, stack.commands.build);
+        if (builtOk) {
+          if (stack.commands.test && (await runInCopy("tests", stack.label, stack.commands.test))) anyTestsExecuted = true;
+          await runInCopy("lint", stack.label, stack.commands.lint);
+        } else {
+          checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
+          checks.push({ check: "lint", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
+        }
       }
 
       // Fail-before proof for this repo's new tests, per file (below). The
@@ -1404,7 +1605,7 @@ async function runGateInner(
       const counted = [...new Set([...testBearingRels, ...reportedHere])]
         .filter((rel) => fs.existsSync(path.join(repo.root, rel)))
         .sort();
-      for (const rel of counted) totalTestCases += countTestCases(readTextFile(repo.root, rel) ?? "");
+      for (const rel of counted) totalTestCases += effectiveCaseCount(readTextFile(repo.root, rel) ?? "");
       const deletedBaseTexts = new Set<string>();
       if (baseSha) {
         for (const rel of testBearingRels) {
@@ -1419,7 +1620,10 @@ async function runGateInner(
         if (!baseFiles.has(rel)) {
           const text = readTextFile(repo.root, rel);
           if (text !== undefined && deletedBaseTexts.has(text)) continue; // a move, not new behaviour
-          toProve.push(rel);
+          // Only a file carrying cases owes proof: a new helper/support
+          // file under a test path is harness (overlaid for every proof),
+          // not a behaviour to prove.
+          if (text !== undefined && effectiveCaseCount(text) > 0) toProve.push(rel);
           continue;
         }
         if (!baseSha) {
@@ -1427,22 +1631,46 @@ async function runGateInner(
           continue;
         }
         const baseText = await readAt(repo.root, baseSha, rel);
-        if (countTestCases(readTextFile(repo.root, rel) ?? "") > countTestCases(baseText ?? "")) toProve.push(rel);
+        if (effectiveCaseCount(readTextFile(repo.root, rel) ?? "") > effectiveCaseCount(baseText ?? "")) toProve.push(rel);
       }
-      if (baseSha && commands.test && toProve.length > 0) {
-        const testCommand = commands.test;
-        const buildCommand = commands.build;
-        // Per-file proofs. Each new test file is overlaid alone on the base
-        // tree — built first, with today's runner config and lockfiles
-        // overlaid — and must fail there on its own account: a baseline run
-        // without it attributes the failure when the base suite is clean,
-        // and a failure naming the file attributes it when the base suite
-        // is already red. One run for the whole set would let a single
-        // genuine failure "prove" vacuous siblings, and a base run that
-        // never builds would die loading build output. Keys are per file:
-        // base + build/test commands + this file's and every config-like
-        // file's contents today.
-        const configRels = changed.filter(isHarnessLike).sort();
+      // Fail-before proof, grouped by the stack that owns each file. Every
+      // group proves on its own base copy: today's harness (config, setup,
+      // mocks, fixtures, helpers, lockfiles — never a proved test file) is
+      // overlaid, the baseline runs with no proved file present, and each
+      // proved file is then overlaid *alone* and must fail there on its own
+      // account beyond the baseline's failures. One run for the whole set
+      // would let a single genuine failure prove vacuous siblings, and a
+      // base run that never builds would die loading build output. Keys are
+      // per file: base + build/test commands + this file's and every
+      // harness file's contents today.
+      const harnessRels = changed.filter((rel) => isHarnessLike(rel) && !toProve.includes(rel)).sort();
+      const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel));
+      if (toProve.length === 0) {
+        const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
+        checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
+      } else {
+      const groups = new Map<number, { stack?: DetectedStack; files: string[] }>();
+      for (const rel of toProve) {
+        const owned = stacks.findIndex((s) => s.commands.test && stackOwnsTest(s.kind, rel));
+        const owner = owned >= 0 ? owned : stacks.findIndex((s) => s.commands.test);
+        const group = groups.get(owner) ?? { stack: owner >= 0 ? stacks[owner] : undefined, files: [] as string[] };
+        group.files.push(rel);
+        groups.set(owner, group);
+      }
+      for (const { stack, files: groupFiles } of groups.values()) {
+        if (!baseSha || !stack?.commands.test) {
+          const detail = !stack?.commands.test ? "no test command configured" : "no base revision recorded";
+          checks.push({ check: "fail-before", repo: repo.rel, ...(stacks.length > 1 && stack ? { stack: stack.label } : {}), status: "skipped", detail });
+          // A contract with behaviours is not proved by a proof that never ran.
+          if ((behaviourCount ?? 0) > 0) failures.push(`${label(repo.rel)}unproven: fail-before proof did not run (${detail})`);
+          continue;
+        }
+        const testCommand = stack.commands.test;
+        const buildCommand = stack.commands.build;
+        const stackLabel = stack.label;
+        const configRels = harnessRels;
+        // Base proofs run against their own cargo target (see repoEnv).
+        const baseEnv = gateCommandEnv(repoEnv(repo.root, `base-${baseSha}`));
         // Proof keys hash bytes, not text: lockfiles routinely exceed the
         // text cap, and an oversize harness file contributing "" would let
         // a changed lockfile ride a proof earned under the old dependencies.
@@ -1452,8 +1680,10 @@ async function runGateInner(
           // never reused under this per-file rule; v2 keys were earned under
           // loose text attribution and are never reused under the delta rule;
           // v3 keys predate the harness predicate and are never reused under it;
-          // v5 keys hash oversize files by bytes instead of as empty text.
-          hash.update("fail-before-per-file-v5\n");
+          // v5 keys hash oversize files by bytes instead of as empty text;
+          // v6 keys exclude other proved files (isolated runs) and are never
+          // reused under the scoped-attribution rule.
+          hash.update("fail-before-per-file-v6\n");
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
           hash.update(testCommand);
@@ -1468,14 +1698,14 @@ async function runGateInner(
         const keyOf = (rel: string) => `${repo.rel}\0${rel}`;
         const results = new Map<string, { proved: boolean; detail?: string }>();
         const uncached: string[] = [];
-        for (const rel of toProve) {
+        for (const rel of groupFiles) {
           if (previous?.failBeforeProofKeys?.[keyOf(rel)] === (await proofKeyFor(rel))) {
             results.set(rel, { proved: true, detail: "cached proof: this exact test failed on the base before" });
           } else {
             uncached.push(rel);
           }
         }
-        if (uncached.length === 0 && toProve.length > 0) progress?.(`gate: fail-before proof cached for ${toProve.length} file(s)…`);
+        if (uncached.length === 0 && groupFiles.length > 0) progress?.(`gate: fail-before proof cached for ${groupFiles.length} file(s)…`);
         if (uncached.length > 0) {
           const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
           try {
@@ -1499,11 +1729,13 @@ async function runGateInner(
                 for (const rel of uncached) results.set(rel, { proved: false, detail: `could not materialise the base tree: ${baseBroken}` });
               }
               if (!baseBroken) {
-              // The base runs use today's harness (runner config, test
-              // files, setup/mocks/fixtures), not the base's: the harness
-              // decides which tests run and against what doubles, and a
-              // proof earned under yesterday's harness says nothing about
-              // today's suite. Deleted harness files are deleted here too.
+              // The base runs use today's harness (runner config, setup,
+              // mocks, fixtures, helpers — never a proved test file), not
+              // the base's: the harness decides which tests run and against
+              // what doubles, and a proof earned under yesterday's harness
+              // says nothing about today's suite. Proved files stay at
+              // their base state until their own run overlays them alone.
+              // Deleted harness files are deleted here too.
               for (const rel of configRels) {
                 const target = path.join(baseRoot, rel);
                 if (!fs.existsSync(path.join(repo.root, rel))) {
@@ -1525,13 +1757,13 @@ async function runGateInner(
               // Files this change adds (not present at the base, and not
               // themselves overlaid as proved tests): a base run that dies
               // loading one of them never executed an assertion.
-              const addedFiles = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel));
+              const addedFiles = addedFilesAll;
               const runBuild = async (): Promise<{ ok: boolean; output: string }> => {
                 if (!buildCommand) return { ok: true, output: "" };
-                const r = await runShell(sandboxCommand(buildCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
+                const r = await runShell(sandboxCommand(buildCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env: baseEnv });
                 return { ok: r.exitCode === 0 && !r.timedOut && !r.aborted, output: r.output };
               };
-              const runSuite = () => runShell(sandboxCommand(testCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env });
+              const runSuite = () => runShell(sandboxCommand(testCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env: baseEnv });
               const built = await runBuild();
               if (!built.ok) {
                 for (const rel of uncached) {
@@ -1542,6 +1774,7 @@ async function runGateInner(
                 }
               } else {
                 const baseline = await runSuite();
+                const baselineFailures = failingTests(baseline.output);
                 for (const rel of uncached) {
                   const shown = shownRepoPath(repo.rel, rel);
                   progress?.(`gate: fail-before proof for ${shown} on the base code…`);
@@ -1585,6 +1818,7 @@ async function runGateInner(
                         declaredNames: declaredTestNames(content),
                         baseDeclaredNames: baseContent ? declaredTestNames(baseContent) : new Set<string>(),
                         onlyRemovals: baseContent !== null && onlyRemovals(baseContent, content),
+                        baselineFailures,
                         addedFiles,
                         changedFiles: changed,
                       });
@@ -1622,7 +1856,7 @@ async function runGateInner(
           }
         }
         let allProved = true;
-        for (const rel of toProve) {
+        for (const rel of groupFiles) {
           const res = results.get(rel) ?? { proved: false, detail: "proof did not run" };
           if (!res.proved) allProved = false;
           failBefore.push({
@@ -1634,22 +1868,13 @@ async function runGateInner(
         checks.push({
           check: "fail-before",
           repo: repo.rel,
+          ...(stacks.length > 1 ? { stack: stackLabel } : {}),
           status: allProved ? "passed" : "failed",
           command: testCommand,
           ...(uncached.length === 0 ? { detail: "cached proof" } : {}),
         });
-      } else {
-        const detail = !commands.test
-          ? "no test command configured"
-          : toProve.length === 0
-            ? "no new tests to prove"
-            : "no base revision recorded";
-        checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
-        // A contract with behaviours is not proved by a proof that never ran.
-        if ((behaviourCount ?? 0) > 0 && toProve.length > 0) {
-          failures.push(`${label(repo.rel)}unproven: fail-before proof did not run (${detail})`);
-        }
-      }
+      } // groups loop
+      } // toProve.length > 0
     } finally {
       fs.rmSync(copyRoot, { recursive: true, force: true });
     }

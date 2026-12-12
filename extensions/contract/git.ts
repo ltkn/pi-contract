@@ -3,7 +3,7 @@
  * it, copying it for the gate and for ct_try, and running one bounded shell
  * command. No state lives here; callers keep their own.
  */
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -180,21 +180,43 @@ export async function headSha(cwd: string): Promise<string | null> {
   return exitCode === 0 && /^[0-9a-f]{7,40}$/.test(sha) ? sha : null;
 }
 
+/** The work-tree top level of `root`, or undefined when it is in no work tree. Synchronous: rev-parse is a few milliseconds and config validation is synchronous. */
+export function worktreeTopLevel(root: string): string | undefined {
+  try {
+    const r = spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] });
+    const top = r.status === 0 ? String(r.stdout ?? "").trim() : "";
+    return top ? realPathOrSelf(top) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Why `root` cannot serve as a Contract repository — missing, not a
- * directory, or not a git work tree — or undefined when it can. The one
- * check every entry point (config notes, ct_try copies, planning, freeze)
- * consumes, so a non-git folder or a typo'd sibling is named up front
- * instead of silently copying empty or dying mid-copy.
+ * directory, not a git work tree, or merely a subdirectory of one — or
+ * undefined when it can. Contract's listings, copies and state all assume
+ * the project *is* a repository root: from a subdirectory, `ls-files`
+ * scopes to the subtree while `diff` answers root-relative, and the gate
+ * would judge (and possibly PASS) the wrong tree. Refusing by name at
+ * this one predicate — consumed by config notes, ct_try copies, planning
+ * and freeze alike — replaces that silent incoherence with one message.
  */
-export async function repoProblem(root: string): Promise<string | undefined> {
+export function repoRootProblem(root: string): string | undefined {
   try {
     if (!fs.statSync(root).isDirectory()) return `${root} is not a directory`;
   } catch {
     return `${root} does not exist`;
   }
-  const r = await git(root, ["rev-parse", "--is-inside-work-tree"], { allowFail: true });
-  return r.exitCode === 0 && r.stdout.trim() === "true" ? undefined : `${root} is not a git work tree`;
+  const top = worktreeTopLevel(root);
+  if (!top) return `${root} is not a git work tree`;
+  if (top !== realPathOrSelf(root)) {
+    return `${root} is not a repository root (the work tree root is ${top}) — launch Pi at the repository root`;
+  }
+  return undefined;
+}
+
+export async function repoProblem(root: string): Promise<string | undefined> {
+  return repoRootProblem(root);
 }
 
 /**
@@ -296,6 +318,10 @@ function gitEnv(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<st
  * throws: there is no safe fallback base.
  */
 export async function freezeBase(cwd: string): Promise<{ sha: string | null; dirtyFiles: string[] }> {
+  // One predicate for every entry point: a subdirectory launch snapshots a
+  // subtree-scoped tree and the gate's listings would disagree with it.
+  const rootProblem = repoRootProblem(cwd);
+  if (rootProblem) throw new Error(`${rootProblem} — Contract cannot snapshot a base there`);
   const head = await headSha(cwd);
   const status = await git(cwd, ["status", "--porcelain", "-z"], { allowFail: true });
   // A status that could not run is not a clean tree: falling back to HEAD
@@ -617,25 +643,39 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
     }
   };
   walk(src, 0);
-  // A root Python environment is the project's install: link it whole, or
-  // the copy's interpreter has none of the project's packages. In mirror
-  // mode only site-packages is per-entry (so `.pth` editable installs can
-  // be repointed); the rest stays linked whole.
+  // A root Python environment is the project's install, mirrored per entry
+  // — never linked whole. A whole-venv (or whole-`bin`) link lets the
+  // interpreter resolve its prefix through the link into the *real* venv,
+  // so editable installs in the copy import the real tree and a gate or
+  // trier copy silently judges the wrong code. A real `bin/` directory of
+  // per-entry links plus a real `pyvenv.cfg` keeps prefix resolution in
+  // the copy (verified against CPython's getpath); site-packages mirrors
+  // per entry so `.pth`/PEP 660 finders can be repointed at the copy.
   for (const name of [".venv", "venv"]) {
     const from = path.join(src, name);
     const to = path.join(dest, name);
     try {
       if (!fs.statSync(from).isDirectory()) continue;
-      if (!remap) {
-        fs.mkdirSync(path.dirname(to), { recursive: true });
-        fs.symlinkSync(from, to, "dir");
-        continue;
-      }
       fs.mkdirSync(to, { recursive: true });
       for (const entry of fs.readdirSync(from)) {
         const entryFrom = path.join(from, entry);
         const entryTo = path.join(to, entry);
-        if (entry !== "lib") {
+        if (entry === "pyvenv.cfg") {
+          try {
+            fs.copyFileSync(entryFrom, entryTo);
+          } catch {
+            mirrorEntry(entryFrom, entryTo);
+          }
+          continue;
+        }
+        if (entry === "bin" || entry === "Scripts") {
+          fs.mkdirSync(entryTo, { recursive: true });
+          for (const binEntry of fs.readdirSync(entryFrom)) {
+            mirrorEntry(path.join(entryFrom, binEntry), path.join(entryTo, binEntry));
+          }
+          continue;
+        }
+        if (entry !== "lib" && entry !== "lib64" && entry !== "Lib") {
           mirrorEntry(entryFrom, entryTo);
           continue;
         }

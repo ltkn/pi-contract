@@ -2,9 +2,9 @@
  * `.pi/contract/config.json`: the few knobs Contract has. Unknown keys are
  * named back to the human through `notes`, never silently ignored.
  */
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { repoRootProblem } from "./git.ts";
 import { isSiblingRel, stateRoot } from "./state.ts";
 import type { CommandOverrides } from "./stack.ts";
 
@@ -109,26 +109,9 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
         workspace.push(entry);
         // Name a sibling that cannot be copied/measured, at config-read
         // time (notes surface at session start and on refresh), not as a
-        // raw copy error deep inside ct_try.
+        // raw copy error deep inside ct_try. The one root predicate.
         const root = path.resolve(cwd, entry);
-        let problem: string | undefined;
-        try {
-          fs.statSync(root);
-        } catch {
-          problem = `${root} does not exist`;
-        }
-        if (!problem) {
-          try {
-            const inside = execFileSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], {
-              encoding: "utf8",
-              timeout: 5_000,
-              stdio: ["ignore", "pipe", "ignore"],
-            });
-            if (inside.trim() !== "true") problem = `${root} is not a git work tree`;
-          } catch {
-            problem = `${root} is not a git work tree`;
-          }
-        }
+        const problem = repoRootProblem(root);
         if (problem) notes.push(`config workspace entry "${entry}" (${problem}) — ct_try will refuse with this named until it is fixed`);
       } else notes.push(`config workspace entry ${JSON.stringify(entry)} is not a plain "../name" sibling and is ignored`);
     }

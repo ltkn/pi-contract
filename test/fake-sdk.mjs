@@ -49,7 +49,29 @@ export const SettingsManager = {
 };
 export const ModelRuntime = {
   async create() {
-    return { getModel: () => ({}) };
+    const configs = new Map();
+    const natives = new Map();
+    return {
+      registerProvider(id, config) {
+        configs.set(id, config);
+        globalThis.__contractRegisteredProviders = [...(globalThis.__contractRegisteredProviders ?? []), id];
+      },
+      registerNativeProvider(provider) {
+        natives.set(provider?.id ?? provider?.name, provider);
+        globalThis.__contractRegisteredProviders = [...(globalThis.__contractRegisteredProviders ?? []), provider?.id ?? provider?.name];
+      },
+      getModel(providerId, modelId) {
+        const config = configs.get(providerId);
+        if (config) {
+          const models = config.models ?? [];
+          return models.some((m) => (typeof m === "string" ? m === modelId : m?.id === modelId)) ? { provider: providerId, id: modelId } : undefined;
+        }
+        if (natives.has(providerId)) return { provider: providerId, id: modelId };
+        // A bare runtime with no registrations anywhere resolves nothing,
+        // like the real SDK: tests that need a model register it.
+        return globalThis.__contractFakeModels?.[`${providerId}/${modelId}`];
+      },
+    };
   },
 };
 export function getAgentDir() {

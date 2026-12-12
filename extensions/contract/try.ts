@@ -52,8 +52,46 @@ export interface TrySdk {
   DefaultResourceLoader: new (options: Record<string, unknown>) => FreshLoader;
   SessionManager: { create(cwd: string, dir: string): unknown; inMemory(): unknown };
   SettingsManager: { create(cwd: string, agentDir: string, options?: { projectTrusted?: boolean }): unknown };
-  ModelRuntime: { create(options?: { agentDir?: string }): Promise<{ getModel(p: string, id: string): unknown }> };
+  ModelRuntime: {
+    create(options?: { agentDir?: string }): Promise<{
+      getModel(p: string, id: string): unknown;
+      registerProvider?: (id: string, config: unknown) => void;
+      registerNativeProvider?: (provider: unknown) => void;
+    }>;
+  };
   getAgentDir(): string;
+}
+
+/** One provider registration carried from the asking session into a fresh runtime (config form or native Provider form). */
+export interface ProviderRegistration {
+  id: string;
+  config?: unknown;
+  provider?: unknown;
+}
+
+/**
+ * The asking session's provider registrations, read through the public
+ * registry getters. Extension-registered providers (custom gateways, local
+ * providers) exist only on the asking session's runtime instance — a fresh
+ * ModelRuntime without them resolves no model at all, which made ct_try /
+ * ct_explore fail outright for exactly those users.
+ */
+export function providerRegistrationsOf(ctx: unknown): ProviderRegistration[] {
+  try {
+    const registry = (ctx as { modelRegistry?: {
+      getRegisteredProviderIds?: () => readonly string[];
+      getRegisteredProviderConfig?: (id: string) => unknown;
+      getRegisteredNativeProvider?: (id: string) => unknown;
+    } }).modelRegistry;
+    if (!registry?.getRegisteredProviderIds) return [];
+    return registry.getRegisteredProviderIds().map((id) => ({
+      id,
+      config: registry.getRegisteredProviderConfig?.(id),
+      provider: registry.getRegisteredNativeProvider?.(id),
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export async function loadSdk(): Promise<TrySdk> {
@@ -156,7 +194,14 @@ export async function createFreshLoader(
   return { loader, settingsManager };
 }
 
-/** Create a guarded fresh SDK session (ct_try/ct_explore share this one path). */
+/**
+ * Create a guarded fresh SDK session (ct_try/ct_explore share this one path).
+ * The asking session's provider registrations are replayed into the fresh
+ * runtime first — without them an extension-registered provider's model
+ * cannot resolve here at all. A model that still cannot resolve falls back
+ * to the session default and is reported (`unresolvedModel`), never thrown
+ * into the answer text.
+ */
 export async function createFreshSession(
   sdk: TrySdk,
   options: {
@@ -166,14 +211,25 @@ export async function createFreshSession(
     guardFactory: FreshLoaderOptions["guardFactory"];
     tools: string[];
     modelRef?: string;
+    registrations?: readonly ProviderRegistration[];
   },
-): Promise<{ session: TrySdkSession }> {
+): Promise<{ session: TrySdkSession; unresolvedModel?: string }> {
   const agentDir = sdk.getAgentDir();
   const runtime = await sdk.ModelRuntime.create({ agentDir });
+  for (const reg of options.registrations ?? []) {
+    try {
+      if (reg.provider && typeof runtime.registerNativeProvider === "function") runtime.registerNativeProvider(reg.provider);
+      else if (reg.config && typeof runtime.registerProvider === "function") runtime.registerProvider(reg.id, reg.config);
+    } catch {
+      /* a registration that will not replay: resolution below decides */
+    }
+  }
   const slash = options.modelRef?.indexOf("/") ?? -1;
   const model =
     options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
-  if (options.modelRef && !model) throw new Error(`unknown model ${options.modelRef}`);
+  // Unresolved falls back to the session-default model (no `model` option
+  // below) and is surfaced to the caller as a note, never thrown.
+  const unresolvedModel = options.modelRef && slash > 0 && !model ? options.modelRef : undefined;
   const { loader, settingsManager } = await createFreshLoader(sdk, {
     cwd: options.cwd,
     agentDir,
@@ -191,12 +247,14 @@ export async function createFreshSession(
     resourceLoader: loader,
     sessionManager: sdk.SessionManager.inMemory(),
   });
-  return { session: created.session };
+  return { session: created.session, ...(unresolvedModel ? { unresolvedModel } : {}) };
 }
 
 export interface FreshRunResult {
   answer: string;
   stoppedBy?: "steps" | "time" | "aborted";
+  /** The asking session's model could not resolve in the fresh runtime; the default model ran instead. */
+  unresolvedModel?: string;
   ms: number;
   provider?: string;
   model?: string;
@@ -220,6 +278,7 @@ export async function runFreshSession(options: {
   guardFactory: FreshLoaderOptions["guardFactory"];
   tools: string[];
   modelRef?: string;
+  registrations?: readonly ProviderRegistration[];
   promptText: string;
   label: string;
   steerText: string;
@@ -265,8 +324,10 @@ export async function runFreshSession(options: {
       guardFactory: options.guardFactory,
       tools: options.tools,
       modelRef: options.modelRef,
+      registrations: options.registrations,
     });
     session = created.session;
+    if (created.unresolvedModel) result.unresolvedModel = created.unresolvedModel;
     if (stoppedBy) void Promise.resolve(session.abort()).catch(() => {});
     const unsubscribe = session.subscribe((ev: any) => {
       if (ev.type === "tool_execution_start") {
@@ -315,10 +376,12 @@ export async function runFreshSession(options: {
       unsubscribe();
     }
     result.answer = texts.join("\n").trim() || lastAnswer;
+    if (result.unresolvedModel) result.answer = `(model ${result.unresolvedModel} unavailable in the fresh session — ran on the default model)\n\n${result.answer}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } catch (e) {
     // Salvage whatever the sub-session managed to say before the failure/stop.
     result.answer = result.answer || texts.join("\n").trim() || lastAnswer || `${options.label} failed: ${e instanceof Error ? e.message : String(e)}`;
+    if (result.unresolvedModel) result.answer = `(model ${result.unresolvedModel} unavailable in the fresh session — ran on the default model)\n\n${result.answer}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } finally {
     deadline.cancel();
@@ -425,11 +488,38 @@ export interface RunTryOptions {
   timeoutSec?: number;
   signal?: AbortSignal;
   modelRef?: string;
+  registrations?: readonly ProviderRegistration[];
   siblings?: { rel: string; root: string }[];
   maxCopyBytes?: number;
   onActivity?: (text: string) => void;
   /** Injectable SDK for tests; production always loads Pi's own. */
   sdk?: TrySdk;
+}
+
+/**
+ * Private build-tool caches for a scratch run, redirected by env: the real
+ * caches stay untouched (a trier must not poison later builds), and every
+ * mainstream tool has a somewhere writable to lock/download — Maven via
+ * MAVEN_OPTS' local-repo property (its settings.xml mirrors still apply),
+ * NuGet/Bundler/Gem via their package-dir env vars.
+ */
+export function tryCacheEnv(cacheRoot: string): Record<string, string> {
+  return {
+    CARGO_HOME: path.join(cacheRoot, "cargo"),
+    GOPATH: path.join(cacheRoot, "go"),
+    GOCACHE: path.join(cacheRoot, "go-build"),
+    GRADLE_USER_HOME: path.join(cacheRoot, "gradle"),
+    MAVEN_USER_HOME: path.join(cacheRoot, "maven"),
+    MAVEN_OPTS: `-Dmaven.repo.local=${path.join(cacheRoot, "maven", "repository")}`,
+    NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
+    PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
+    UV_CACHE_DIR: path.join(cacheRoot, "uv"),
+    PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
+    XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
+    NUGET_PACKAGES: path.join(cacheRoot, "nuget"),
+    GEM_HOME: path.join(cacheRoot, "gem"),
+    BUNDLE_PATH: path.join(cacheRoot, "bundler"),
+  };
 }
 
 // At most two scratch copies at once: parallel ct_try calls are invited by
@@ -532,17 +622,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
   // guard): the real caches stay untouched, and cargo/go/gradle locks have
   // somewhere writable to live.
   const cacheRoot = path.join(tmpRoot, ".contract-cache");
-  const cacheEnv: Record<string, string> = {
-    CARGO_HOME: path.join(cacheRoot, "cargo"),
-    GOPATH: path.join(cacheRoot, "go"),
-    GOCACHE: path.join(cacheRoot, "go-build"),
-    GRADLE_USER_HOME: path.join(cacheRoot, "gradle"),
-    NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
-    PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
-    UV_CACHE_DIR: path.join(cacheRoot, "uv"),
-    PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
-    XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
-  };
+  const cacheEnv: Record<string, string> = tryCacheEnv(cacheRoot);
   for (const dir of Object.values(cacheEnv)) fs.mkdirSync(dir, { recursive: true });
   // The controller is the signal every long copy step checks, so an abort
   // is never decorative during the heaviest phase. (The session run's own
@@ -604,6 +684,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv, maxSteps: options.maxSteps }),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
       modelRef: options.modelRef,
+      registrations: options.registrations,
       promptText: tryBrief(options.question, options.maxSteps),
       label: "ct_try",
       steerText: "Budget spent: answer now, in the Commands / Result / Conclusion form, from what you have.",

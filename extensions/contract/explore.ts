@@ -10,7 +10,7 @@ import path from "node:path";
 import { landingPath, realPathOrSelf } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
 import { isCredentialWord } from "./risk.ts";
-import { runFreshSession, type TrySdk } from "./try.ts";
+import { runFreshSession, type ProviderRegistration, type TrySdk } from "./try.ts";
 
 export interface ExploreResult {
   answer: string;
@@ -66,6 +66,7 @@ export async function runExplore(options: {
   timeoutSec?: number;
   signal?: AbortSignal;
   modelRef?: string;
+  registrations?: readonly ProviderRegistration[];
   onActivity?: (text: string) => void;
   /** Injectable SDK for tests; production always loads Pi's own. */
   sdk?: TrySdk;
@@ -78,6 +79,7 @@ export async function runExplore(options: {
     guardFactory: exploreGuardFactory(options.roots, options.maxSteps),
     tools: ["read", "grep", "find", "ls"],
     modelRef: options.modelRef,
+    registrations: options.registrations,
     promptText: exploreBrief(options.question, options.maxSteps),
     label: "ct_explore",
     steerText: "Budget spent: answer now, in the Answer / Files / Uncertainties form, from what you have.",

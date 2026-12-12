@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, effectiveCaseCount, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, forgetDecidedCommands } from "../extensions/contract/dialog.ts";
@@ -14,7 +14,7 @@ import { cacheRoots, sandboxCommand, tempRoots } from "../extensions/contract/sa
 import { commandRisk } from "../extensions/contract/risk.ts";
 import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, linkInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
-import { detectCommands } from "../extensions/contract/stack.ts";
+import { detectStacks } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, doneWhenOverflow, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
 
 function tempRepo(): string {
@@ -24,6 +24,11 @@ function tempRepo(): string {
   git("config", "user.email", "test@local");
   git("config", "user.name", "test");
   return dir;
+}
+
+/** First-stack view for single-stack fixtures (the gate itself runs every detected stack). */
+function detectCommands(dir: string, overrides: Parameters<typeof detectStacks>[1] = {}, changedPaths: string[] = []) {
+  return detectStacks(dir, overrides, changedPaths)[0]?.commands ?? {};
 }
 
 function commitAll(dir: string, message: string): string {
@@ -102,12 +107,68 @@ test("sessionKey prefers the session id over the per-process counter for file-le
   assert.notEqual(sessionKey(mk("aaa")), sessionKey(mk("bbb")), "two ephemeral processes never collide");
 });
 
+test("commandRisk judges canonical spellings: option values are not subcommands", () => {
+  const risk = (command: string) => commandRisk(command, { cwd: "/x", writableRoots: ["/x"], sandboxed: true });
+  for (const cmd of [
+    "kubectl -n prod apply -f k8s.yaml",
+    "kubectl --namespace prod delete pod x",
+    "docker --context prod push img",
+    "terraform -chdir infra apply",
+    "npm --prefix ../sib install",
+    "pnpm --filter web add react",
+    "yarn --cwd sub install",
+    "python3 -m pip install requests",
+    "npm exec --yes create-vite@latest x",
+    "uvx ruff check",
+    "aws --region eu s3 sync src s3://b/",
+    "aws --profile p ec2 terminate-instances --instance-ids i-1",
+    "helm upgrade --install app ./chart",
+    "kubectl -n prod rollout restart deploy/web",
+  ]) {
+    assert.ok(risk(cmd), `${cmd} must be judged`);
+  }
+  // Read-only forms stay unasked, git reads included.
+  for (const cmd of [
+    "kubectl -n prod get pods",
+    "aws --region eu s3 ls",
+    "git stash list",
+    "git stash show",
+    "git tag -l 'v*'",
+    "git tag --points-at HEAD",
+    "git clean -n",
+    "git clean -ndx",
+    "git worktree list",
+    "swift --version",
+  ]) {
+    assert.equal(risk(cmd), undefined, `${cmd} must not ask`);
+  }
+  // .git writers that used to die sandboxed now ask as sandbox-incompatible.
+  for (const cmd of ["git remote update origin", "git worktree add ../exp HEAD", "git update-index --refresh", "git submodule update --init"]) {
+    const r = risk(cmd);
+    assert.ok(r, `${cmd} must be judged`);
+    assert.equal(r?.sandboxIncompatible, true, `${cmd} cannot run inside the sandbox`);
+  }
+  // Approved userland installs stay sandbox-compatible; system ones cannot.
+  assert.equal(risk("npm install")?.sandboxIncompatible, undefined);
+  assert.match(risk("npm install")?.reason ?? "", /installs software \(npm\)/);
+  assert.equal(risk("brew install wget")?.sandboxIncompatible, true);
+  assert.equal(risk("swift build")?.sandboxIncompatible, true);
+  assert.match(risk("swift test")?.reason ?? "", /self-sandboxing/);
+});
+
 test("repoProblem names missing and non-git roots, and passes a work tree", async () => {
   const gitDir = tempRepo();
   assert.equal(await repoProblem(gitDir), undefined);
   const plain = fs.mkdtempSync(path.join(os.tmpdir(), "contract-plain-"));
   assert.match((await repoProblem(plain)) ?? "", /not a git work tree/);
   assert.match((await repoProblem(path.join(plain, "missing"))) ?? "", /does not exist/);
+  // A subdirectory of a work tree is not a Contract root: listings from
+  // there scope incoherently (ls-files subtree vs root-relative diff).
+  const sub = path.join(gitDir, "backend");
+  fs.mkdirSync(sub, { recursive: true });
+  assert.match((await repoProblem(sub)) ?? "", /not a repository root/, "subdir launches refuse by name");
+  assert.match((await repoProblem(sub)) ?? "", /work tree root is/);
+  await assert.rejects(freezeBase(sub), /not a repository root/, "freeze refuses a subdirectory base too");
   fs.rmSync(gitDir, { recursive: true, force: true });
   fs.rmSync(plain, { recursive: true, force: true });
 });
@@ -117,6 +178,21 @@ test("cacheRoots follow tool env overrides, lock file included", () => {
   for (const expected of ["/x/cargo/registry", "/x/cargo/.package-cache", "/x/go/pkg/mod", "/x/npm", "/x/cache/pip", "/x/cache/uv"]) {
     assert.ok(roots.includes(expected), `${expected} in ${roots.join(", ")}`);
   }
+  // Sandboxed installs write their stores/caches; sandboxed Maven needs its
+  // wrapper downloads dir (Gradle's has always been granted).
+  const home = os.homedir();
+  for (const suffix of [".m2/wrapper", ".pnpm-store", ".bun/install/cache"]) {
+    assert.ok(roots.some((r) => r.endsWith(suffix)), `${suffix} granted`);
+  }
+  assert.ok(roots.some((r) => r.endsWith("pnpm/store")), "pnpm store granted");
+  assert.ok(roots.some((r) => r.endsWith(".cache/yarn")) || roots.includes("/x/cache/yarn"), "yarn cache granted");
+  void home;
+});
+
+test("sandbox profile allows standard stream redirections", () => {
+  const wrapped = sandboxCommand("echo out > /dev/stderr", "/tmp/x", ["/tmp/x"], "seatbelt");
+  assert.match(wrapped, /literal "\/dev\/stderr"/);
+  assert.match(wrapped, /literal "\/dev\/stdout"/);
 });
 
 test("trier prompt and briefs state the sandbox and step budget as they are", () => {
@@ -142,6 +218,12 @@ test("linkInstalls mirrors absolute install links and .pth files at the scratch 
   fs.mkdirSync(site, { recursive: true });
   fs.writeFileSync(path.join(site, "editable.pth"), `${realSib}\n`);
   fs.writeFileSync(path.join(site, "somepkg.py"), "x = 1\n");
+  // A venv whose bin/ is linked whole resolves its prefix into the real
+  // venv (the interpreter then imports the real tree from a copy).
+  const venvBin = path.join(realMain, ".venv", "bin");
+  fs.mkdirSync(venvBin, { recursive: true });
+  fs.writeFileSync(path.join(realMain, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+  fs.symlinkSync("/usr/bin/python3", path.join(venvBin, "python"), "file");
   const remap = new Map([
     [realMain, mirrorMain],
     [realSib, mirrorSib],
@@ -150,7 +232,44 @@ test("linkInstalls mirrors absolute install links and .pth files at the scratch 
   assert.equal(fs.readlinkSync(path.join(mirrorMain, "node_modules", "pkg")), path.join(mirrorSib, "pkg"));
   assert.equal(fs.readFileSync(path.join(mirrorMain, ".venv/lib/python3.12/site-packages/editable.pth"), "utf8"), `${mirrorSib}\n`);
   assert.equal(fs.lstatSync(path.join(mirrorMain, ".venv", "lib")).isDirectory(), true);
+  // bin/ is a real directory of per-entry links and pyvenv.cfg a real
+  // file, so the mirrored interpreter's prefix resolves into the copy.
+  const mirrorBin = path.join(mirrorMain, ".venv", "bin");
+  assert.equal(fs.lstatSync(mirrorBin).isDirectory(), true);
+  assert.equal(fs.lstatSync(mirrorBin).isSymbolicLink(), false, "bin must not be one whole link into the real venv");
+  assert.equal(fs.readlinkSync(path.join(mirrorBin, "python")), "/usr/bin/python3");
+  assert.equal(fs.lstatSync(path.join(mirrorMain, ".venv", "pyvenv.cfg")).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(path.join(mirrorMain, ".venv", "pyvenv.cfg"), "utf8"), "home = /usr/bin\n");
   fs.rmSync(base, { recursive: true, force: true });
+});
+
+test("a mirrored venv interpreter imports the copy's code, not the real tree's", () => {
+  // Real venv + editable .pth: the copy must answer for its own (older)
+  // src. Guards the fail-before base copy for editable-install projects.
+  let probe: string;
+  try {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "contract-venvprobe-"));
+    const real = path.join(base, "proj");
+    const mirror = path.join(base, "mirror");
+    const srcPkg = path.join(real, "src", "mypkg");
+    fs.mkdirSync(srcPkg, { recursive: true });
+    fs.writeFileSync(path.join(srcPkg, "__init__.py"), "VALUE = 'new'\n");
+    execFileSync("python3", ["-m", "venv", path.join(real, ".venv")], { stdio: "pipe", timeout: 120_000 });
+    const siteDir = execFileSync(path.join(real, ".venv/bin/python"), ["-c", "import site;print(site.getsitepackages()[0])"], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(siteDir, "editable.pth"), `${path.join(real, "src")}\n`);
+    const mirrorPkg = path.join(mirror, "src", "mypkg");
+    fs.mkdirSync(mirrorPkg, { recursive: true });
+    fs.writeFileSync(path.join(mirrorPkg, "__init__.py"), "VALUE = 'old'\n");
+    linkInstalls(real, mirror, new Map([[real, mirror]]));
+    probe = execFileSync(path.join(mirror, ".venv/bin/python"), ["-c", "import mypkg;print(mypkg.VALUE);print(mypkg.__file__)"], { encoding: "utf8", timeout: 30_000 });
+    assert.match(probe, /^old\n/, "copy imports its own src");
+    assert.ok(probe.includes(mirror), "module file is inside the copy");
+    fs.rmSync(base, { recursive: true, force: true });
+  } catch (err) {
+    // No usable python3/venv on this machine: the mechanism is untestable here.
+    if ((err as { code?: unknown }).code === "ENOENT") return;
+    throw err;
+  }
 });
 
 test("config extra truncation is named, not silent", () => {
@@ -291,7 +410,9 @@ test("detectCommands finds Gradle, subpackage suites, scaffold placeholders and 
   fs.mkdirSync(path.join(py, ".venv/bin"), { recursive: true });
   fs.writeFileSync(path.join(py, ".venv/bin/python"), "");
   found = detectCommands(py);
-  assert.equal(found.test, ".venv/bin/python -m pytest -q");
+  // An empty pyproject evidences no runner: unittest is the stdlib floor,
+  // never an uninstalled pytest the project never declared.
+  assert.equal(found.test, ".venv/bin/python -m unittest discover");
   fs.rmSync(py, { recursive: true, force: true });
 });
 
@@ -377,6 +498,24 @@ test("counting sees real cases in every framework form, and none hiding in comme
   // Java/C#: disabled annotations before the test annotation count out; Theory rows count.
   assert.equal(countTestCases("@Disabled\n@Test\nvoid a() {}\n@Test\nvoid b() {}\n"), 1);
   assert.equal(countTestCases("[Theory]\n[InlineData(1)]\n[InlineData(2)]\npublic void B() {}\n[Fact(Skip = \"x\")]\npublic void C() {}\n"), 2);
+  // Executed rows, not call sites: the idiomatic table forms in each stack.
+  assert.equal(
+    countTestCases("func TestAdd(t *testing.T) {\ntests := []struct{ name string; in int; want int }{\n{\"a\", 1, 3},\n{\"b\", 2, 4},\n{\"c\", 3, 6},\n{\"d\", 4, 8},\n}\nfor _, tt := range tests { t.Run(tt.name, func(t *testing.T) {}) }\n}\n"),
+    5,
+    "Go: func + 4 table rows",
+  );
+  assert.equal(countTestCases("@ParameterizedTest\n@CsvSource({\"1, 3\", \"2, 4\", \"3, 6\", \"4, 8\"})\nvoid adds(int a, int want) {}\n"), 4, "Java: @CsvSource rows");
+  assert.equal(countTestCases("@ParameterizedTest\n@ValueSource(ints = {1, 2, 3})\nvoid adds(int a) {}\n"), 3, "Java: @ValueSource elements");
+  assert.equal(
+    countTestCases("@ParameterizedTest\n@MethodSource(\"cases\")\nvoid adds(int a) {}\nstatic java.util.stream.Stream<Integer> cases() { return java.util.stream.Stream.of(1, 2, 3); }\n"),
+    3,
+    "Java: @MethodSource literal provider rows",
+  );
+  assert.equal(countTestCases("const cases = [[1,3],[2,4],[3,6]];\ntest.each(cases)('adds', () => {});\n"), 3, "JS: .each(variable) rows");
+  assert.equal(countTestCases("CASES = [(1, 3), (2, 4), (3, 6)]\n@pytest.mark.parametrize('a,expected', CASES)\ndef test_adds(a, expected):\n    assert True\n"), 3, "Python: parametrize(variable) rows");
+  // Declaration-free script: assertions are its cases (effective count only).
+  assert.equal(effectiveCaseCount("assert.equal(1, 1);\nassert.equal(2, 2);\n"), 2);
+  assert.equal(countTestCases("assert.equal(1, 1);\n"), 0, "raw case counting still sees no declarations");
 });
 
 test("doneWhenOverflow names truncation instead of dropping behaviours silently", () => {
@@ -587,11 +726,17 @@ test("detectCommands runs the touched subpackage, and declared workspaces run wo
     fs.writeFileSync(path.join(mono, sub, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
   }
   assert.equal(detectCommands(mono, {}, ["packages/core/src/app.mjs"]).test, "npm --prefix packages/core run test");
-  assert.equal(
-    detectCommands(mono, {}, ["apps/web/x.ts", "packages/core/y.ts"]).test,
-    "npm --prefix apps/web run test && npm --prefix packages/core run test",
+  // Per-stack detection: touched subpackages are separate stacks (the gate
+  // runs each), never one &&-chained command under a single test key.
+  assert.deepEqual(
+    detectStacks(mono, {}, ["apps/web/x.ts", "packages/core/y.ts"]).map((s) => s.label),
+    ["apps/web", "packages/core"],
   );
-  assert.equal(detectCommands(mono).test, "npm --prefix apps/web run test", "no changed paths keeps the first-suite fallback");
+  assert.deepEqual(
+    detectStacks(mono).map((s) => s.label),
+    ["apps/web", "packages/core"],
+    "no changed paths runs every subpackage suite, not just the first",
+  );
   fs.rmSync(mono, { recursive: true, force: true });
 
   const ws = tempRepo();
@@ -604,6 +749,48 @@ test("detectCommands runs the touched subpackage, and declared workspaces run wo
   fs.writeFileSync(path.join(ws, "package-lock.json"), "{}");
   assert.equal(detectCommands(ws).test, "npm run test --workspaces --if-present");
   fs.rmSync(ws, { recursive: true, force: true });
+});
+
+test("detectStacks finds go.work modules, top-level subpackages, wrappers and hybrid stacks", () => {
+  // go.work root with module subdirs and no root go.mod.
+  const gow = tempRepo();
+  fs.writeFileSync(path.join(gow, "go.work"), "go 1.22\n\nuse (\n\t./core\n\t./api\n)\n");
+  for (const m of ["core", "api"]) {
+    fs.mkdirSync(path.join(gow, m), { recursive: true });
+    fs.writeFileSync(path.join(gow, m, "go.mod"), "module example.com/x\n");
+  }
+  const goStacks = detectStacks(gow);
+  assert.deepEqual(goStacks.map((s) => s.label), ["core", "api"], "one stack per go.work module");
+  assert.equal(goStacks[0].commands.test, "cd core && go test ./...");
+  assert.equal(stackOwnsTest("go", "core/add_test.go"), true);
+  fs.rmSync(gow, { recursive: true, force: true });
+
+  // Top-level web/ + api/ subpackages, no root workspaces declaration.
+  const mono = tempRepo();
+  fs.writeFileSync(path.join(mono, "package.json"), JSON.stringify({ scripts: {} }));
+  for (const sub of ["web", "api"]) {
+    fs.mkdirSync(path.join(mono, sub), { recursive: true });
+    fs.writeFileSync(path.join(mono, sub, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  }
+  assert.deepEqual(detectStacks(mono, {}, ["web/src/x.ts"]).map((s) => s.label), ["web"], "touched top-level subpackage selected");
+  fs.rmSync(mono, { recursive: true, force: true });
+
+  // Maven wrapper preferred, like Gradle's.
+  const mv = tempRepo();
+  fs.writeFileSync(path.join(mv, "pom.xml"), "");
+  fs.writeFileSync(path.join(mv, "mvnw"), "");
+  assert.equal(detectStacks(mv)[0]?.commands.test, "./mvnw test");
+  fs.rmSync(mv, { recursive: true, force: true });
+
+  // Hybrid repo: node + python stacks coexist (no precedence merge).
+  const hy = tempRepo();
+  fs.writeFileSync(path.join(hy, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(hy, "pytest.ini"), "");
+  const kinds = detectStacks(hy).map((s) => s.kind);
+  assert.ok(kinds.includes("node") && kinds.includes("python"), `both stacks detected: ${kinds.join(",")}`);
+  assert.equal(stackOwnsTest("python", "tests/test_api.py"), true);
+  assert.equal(stackOwnsTest("python", "web/x.test.ts"), false);
+  fs.rmSync(hy, { recursive: true, force: true });
 });
 
 test("missingAddedFile names the added file a fail-before run died loading, and nothing else", () => {
@@ -691,6 +878,12 @@ test("compileFailure names the compile/load deaths of every detected stack", () 
   }
   // Assertion-shaped output is not a compile death.
   assert.equal(compileFailure("AssertionError: 1 !== 3\nthread 'adds' panicked at tests/add.rs:3:11:\nassertion `left == right` failed\n"), false);
+  // Cargo ends every failing test run with this trailer; it is not a death.
+  assert.equal(
+    compileFailure("test tests::adds ... FAILED\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass '--lib'\n"),
+    false,
+    "cargo's own failure trailer must not read as a compile death",
+  );
 });
 
 test("failBeforeVerdict is an identity delta: red baselines lend nothing, compile deaths prove nothing", () => {
@@ -750,6 +943,40 @@ test("failBeforeVerdict is an identity delta: red baselines lend nothing, compil
   assert.deepEqual(
     failBeforeVerdict({ ...base, run: real, baseline: { exitCode: 1, output: "", timedOut: true } }).reason,
     "baseline-interrupted",
+  );
+  // A genuine cargo failure (executed identity + cargo's error trailer)
+  // proves: the trailer is not a compile death.
+  const cargoFail = {
+    exitCode: 101,
+    output: "running 1 test\ntest adds ... FAILED\n\nfailures:\n    adds\n\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass '--lib'\n",
+  };
+  assert.equal(
+    failBeforeVerdict({ rel: "tests/add.rs", declaredNames: new Set(["adds"]), addedFiles: [], changedFiles: ["src/lib.rs"], run: cargoFail, baseline: { exitCode: 0, output: "test result: ok\n" } }).proved,
+    true,
+    "an executed cargo failure proves on its identity",
+  );
+  // Baseline delta, unattributed runners (Go): the same leaf already
+  // failing at baseline lends nothing; a new leaf proves.
+  const goRun = { exitCode: 1, output: "--- FAIL: TestAdds (0.00s)\nFAIL\n" };
+  const goBase = { exitCode: 1, output: "--- FAIL: TestAdds (0.00s)\nFAIL\n" };
+  const goArgs = { rel: "calc_test.go", declaredNames: new Set(["TestAdds"]), addedFiles: [] as string[], changedFiles: ["calc.go"] };
+  assert.equal(failBeforeVerdict({ ...goArgs, run: goRun, baseline: goBase }).proved, false, "same leaf at baseline is no delta");
+  assert.equal(
+    failBeforeVerdict({ ...goArgs, run: { exitCode: 1, output: "--- FAIL: TestNew (0.00s)\n" }, baseline: goBase, declaredNames: new Set(["TestNew"]) }).proved,
+    true,
+    "a new leaf beyond the baseline proves",
+  );
+  // File attribution vetoes name coincidence: a failure the output names
+  // for another file never counts for this one, same test name or not.
+  assert.deepEqual(
+    failingForFile([{ id: "adds", file: "test/a.test.mjs" }], "test/b.test.mjs", new Set(["adds"])),
+    [],
+    "attributed elsewhere is vetoed",
+  );
+  assert.deepEqual(
+    failingForFile([{ id: "adds" }], "test/b.test.mjs", new Set(["adds"])).map((f) => f.id),
+    ["adds"],
+    "unattributed failures still match by declared name",
   );
 });
 
@@ -834,6 +1061,99 @@ test("fail-before proof is per file: a vacuous sibling does not ride a real fail
   assert.equal(gate.failBefore.find((f) => f.test.includes("a.test.mjs"))?.proved, true, JSON.stringify(gate.failBefore));
   assert.equal(gate.failBefore.find((f) => f.test.includes("b.test.mjs"))?.proved, false, JSON.stringify(gate.failBefore));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("fail-before isolation: a vacuous sibling with the same test name cannot ride a real failure", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\nexport const mul = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  // Both files declare a test named 'adds' — the coincidence the old
+  // name-matching attribution (and whole-set overlay) let ride.
+  fs.writeFileSync(path.join(dir, "test", "a.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.writeFileSync(path.join(dir, "test", "b.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { mul } from '../src/app.mjs';\ntest('adds', () => { assert.equal(typeof mul, 'function'); });\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n- mul(2, 3) is 6\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/a.test.mjs", "test/b.test.mjs"] });
+  assert.equal(gate.ok, false, gate.failures.join("\n"));
+  assert.equal(gate.failBefore.find((f) => f.test.includes("a.test.mjs"))?.proved, true, JSON.stringify(gate.failBefore));
+  assert.equal(gate.failBefore.find((f) => f.test.includes("b.test.mjs"))?.proved, false, "the vacuous same-name sibling must not ride");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("fail-before isolation: a same-named legacy failure at baseline lends no proof", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  const baseSha = commitAll(dir, "base");
+  // New vacuous file, same test name 'adds': passes on the base code.
+  fs.writeFileSync(path.join(dir, "test", "b.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(typeof add, 'function'); });\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/b.test.mjs"] });
+  assert.equal(gate.ok, false, gate.failures.join("\n"));
+  assert.equal(gate.failBefore[0]?.proved, false, JSON.stringify(gate.failBefore));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a hybrid repo gates per stack: each test file proves under its owning stack", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  fs.writeFileSync(path.join(dir, "calc.py"), "def add(a, b):\n    return a\n");
+  fs.writeFileSync(path.join(dir, "tests/__init__.py"), "");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.writeFileSync(path.join(dir, "tests/test_calc.py"), "import unittest\nfrom calc import add\n\nclass TestAdd(unittest.TestCase):\n    def test_adds(self):\n        self.assertEqual(add(1, 2), 3)\n");
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(path.join(dir, "calc.py"), "def add(a, b):\n    return a + b\n");
+  fs.mkdirSync(path.join(dir, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3 in JS\n- add(1, 2) is 3 in Python\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test.mjs", "tests/test_calc.py"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.ok(gate.failBefore.every((f) => f.proved), JSON.stringify(gate.failBefore));
+  assert.ok(gate.checks.some((c) => c.stack === "python" && c.check === "tests" && c.status === "passed"), JSON.stringify(gate.checks));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a Rust contract gates and proves end-to-end (cargo trailer + shared target)", { skip: spawnSync("cargo", ["--version"]).status !== 0 }, async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "Cargo.toml"), '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n');
+  fs.writeFileSync(path.join(dir, "src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a }\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "tests/add.rs"), "use x::add;\n#[test]\nfn adds() { assert_eq!(add(1, 2), 3); }\n");
+  fs.writeFileSync(path.join(dir, "src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+  fs.mkdirSync(path.join(dir, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const prevOffline = process.env.CARGO_NET_OFFLINE;
+  process.env.CARGO_NET_OFFLINE = "true";
+  try {
+    const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["tests/add.rs"] });
+    assert.equal(gate.ok, true, gate.failures.join("\n"));
+    assert.equal(gate.failBefore[0]?.proved, true, JSON.stringify(gate.failBefore));
+  } finally {
+    if (prevOffline === undefined) delete process.env.CARGO_NET_OFFLINE;
+    else process.env.CARGO_NET_OFFLINE = prevOffline;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a red baseline lends no proof: a vacuous test beside a legacy failure is unproved, a real one proves by delta", async () => {
@@ -1582,6 +1902,11 @@ test("the build-intent table separates resume from freeze-new-topic", () => {
   assert.equal(buildIntentFor({ ...base, phase: "planning", planningSession: true, ownerPlanner: true }), "freeze");
   assert.equal(buildIntentFor({ ...base, phase: "planning", planningSession: true }), "build-frozen");
   assert.equal(buildIntentFor({ ...base, phase: "building" }), "resume");
+  assert.equal(
+    buildIntentFor({ ...base, phase: "building", planningSession: true, ownerPlanner: true, planningNewTopic: true }),
+    "close-first",
+    "new work over a still-building contract closes first, never silently resumes/displaces",
+  );
   assert.equal(buildIntentFor({ ...base, phase: undefined, specReady: false }), "not-planning");
   assert.equal(buildIntentFor({ ...base, phase: undefined, specReady: false, planningSession: true, ownerPlanner: true, planningNewTopic: true }), "freeze");
 });
@@ -1612,10 +1937,17 @@ test("the shell dialog remembers soft kinds wholesale and hard commands exactly"
   choice = "Refuse it";
   assert.equal(await askRunCommand(ctx, "sess-dialog-test", "uses sudo", "sudo rm x", "While planning, Pi wants to run"), "refused");
   assert.equal(selects, 3, "a hard variant is a new decision and asks");
+  // Install kinds are per-installer: allowing npm never allows brew.
+  choice = "Always this kind this session";
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", "installs software (npm)", "npm install", "Contract's builder wants to run"), "approved");
+  assert.equal(selects, 4);
+  choice = "Refuse it";
+  assert.equal(await askRunCommand(ctx, "sess-dialog-test", "installs software (brew)", "brew install wget", "Contract's builder wants to run"), "refused");
+  assert.equal(selects, 5, "a different installer's kind asks anew");
   forgetDecidedCommands("sess-dialog-test");
   choice = "Run it";
   assert.equal(await askRunCommand(ctx, "sess-dialog-test", gitReason, "git add -A", "While planning, Pi wants to run"), "approved");
-  assert.equal(selects, 4, "forgetting the session clears kind-level approvals too");
+  assert.equal(selects, 6, "forgetting the session clears kind-level approvals too");
 });
 
 test("a refactor contract passes on the existing suite, and the gate narrates its phases", async () => {
@@ -2031,9 +2363,9 @@ test("transplantRustTests puts today's test regions on the base implementation",
 
 test("detectCommands sees requirements-era Python tests and one-shots watch scripts", () => {
   const dir = tempRepo();
-  fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "tests", "test_calc.py"), "def test_add():\n    assert 1 + 1 == 2\n");
-  assert.match(detectCommands(dir).test ?? "", /pytest/, "no pyproject: test files alone identify the suite");
+  fs.mkdirSync(path.join(dir, "tests/unit"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "tests/unit", "test_calc.py"), "def test_add():\n    assert 1 + 1 == 2\n");
+  assert.match(detectCommands(dir).test ?? "", /unittest discover/, "nested tests, no pytest evidence: stdlib runner, not an undeclared pytest");
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "vitest" } }));
   assert.equal(detectCommands(dir).test, "npm run test -- run", "a bare vitest script is normalized to one run");
   fs.rmSync(dir, { recursive: true, force: true });

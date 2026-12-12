@@ -82,6 +82,14 @@ export function nextStepFor(active: { phase: string } | undefined, session: Next
             status: "the spec is frozen — `/c:build` starts the build from it, no planning needed in this conversation",
           };
     case "building":
+      // Same new-topic derivation the intent table uses: this conversation
+      // plans something else, so /c:build must not read as "resume".
+      if (session.planningNewTopic) {
+        return {
+          footer: "next: wait for builder, then commit/abandon",
+          status: "this conversation is planning new work over a still-building contract — let the builder reach `ct_done`, then `/c:commit` lands it (or `/c:abandon` closes it); after that `/c:build` freezes this plan. To displace the builder instead: `/c:plan off`, then `/c:build`",
+        };
+      }
       return session.builder
         ? {
             footer: "next: gate at ct_done",

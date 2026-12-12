@@ -27,7 +27,7 @@ import {
   planPrompt,
   plannerSection,
 } from "./prompts.ts";
-import { commandRisk } from "./risk.ts";
+import { commandRisk, isCredentialWord } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
   changeDir,
@@ -111,7 +111,10 @@ export function buildIntentFor(o: {
   planningNewTopic: boolean;
 }): BuildIntent {
   if (o.phase === "done" && o.specReady) return "close-first";
-  if (o.planningNewTopic && o.phase === "paused") return "close-first";
+  // A conversation that named new work over a paused *or still building*
+  // contract closes it first — over building it must never read as
+  // "resume" (start another builder for the old spec) either.
+  if (o.planningNewTopic && o.specReady && (o.phase === "paused" || o.phase === "building")) return "close-first";
   if (o.specReady && (o.phase === "paused" || o.phase === "building")) return "resume";
   if (o.specReady && o.phase === "planning" && !o.ownerPlanner) return "build-frozen";
   if (o.planningSession) return "freeze";
@@ -170,11 +173,12 @@ export function forgetPlanningSession(ctx: ExtensionContext): void {
   clearPlanningOwner(ctx.cwd, key);
 }
 
-function statusLines(cwd: string): string {
+/** NUL-separated listing from one git command (porcelain text quotes spacey paths and collapses untracked dirs — both silently missed changes). */
+function gitListedZ(cwd: string, args: string[]): string[] {
   try {
-    return execFileSync("git", ["status", "--porcelain"], { cwd, timeout: 10_000, encoding: "utf8" });
+    return execFileSync("git", args, { cwd, timeout: 10_000, encoding: "utf8" }).split("\0").filter(Boolean);
   } catch {
-    return "";
+    return [];
   }
 }
 
@@ -183,24 +187,39 @@ function fileFingerprint(abs: string): string {
     const stat = fs.lstatSync(abs);
     if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(abs)}`;
     if (!stat.isFile()) return "other";
-    if (stat.size > 8 * 1024 * 1024) return `meta:${stat.size}:${stat.mtimeMs}`;
-    return crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex").slice(0, 16);
+    const mode = (stat.mode & 0o111) !== 0 ? "x" : "-";
+    if (stat.size > 8 * 1024 * 1024) return `meta:${mode}:${stat.size}:${stat.mtimeMs}`;
+    return `${mode}:${crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex").slice(0, 16)}`;
   } catch {
     return "absent";
   }
 }
 
-/** Status line + content fingerprint per dirty path, across every measured root. */
+/**
+ * Content fingerprint per dirty path, across every measured root, from the
+ * same `-z` listing primitives the gate uses: tracked changes vs HEAD
+ * (deletions included) plus untracked files *individually* — writing into
+ * a new untracked folder still changes a fingerprint, and a file whose
+ * name contains a space is a path, not a quoted string.
+ */
 function snapshotTrees(repos: readonly { rel: string; root: string }[]): TreeSnapshot {
   const values = new Map<string, string>();
   const relOf = new Map<string, string>();
   for (const repo of repos) {
     relOf.set(repo.root, repo.rel);
-    for (const line of statusLines(repo.root).split("\n")) {
-      if (!line) continue;
-      const file = line.slice(3).trim();
-      if (!file) continue;
-      values.set(`${repo.root}\0${shownRepoPath(repo.rel, file)}`, `${line}\0${fileFingerprint(path.join(repo.root, file))}`);
+    const dirty = new Set<string>();
+    for (const f of gitListedZ(repo.root, ["diff", "--name-only", "--no-renames", "-z", "HEAD"])) dirty.add(f);
+    // Zero-commit repo: no HEAD to diff against — every cached file is dirty.
+    let hasHead = true;
+    try {
+      execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd: repo.root, timeout: 10_000, stdio: "ignore" });
+    } catch {
+      hasHead = false;
+    }
+    if (!hasHead) for (const f of gitListedZ(repo.root, ["ls-files", "--cached", "-z"])) dirty.add(f);
+    for (const f of gitListedZ(repo.root, ["ls-files", "--others", "--exclude-standard", "-z"])) dirty.add(f);
+    for (const file of dirty) {
+      values.set(`${repo.root}\0${shownRepoPath(repo.rel, file)}`, fileFingerprint(path.join(repo.root, file)));
     }
   }
   return { values, relOf };
@@ -363,6 +382,14 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           } else {
             planningSessions.delete(key);
             planningNewTopic.delete(key);
+            // A fork/branch of the planner opened elsewhere must not wake
+            // up silently unplanned (writes unblocked mid-plan): name the
+            // recovery once, here.
+            try {
+              ctx.ui.notify("Contract: planning is off in this session — another session owns planning in this project, so this fork cannot freeze. Type /c:plan to take planning over here, or plan in the owning session.", "warning");
+            } catch {
+              /* diagnostics must never break session restore */
+            }
           }
         } else {
           planningSessions.delete(key);
@@ -416,7 +443,9 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           markPlanningNewTopic(pi, ctx);
           onPlanningChange?.(ctx);
           ctx.ui.notify(
-            `Contract: "${activeNow!.name}" is ${activeNow!.phase} and uncommitted. /c:build will not freeze over it: /c:commit lands it (or /c:abandon closes it without committing) first. To resume the old build instead: /c:plan off, then /c:build.`,
+            activeNow!.phase === "building"
+              ? `Contract: "${activeNow!.name}" is still building and uncommitted. /c:build will not freeze over it: let the builder reach ct_done, then /c:commit lands it (or /c:abandon closes it) — after that /c:build freezes this plan. To start a fresh pass on the old contract instead: /c:plan off, then /c:build.`
+              : `Contract: "${activeNow!.name}" is ${activeNow!.phase} and uncommitted. /c:build will not freeze over it: /c:commit lands it (or /c:abandon closes it without committing) first. To resume the old build instead: /c:plan off, then /c:build.`,
             "warning",
           );
         } else {
@@ -445,9 +474,11 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // A paused/done contract blocks the next freeze (ct_spec refuses over
       // it): say so now, not after a whole planning conversation is spent.
       const activeForWarning = readActive(ctx.cwd);
-      if (activeForWarning?.phase === "paused" || activeForWarning?.phase === "done") {
+      if (activeForWarning?.phase === "paused" || activeForWarning?.phase === "done" || activeForWarning?.phase === "building") {
         ctx.ui.notify(
-          `Contract: "${activeForWarning.name}" is ${activeForWarning.phase} and uncommitted. Planning here is fine, but /c:build will not freeze over it: /c:commit lands it (or /c:abandon closes it without committing) first.`,
+          activeForWarning.phase === "building"
+            ? `Contract: "${activeForWarning.name}" is still building and uncommitted. Planning here is fine, but /c:build will not freeze over it: let the builder reach ct_done, then /c:commit lands it (or /c:abandon closes it) — after that /c:build freezes this plan.`
+            : `Contract: "${activeForWarning.name}" is ${activeForWarning.phase} and uncommitted. Planning here is fine, but /c:build will not freeze over it: /c:commit lands it (or /c:abandon closes it without committing) first.`,
           "warning",
         );
       }
@@ -531,7 +562,9 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         ctx.ui.notify(
           active?.phase === "done"
             ? `Contract: "${active.name}" is done and not yet committed. /c:commit lands it (or /c:abandon closes it without committing) — then /c:build freezes the next plan.`
-            : `Contract: "${active?.name}" is paused and uncommitted, and this conversation is planning something new. /c:commit lands it (or /c:abandon closes it without committing) — then /c:build freezes this plan. To resume the old build instead: /c:plan off, then /c:build.`,
+            : active?.phase === "building"
+              ? `Contract: "${active.name}" is still building in another session, and this conversation is planning something new. Let that builder reach ct_done, then /c:commit lands it (or /c:abandon closes it) — after that /c:build freezes this plan. To displace the running builder with a fresh pass on the old contract instead: /c:plan off, then /c:build.`
+              : `Contract: "${active?.name}" is paused and uncommitted, and this conversation is planning something new. /c:commit lands it (or /c:abandon closes it without committing) — then /c:build freezes this plan. To resume the old build instead: /c:plan off, then /c:build.`,
           "warning",
         );
         return;
@@ -581,6 +614,19 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     const key = sessionKey(ctx);
     if (!planningSessions.has(key)) return undefined;
     const ev = e as unknown as { toolName: string; toolCallId?: string; input: Record<string, unknown> };
+    // The one credential rule, on every surface: shell judging and the
+    // fresh sub-sessions already refuse credential files; the main
+    // sessions' read tools must not be the unguarded way in.
+    if (ev.toolName === "read" || ev.toolName === "grep" || ev.toolName === "find" || ev.toolName === "ls") {
+      const target = String(ev.input.path ?? "");
+      if (target && isCredentialWord(target)) {
+        return {
+          block: true,
+          reason: `${target} names a credential file. Answer without it — say the configuration lives there, not its values.`,
+        };
+      }
+      return undefined;
+    }
     if (ev.toolName === "write" || ev.toolName === "edit") {
       return {
         block: true,
@@ -614,6 +660,10 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           reason: `The human dismissed the dialog for ${risk.reason}; don't retry it in this session. Say what you would run and why, or put it in a ct_try experiment.`,
         };
       }
+      // Approved is not unwrapped: the sandbox stays the write boundary
+      // unless the risk itself cannot run inside it (mutating git, sudo,
+      // system installs, self-sandboxing toolchains).
+      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
       return undefined;
     }
     if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
@@ -793,8 +843,9 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         if (!isSiblingRel(rel)) {
           return { content: [{ type: "text", text: `Repository "${rel}" must be a plain sibling as ../name, relative to this project.` }], details: {} };
         }
-        if (!fs.existsSync(path.join(resolveRepos(ctx.cwd, [rel])[1].root, ".git"))) {
-          return { content: [{ type: "text", text: `Repository ${rel} is not a git repository beside this project. Name only siblings the change will modify.` }], details: {} };
+        const problem = await repoProblem(resolveRepos(ctx.cwd, [rel])[1].root);
+        if (problem) {
+          return { content: [{ type: "text", text: `Repository ${rel} cannot be a contract repository: ${problem}. Name only sibling repository roots the change will modify.` }], details: {} };
         }
       }
       const baseShas: Record<string, string | null> = {};
@@ -874,7 +925,14 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // A fresh freeze starts with no verdict: the previous incarnation's
       // gate.json (same name, earlier terms) must not be read as this one's.
       removeGate(ctx.cwd, name);
+      // Persist the cleared intent through the same entry writer restore
+      // trusts — a memory-only clear resurrects on restart.
       planningNewTopic.delete(key);
+      try {
+        pi.appendEntry(PLANNING_ENTRY, { on: true, newTopic: false });
+      } catch {
+        /* in-memory only this session */
+      }
       for (const repo of resolveRepos(ctx.cwd, siblings)) await sweepBaseRefs(repo.root, [baseShas[repo.rel] ?? ""]);
       const wasPending = pendingFreeze.has(key);
       const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${

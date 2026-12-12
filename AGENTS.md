@@ -38,7 +38,9 @@ programmatic gate decide "done" (`ct_done`).
   installed-dependency trees (`node_modules`/.venv/site-packages) the gate links
   rather than copies), `/c:check`
   (asks before gating another session's build; verdict moves the phase
-  both ways, only for the exact record snapshot).
+  both ways — paused↔done, and building→done only from the owning session —
+  only for the exact record snapshot, narrating its effect (recorded /
+  advisory-ephemeral / moved-during-gate) from one derivation).
 - `gate.ts` — per contract repository: format in the real tree (sandboxed,
   credential-scrubbed env, skipped on ephemeral checks and refused copies),
   then build/test/lint in a private copy with linked installs; hygiene,
@@ -52,12 +54,15 @@ programmatic gate decide "done" (`ct_done`).
   on the existing suite; each obligated test
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
-  and rebuilt after overlay, today's harness (config, test files,
-  setup/mocks/fixtures — one `isHarnessLike` predicate) overlaid,
-  a no-overlay baseline run attributing the failure by test identity
+  and rebuilt after overlay, today's harness (config,
+  setup/mocks/fixtures/helpers — one `isHarnessLike` predicate, proved
+  files excluded) overlaid, each file alone over that, and a genuine
+  no-overlay baseline whose failing identities subtract by file+leaf
   (`failBeforeVerdict`: an attributable failing identity whose name the file
   did not declare at base — deletion-only consolidation excepted — with
-  compile/load deaths unproved in every detected runner's spelling);
+  output file attribution vetoing name-matching, compile/load deaths
+  unproved in every detected runner's spelling, and bare `error:` never a
+  death signal: cargo's failure trailer is one);
   proofs cached per file
   by hash of base + build/test commands + test and harness contents in
   `gate.json`; a base run that dies structurally — `loadFailureFile`:
@@ -118,8 +123,14 @@ programmatic gate decide "done" (`ct_done`).
   and bounded shell (output capped during the run, whole process group
   killed and awaited on timeout/abort, `NODE_TEST_CONTEXT` scrubbed so
   nested `node --test` runs actually run); `notify.ts` — desktop ping when
-  a build passes or pauses. `stack.ts` detects Gradle, monorepo
-  subpackages, scaffold placeholders and venv interpreters.
+  a build passes or pauses. `stack.ts` detects stacks per toolchain (never
+  precedence-merged): Node scripts/subpackages (scaffold placeholders
+  skipped), Cargo, Maven/Gradle wrapper-aware, evidence-based Python
+  (pytest only when declared, else unittest; venv interpreters incl.
+  `env/`/Poetry cache), Go modules via `go.mod`/`go.work`, .NET, Swift,
+  and Makefile fillers. Repository roots are proven by one predicate
+  (`repoRootProblem`: toplevel == root) at every entry point; gate/fail-before copies mirror venvs per entry (bin + real `pyvenv.cfg`) so
+  prefix resolution stays in the copy.
 - `state.ts` — `.pi/contract/` state (incl. the planning owner); change
   names validated before paths; Done-when caps are refused at freeze
   (`doneWhenOverflow`), never silently truncated.

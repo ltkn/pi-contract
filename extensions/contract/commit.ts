@@ -121,14 +121,17 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       else if (!gate.ok) verdictLines.push(`Last gate: FAIL (${new Date(gate.at).toLocaleString()}) — committing lands a red build.`);
       else if (bound) verdictLines.push(`Last gate: PASS (${new Date(gate.at).toLocaleString()}) on exactly this tree.`);
       else verdictLines.push(`Last gate: PASS (${new Date(gate.at).toLocaleString()}), but the tree has changed since — committing lands changes that PASS never judged.`);
-      if (active.phase === "building") verdictLines.push("The build is still running in another session; these files are mid-work.");
-      else if (active.phase === "planning") verdictLines.push("The contract is still in planning: frozen, but no build has gated it.");
+      // The close consequence, in the same words abandon uses: committing
+      // ends tracking in every phase — over a live build that stops its
+      // builder (ct_done and guards follow the active pointer).
+      if (active.phase === "building") verdictLines.push("The build is still running in another session; these files are mid-work. Committing closes the contract and stops the builder — it loses ct_done and its guards, exactly as on abandon. For a checkpoint that keeps tracking, copy the files aside instead.");
+      else if (active.phase === "planning") verdictLines.push("The contract is still in planning: frozen, but no build has gated it. Committing closes it without a build.");
       const needsAnyway = !plainPass || active.phase === "building" || active.phase === "planning";
       const header = `Commit ${total} file(s)${perRepo.length > 1 ? ` across ${perRepo.length} repositories` : ""}?`;
       const listingText = `${listing.slice(0, 20).join("\n")}${listing.length > 20 ? `\n… and ${listing.length - 20} more` : ""}`;
       const hasEditor = typeof ctx.ui.editor === "function";
       if (needsAnyway || !hasEditor) {
-        const choices = needsAnyway ? ["Commit anyway", "Not yet"] : ["Commit them", "Not yet"];
+        const choices = needsAnyway ? [active.phase === "building" ? "Commit and stop the builder" : "Commit anyway", "Not yet"] : ["Commit them", "Not yet"];
         const choice = await ctx.ui.select(
           `${header}\n${verdictLines.join("\n")}\n${listingText}\n\nMessage:\n${subject}\n\nContract: ${active.name}`,
           choices,

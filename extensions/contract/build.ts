@@ -15,7 +15,7 @@ import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git
 import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { isPlanningSession, sessionKey } from "./plan.ts";
-import { commandRisk } from "./risk.ts";
+import { commandRisk, isCredentialWord } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
 
@@ -68,12 +68,64 @@ function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; 
 const INSTALL_SEGMENTS = new Set(["node_modules", ".venv", "venv", "site-packages"]);
 
 export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
+  // Fork reconciliation for the builder role (the planner's lives in
+  // plan.ts): an in-window fork replaces the builder session — adopt it in
+  // place by CAS on the claim, so guards/ct_done follow without re-sending
+  // the builder prompt or resetting stall attempts. A branched file opened
+  // elsewhere may fork from a live builder: notice only, and name adoption.
+  pi.on("session_start", (e, ctx) => {
+    try {
+      const active = readActive(ctx.cwd);
+      if (!active?.builderSession) return;
+      const key = sessionKey(ctx);
+      if (active.builderSession === key) return;
+      const event = e as unknown as { reason?: string; previousSessionFile?: string };
+      const header = (ctx.sessionManager as unknown as { getHeader?: () => { parentSession?: unknown } }).getHeader?.();
+      const predecessor = event.previousSessionFile ?? (typeof header?.parentSession === "string" ? header.parentSession : undefined);
+      if (!predecessor || predecessor !== active.builderSession) return;
+      if (event.reason === "fork") {
+        const current = readActive(ctx.cwd);
+        if (current && current.name === active.name && current.builderSession === predecessor) {
+          writeActive(ctx.cwd, { ...current, builderSession: key });
+          try {
+            ctx.ui.notify(`Contract: this fork adopted the builder session for "${active.name}" — its guards and ct_done apply here.`, "info");
+          } catch {
+            /* diagnostics must never break session start */
+          }
+        }
+        return;
+      }
+      try {
+        ctx.ui.notify(
+          `Contract: this session forked from the builder of "${active.name}" but is not the builder — guards and ct_done are off here. /c:build --here adopts it (Contract asks before displacing the recorded builder).`,
+          "warning",
+        );
+      } catch {
+        /* diagnostics must never break session start */
+      }
+    } catch {
+      /* restore must never throw */
+    }
+  });
+
   pi.on("tool_call", async (e, ctx) => {
     if (!isBuilderSession(ctx)) return undefined;
     const ev = e as unknown as { toolName: string; input: Record<string, unknown> };
     const activeNow = readActive(ctx.cwd);
     const siblings = (activeNow ? readChange(ctx.cwd, activeNow.name)?.repos : undefined) ?? activeNow?.repos ?? [];
     const writableRoots = resolveRepos(ctx.cwd, siblings).map((r) => r.root);
+    // The one credential rule on the read surface too (see plan.ts): the
+    // builder reads widely while implementing; secrets must not ride along.
+    if (ev.toolName === "read" || ev.toolName === "grep" || ev.toolName === "find" || ev.toolName === "ls") {
+      const target = String(ev.input.path ?? "");
+      if (target && isCredentialWord(target)) {
+        return {
+          block: true,
+          reason: `${target} names a credential file. Work without it — report the configuration fact, not its values, in ct_done's assumptions.`,
+        };
+      }
+      return undefined;
+    }
     if (ev.toolName === "write" || ev.toolName === "edit") {
       const target = String(ev.input.path ?? "");
       // Judge where the bytes land, links followed: a link inside the repo
@@ -135,6 +187,8 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           reason: `The human dismissed the dialog for ${risk.reason}; don't retry it in this session. Name what you would run and why when you call ct_done.`,
         };
       }
+      // Approved stays sandboxed unless the risk cannot run inside it.
+      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
       return undefined;
     }
     if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
@@ -152,6 +206,21 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       notes: Type.Optional(Type.String({ description: "anything the human should look at" })),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
+      // Closed before mismatch: after a commit/abandon (including one that
+      // stopped a live builder), "adopt this session" is a dead end — there
+      // is no contract to adopt. Name which of the two happened instead.
+      const active = readActive(ctx.cwd);
+      if (!active) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "No contract is active — it was committed or abandoned, so there is nothing to gate and nothing to adopt. Nothing was gated. If work remains, it belongs to the next plan: tell the human to type /c:plan.",
+            },
+          ],
+          details: {},
+        };
+      }
       if (!isBuilderSession(ctx)) {
         return {
           content: [
@@ -163,8 +232,6 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           details: {},
         };
       }
-      const active = readActive(ctx.cwd);
-      if (!active) return { content: [{ type: "text", text: "No contract is active. Nothing was gated." }], details: {} };
       const change = readChange(ctx.cwd, active.name);
       const contract = readContract(ctx.cwd, active.name) ?? "";
       const doneWhen = doneWhenItems(contract);
@@ -407,12 +474,38 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         now.phase === snapshot.phase &&
         now.builderSession === snapshot.builderSession &&
         (readChange(ctx.cwd, now.name)?.specGeneration ?? 0) === snapshot.generation;
+      // One verdict-effect derivation, narrated the same way to every
+      // caller: what this PASS/FAIL *did* to the phase (or why it did
+      // nothing), so an advisory or non-advancing verdict never reads as
+      // a recorded "done". An owning builder's exact-snapshot PASS
+      // advances building→done (the snapshot proves this session's build
+      // is the record judged); anyone else's PASS on a live build is
+      // recorded but the builder's ct_done still decides.
+      const iAmBuilder = snapshot.builderSession === sessionKey(ctx);
+      let advanced = false;
       if (unchanged && !ephemeral) {
-        if (gate.ok && now.phase === "paused") writeActive(ctx.cwd, { ...now, phase: "done" });
-        else if (!gate.ok && now.phase === "done") writeActive(ctx.cwd, { ...now, phase: "paused" });
+        if (gate.ok && (now.phase === "paused" || (now.phase === "building" && iAmBuilder))) {
+          writeActive(ctx.cwd, { ...now, phase: "done" });
+          advanced = true;
+        } else if (!gate.ok && now.phase === "done") writeActive(ctx.cwd, { ...now, phase: "paused" });
       }
+      const effect = ephemeral
+        ? "advisory only — a planning check: ephemeral (format skipped), nothing recorded, no phase change"
+        : !unchanged
+          ? "recorded, but the contract moved while the gate ran — no phase change from this verdict"
+          : gate.ok
+            ? advanced
+              ? "recorded — marks the contract done"
+              : now.phase === "done"
+                ? "recorded — already done"
+                : now.phase === "building"
+                  ? "recorded — the builder's ct_done still decides done (this session is not the builder)"
+                  : "recorded — a planning contract does not advance; /c:build starts the build"
+            : now.phase === "done" && snapshot.phase === "done"
+              ? "recorded — drops the contract back to paused"
+              : "recorded — no phase change";
       done();
-      ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
+      ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"} — ${effect}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
     },
   });
 }

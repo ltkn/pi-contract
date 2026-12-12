@@ -31,6 +31,15 @@ import { tempRoots } from "./sandbox.ts";
 
 export interface Risk {
   reason: string;
+  /**
+   * The OS sandbox cannot contain this command's legitimate work (it must
+   * write a repository's `.git`, install system-wide, elevate, or runs a
+   * toolchain that sandboxes itself): an approved command runs unwrapped
+   * rather than denied by the sandbox. Everything else an approver allows
+   * stays wrapped — approval is consent to the judged risk, not a sandbox
+   * holiday.
+   */
+  sandboxIncompatible?: boolean;
 }
 
 const HIDDEN_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
@@ -546,25 +555,57 @@ function peelVerb(rawWords: string[]): Peeled {
   }
   while (i < words.length && ASSIGNMENT.test(words[i])) i++;
   const verbWord = words[i] ?? "";
+  let verb = basenameOf(verbWord);
+  let verbArgs = words.slice(i + 1);
+  // `python -m pip install …` is pip: peel the module form like a wrapper.
+  if ((verb === "python" || verb === "python3" || verb === "python2" || verb === "py") && verbArgs[0] === "-m" && verbArgs[1]) {
+    verb = basenameOf(verbArgs[1]);
+    verbArgs = verbArgs.slice(2);
+  }
   return {
-    verb: basenameOf(verbWord),
+    verb,
     verbWord,
-    args: words.slice(i + 1),
+    args: verbArgs,
     elevation,
     chdir,
     unreadableVerb: i < words.length && /[$`]/.test(verbWord),
   };
 }
 
-/** The subcommand of a `git` invocation, skipping global options (`-C path`, `-c k=v`, …). */
-function gitSubcommand(args: string[]): { sub: string; rest: string[] } {
-  const valueOpts = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"]);
+/**
+ * Option spellings that take the next word as their value, per tool family.
+ * Canonical invocations put these before the subcommand (`kubectl -n prod
+ * apply`, `npm --prefix ../sib install`, `terraform -chdir infra apply`) —
+ * taking the first non-dash word as the verb mistook the value (`prod`)
+ * for it and let the mutating forms sail past judging.
+ */
+const VALUE_OPTION_WORDS = new Set([
+  "-n", "-C", "-c", "-H", "-F", "-w", "-u", "-g", "-p", "-k", "-s", "-a", "-d", "-L", "-m", "-t", "-P", "-I", "-j", "-E", "-T", "-e",
+  "--namespace", "--context", "--profile", "--region", "--prefix", "--filter", "--cwd", "--chdir", "--kubeconfig", "--host",
+  "--config", "--server", "--endpoint-url", "--token", "--user", "--cluster", "--registry", "--cache", "--dir", "--workspace",
+  "--output", "--git-dir", "--work-tree", "--super-prefix", "--unset", "--chdir", "-chdir",
+]);
+
+/** Index of the first non-option word in `args`, skipping options and their separate values (`--opt=value` counts as one). */
+export function subcommandIndex(args: readonly string[], valueOpts: ReadonlySet<string> = VALUE_OPTION_WORDS): number {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
-    if (!a.startsWith("-")) break;
+    if (a === "--") return i + 1;
+    if (!a.startsWith("-") || a === "-") break;
     i += valueOpts.has(a) && !a.includes("=") ? 2 : 1;
   }
+  return i;
+}
+
+/** The subcommand words of an invocation: everything from the first non-option word on. */
+export function subcommandWords(args: readonly string[], valueOpts?: ReadonlySet<string>): string[] {
+  return args.slice(subcommandIndex(args, valueOpts));
+}
+
+/** The subcommand of a `git` invocation, skipping global options (`-C path`, `-c k=v`, …). */
+function gitSubcommand(args: string[]): { sub: string; rest: string[] } {
+  const i = subcommandIndex(args, new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"]));
   return { sub: args[i] ?? "", rest: args.slice(i + 1) };
 }
 
@@ -704,14 +745,16 @@ export function envLeakReason(command: string): string | undefined {
 
 const SHELL_VERBS = new Set(["bash", "sh", "zsh", "fish", "dash"]);
 const REMOTE_SUBCOMMANDS: Record<string, Set<string>> = {
-  kubectl: new Set(["apply", "create", "delete", "replace", "patch", "edit"]),
+  kubectl: new Set(["apply", "create", "delete", "replace", "patch", "edit", "scale", "cp", "exec"]),
   terraform: new Set(["apply", "destroy"]),
   docker: new Set(["push", "rmi"]),
+  helm: new Set(["install", "upgrade", "uninstall", "delete", "rollback"]),
 };
 
 function remoteReason(peeled: Peeled): string | undefined {
   const { verb, args } = peeled;
-  const firstArg = args.find((a) => !a.startsWith("-")) ?? "";
+  const words = subcommandWords(args);
+  const firstArg = words[0] ?? "";
   if (verb === "git") {
     const { sub, rest } = gitSubcommand(args);
     if (sub === "push") return "writes somewhere remote (not this machine)";
@@ -722,9 +765,11 @@ function remoteReason(peeled: Peeled): string | undefined {
   }
   if (verb === "ssh" || verb === "scp") return "writes somewhere remote (not this machine)";
   if (REMOTE_SUBCOMMANDS[verb]?.has(firstArg)) return "writes somewhere remote (not this machine)";
+  if (verb === "kubectl" && firstArg === "rollout" && ["restart", "undo", "pause", "resume"].includes(words[1] ?? "")) {
+    return "writes somewhere remote (not this machine)";
+  }
   if (verb === "aws") {
-    const words = args.filter((a) => !a.startsWith("-"));
-    if (words.slice(0, 2).some((w) => /(create|delete|update|put|apply|deploy|sync)/.test(w))) {
+    if (words.slice(0, 2).some((w) => /(create|delete|update|put|apply|deploy|sync|terminate|remove|modify|register|start|stop|send|publish|invoke)/.test(w))) {
       return "writes somewhere remote (not this machine)";
     }
     return undefined;
@@ -738,18 +783,31 @@ function remoteReason(peeled: Peeled): string | undefined {
   return undefined;
 }
 
-function installReason(peeled: Peeled): string | undefined {
+/**
+ * Installs, named per installer so "Always this kind" can never lump npm
+ * with brew. System installers (apt/brew/gem) write outside any sandbox's
+ * roots by design — those are sandbox-incompatible; userland installs run
+ * sandboxed against the granted tool caches (sandbox.ts cacheRoots).
+ */
+function installRisk(peeled: Peeled): Risk | undefined {
   const { verb, args } = peeled;
-  const first = args.find((a) => !a.startsWith("-")) ?? "";
-  const second = args.filter((a) => !a.startsWith("-"))[1] ?? "";
-  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci", "dlx"].includes(first)) return "installs software";
-  if (verb === "npx" || verb === "bunx") return "installs software";
-  if ((verb === "pip" || verb === "pip3") && first === "install") return "installs software";
-  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add")) return "installs software";
-  if (verb === "poetry" && (first === "add" || first === "install")) return "installs software";
-  if (verb === "cargo" && (first === "add" || first === "install")) return "installs software";
-  if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") return "installs software";
-  if (verb === "go" && first === "install") return "installs software";
+  const words = subcommandWords(args);
+  const first = words[0] ?? "";
+  const second = words[1] ?? "";
+  const userland = (): Risk => ({ reason: `installs software (${verb})` });
+  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci", "dlx", "exec"].includes(first)) return userland();
+  if (verb === "npx" || verb === "bunx" || verb === "uvx") return userland();
+  if ((verb === "pip" || verb === "pip3") && first === "install") return userland();
+  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add")) return userland();
+  if (verb === "poetry" && (first === "add" || first === "install")) return userland();
+  if (verb === "cargo" && (first === "add" || first === "install")) return userland();
+  if (verb === "go" && first === "install") return userland();
+  if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") {
+    return { reason: `installs software (${verb})`, sandboxIncompatible: true };
+  }
+  if (verb === "dnf" || verb === "yum" || verb === "pacman") {
+    if (["install", "add"].includes(first) || args.includes("-S")) return { reason: `installs software (${verb})`, sandboxIncompatible: true };
+  }
   return undefined;
 }
 
@@ -905,7 +963,6 @@ interface JudgeContext {
 const MUTATING_GIT_SUBS = new Set([
   "add",
   "commit",
-  "stash",
   "checkout",
   "switch",
   "reset",
@@ -914,19 +971,28 @@ const MUTATING_GIT_SUBS = new Set([
   "cherry-pick",
   "revert",
   "rm",
-  "clean",
   "fetch",
   "pull",
   "gc",
   "prune",
+  "repack",
+  "update-index",
+  "maintenance",
 ]);
+
+/** First non-option word after a git subcommand (the sub-subcommand, e.g. `stash list`). */
+function gitSubSub(rest: readonly string[]): string {
+  return rest.find((a) => !a.startsWith("-")) ?? "";
+}
 
 /**
  * A git invocation that rewrites the index, worktree, refs or `.git/config`:
  * a sandbox cannot contain it (`.git` is denied there), so it must be
  * askable instead of dying with EPERM — judged before the sandboxed return.
  * Exempt inside a disposable temp copy (ct_try's scratch, cwd still known):
- * git there is the experiment, not the user's history.
+ * git there is the experiment, not the user's history. Sub-subcommand
+ * aware: `stash list`, `tag -l`, `worktree list` and `clean -n` are reads,
+ * and asking about them trains reflex approval of the real thing.
  */
 function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext): string | undefined {
   if (peeled.verb !== "git") return undefined;
@@ -937,6 +1003,7 @@ function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext)
     if (tempRoots().some((t) => cwd === t || cwd.startsWith(`${t}${path.sep}`))) return undefined;
   }
   const { sub, rest } = gitSubcommand(peeled.args);
+  const gitState = (what: string): string => `modifies git state in the repository (${what})`;
   if (sub === "config") {
     const nonOpts = rest.filter((a) => !a.startsWith("-"));
     const mutating =
@@ -944,12 +1011,33 @@ function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext)
     return mutating ? "writes into a repository's .git/config (git config)" : undefined;
   }
   if (sub === "branch" && rest.some((a) => ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"].includes(a) || /^-[dDmMcC]/.test(a))) {
-    return "modifies git state in the repository (git branch)";
+    return gitState("git branch");
   }
-  if (sub === "tag" && (rest.some((a) => !a.startsWith("-")) || rest.some((a) => ["-d", "-a", "-m", "-f", "-s", "-u"].includes(a)))) {
-    return "modifies git state in the repository (git tag)";
+  if (sub === "stash") {
+    // Bare `git stash` pushes; list/show are reads.
+    return ["list", "show"].includes(gitSubSub(rest)) ? undefined : gitState("git stash");
   }
-  return MUTATING_GIT_SUBS.has(sub) ? `modifies git state in the repository (git ${sub})` : undefined;
+  if (sub === "clean") {
+    const dryRun = rest.some((a) => a === "--dry-run" || /^-[a-z]*n/.test(a));
+    return dryRun ? undefined : gitState("git clean");
+  }
+  if (sub === "tag") {
+    const creating = rest.some((a) => ["-d", "-a", "-m", "-f", "-s", "-u", "--delete", "--annotate", "--message", "--force", "--sign", "--local-user"].includes(a) || /^-[da]/.test(a));
+    if (creating) return gitState("git tag");
+    const listing = rest.some((a) => ["-l", "--list", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged"].includes(a));
+    if (listing) return undefined;
+    return rest.some((a) => !a.startsWith("-")) ? gitState("git tag") : undefined;
+  }
+  if (sub === "worktree") {
+    return gitSubSub(rest) === "list" ? undefined : gitState("git worktree");
+  }
+  if (sub === "remote") {
+    return ["update", "prune", "set-head", "rename"].includes(gitSubSub(rest)) ? gitState("git remote") : undefined;
+  }
+  if (sub === "submodule") {
+    return ["update", "sync", "init"].includes(gitSubSub(rest)) ? gitState("git submodule") : undefined;
+  }
+  return MUTATING_GIT_SUBS.has(sub) ? gitState(`git ${sub}`) : undefined;
 }
 
 function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: JudgeContext): Risk | undefined {
@@ -957,15 +1045,20 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   if (peeled.unreadableVerb) {
     return { reason: `runs a command named by a variable or substitution (${peeled.verbWord}), whose identity cannot be read from the text` };
   }
-  if (peeled.elevation) return { reason: "uses sudo" };
+  if (peeled.elevation) return { reason: "uses sudo", sandboxIncompatible: true };
   const allWords = [...seg.words, ...seg.redirects.map((r) => r.target ?? "")];
   if (allWords.some(isCredentialWord)) return { reason: "touches a credential file" };
   const leak = envLeakForSegment(seg, peeled, state);
   if (leak) return { reason: leak };
   const remote = remoteReason(peeled);
   if (remote) return { reason: remote };
-  const install = installReason(peeled);
-  if (install) return { reason: install };
+  const install = installRisk(peeled);
+  if (install) return install;
+  // SwiftPM sandboxes its own manifest compilation; nested sandbox-exec
+  // always fails, so swift builds cannot run inside Contract's sandbox.
+  if (peeled.verb === "swift" && ["build", "test", "run"].includes(subcommandWords(peeled.args)[0] ?? "")) {
+    return { reason: "runs a self-sandboxing toolchain (swift)", sandboxIncompatible: true };
+  }
   if (SHELL_VERBS.has(peeled.verb)) {
     const stdinRedirect = seg.redirects.some((r) => r.op === "<" && r.target && r.target !== "/dev/null");
     if (seg.heredoc || stdinRedirect) return { reason: "reads its script from stdin, which cannot be judged from the text" };
@@ -977,7 +1070,7 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
     return { reason: "pipes a downloaded script into a shell" };
   }
   const gitMut = mutatingGitReason(peeled, state, ctx);
-  if (gitMut) return { reason: gitMut };
+  if (gitMut) return { reason: gitMut, sandboxIncompatible: true };
   if (ctx.sandboxed) return undefined;
   const inline = inlineWriteReason(peeled);
   if (inline) return { reason: inline };
