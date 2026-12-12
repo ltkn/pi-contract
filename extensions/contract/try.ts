@@ -12,10 +12,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
-import { TRIer_SYSTEM, tryBrief } from "./prompts.ts";
+import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
+import { trierSystem, tryBrief } from "./prompts.ts";
 import { commandRisk } from "./risk.ts";
-import { sandboxCommand, workingSandbox } from "./sandbox.ts";
+import { sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
 
 export interface TryResult {
   answer: string;
@@ -53,13 +53,15 @@ export async function loadSdk(): Promise<TrySdk> {
 }
 
 /**
- * One deadline for a fresh session: fires once, on timeout or caller abort,
- * whichever comes first. `expired` lets the caller race a prompt that may
- * never settle against the deadline and salvage what was said before it.
+ * One deadline for a fresh session: fires once, on timeout (only when a
+ * caller sets one — fresh runs are step-budgeted, not time-capped) or
+ * caller abort, whichever comes first. `expired` lets the caller race a
+ * prompt that may never settle against the deadline and salvage what was
+ * said before it; with no timeout it races the abort signal alone.
  */
 export function sessionDeadline(
   signal: AbortSignal | undefined,
-  timeoutSec: number,
+  timeoutSec: number | undefined,
   onExpire: (by: "time" | "aborted") => void,
 ): { expired: Promise<void>; cancel: () => void } {
   let settled = false;
@@ -73,7 +75,7 @@ export function sessionDeadline(
     onExpire(by);
     resolve();
   };
-  const timer = setTimeout(() => fire("time"), timeoutSec * 1_000);
+  const timer = timeoutSec && timeoutSec > 0 ? setTimeout(() => fire("time"), timeoutSec * 1_000) : undefined;
   const onAbort = (): void => fire("aborted");
   if (signal) {
     if (signal.aborted) fire("aborted");
@@ -83,7 +85,7 @@ export function sessionDeadline(
     expired,
     cancel: () => {
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
     },
   };
@@ -189,7 +191,10 @@ export async function createFreshSession(
  * confine every tool the trier has — reads included — to the scratch roots
  * plus this run's own temp folder. Anything else is default-denied.
  */
-export function tryGuardFactory(scratch: string | readonly string[]) {
+export function tryGuardFactory(
+  scratch: string | readonly string[],
+  options: { tmpRoot?: string; cacheEnv?: Record<string, string> } = {},
+) {
   const roots = ((Array.isArray(scratch) ? scratch : [scratch]) as readonly string[]).map(realPathOrSelf);
   const home = roots[0] ?? realPathOrSelf(scratch as string);
   const allowed = [...roots, path.dirname(home)];
@@ -210,10 +215,19 @@ export function tryGuardFactory(scratch: string | readonly string[]) {
             reason: `Refused in ct_try: ${risk.reason}. Do not route around it: say in your answer what you would run and why.`,
           };
         }
-        // No build caches for ct_try: the scratch needs none (installs are
-        // linked, installs refused), and a trier that can write the real
-        // caches can poison later builds outside the scratch.
-        if (sandboxed) input.command = sandboxCommand(command, home, roots, undefined, { caches: false });
+        // No real build caches for ct_try (a trier writing them could
+        // poison later builds): tool cache homes are redirected to a
+        // private cache under the run's temp root, whose `.git` stays
+        // usable because the whole scratch is disposable.
+        if (sandboxed) {
+          const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
+          const prefix = options.cacheEnv
+            ? `${Object.entries(options.cacheEnv)
+                .map(([k, v]) => `${k}=${shellQuote(v)}`)
+                .join(" ")} `
+            : "";
+          input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, { caches: false, unprotectTemp: true });
+        }
         return undefined;
       }
       if (tool === "write" || tool === "edit") {
@@ -303,13 +317,44 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
   const started = Date.now();
   const result: TryResult = { answer: "", commandsRun: [], filesChanged: [], ms: 0 };
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
-  const scratch = path.join(tmpRoot, "proj");
+  // Mirror the real layout (project and siblings keep their basenames
+  // under one parent) so relative cross-repo references — `../core` path
+  // deps, `replace` directives, includeBuild — resolve as they do at home.
+  const usedNames = new Set<string>([path.basename(options.cwd) || "proj"]);
+  const destName = (root: string): string => {
+    const base = path.basename(root) || "proj";
+    let name = base;
+    for (let n = 2; usedNames.has(name); n++) name = `${base}-${n}`;
+    usedNames.add(name);
+    return name;
+  };
+  const scratch = path.join(tmpRoot, path.basename(options.cwd) || "proj");
   const siblingScratches = (options.siblings ?? []).map((s) => ({
     rel: s.rel,
     root: s.root,
-    dest: path.join(tmpRoot, `sibling-${path.basename(s.root)}`),
+    dest: path.join(tmpRoot, destName(s.root)),
   }));
   const scratchRoots = [scratch, ...siblingScratches.map((s) => s.dest)];
+  const remap = new Map<string, string>([
+    [realPathOrSelf(options.cwd), scratch],
+    ...siblingScratches.map((s) => [realPathOrSelf(s.root), s.dest] as const),
+  ]);
+  // Private build-tool caches under the temp root (env-redirected in the
+  // guard): the real caches stay untouched, and cargo/go/gradle locks have
+  // somewhere writable to live.
+  const cacheRoot = path.join(tmpRoot, ".contract-cache");
+  const cacheEnv: Record<string, string> = {
+    CARGO_HOME: path.join(cacheRoot, "cargo"),
+    GOPATH: path.join(cacheRoot, "go"),
+    GOCACHE: path.join(cacheRoot, "go-build"),
+    GRADLE_USER_HOME: path.join(cacheRoot, "gradle"),
+    NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
+    PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
+    UV_CACHE_DIR: path.join(cacheRoot, "uv"),
+    PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
+    XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
+  };
+  for (const dir of Object.values(cacheEnv)) fs.mkdirSync(dir, { recursive: true });
   let session: TrySdkSession | undefined;
   let stoppedBy: TryResult["stoppedBy"];
   let toolCalls = 0;
@@ -319,16 +364,27 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     stoppedBy ??= by;
     void Promise.resolve(session?.abort()).catch(() => {});
   };
-  // The deadline starts at entry — copy included — and its controller is
-  // the signal every long step checks, so Esc/timeout is never decorative
-  // during the heaviest phase.
+  // No time cap on a fresh run (the step budget bounds it; Esc still
+  // stops it): the controller is the signal every long step checks, so an
+  // abort is never decorative during the heaviest phase.
   const ctl = new AbortController();
-  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 600;
+  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : undefined;
   const deadline = sessionDeadline(options.signal, timeoutSec, (by) => {
     stop(by);
     ctl.abort();
   });
   try {
+    // A non-git folder or a missing/typo'd sibling copies empty through
+    // listedFiles' swallowed git failure — refuse by name up front instead
+    // of answering from an empty tree.
+    for (const root of [options.cwd, ...siblingScratches.map((s) => s.root)]) {
+      const problem = await repoProblem(root);
+      if (problem) {
+        result.answer = `ct_try refused: ${problem}. Run \`git init\` there (and commit or snapshot the work) or fix the workspace entry, then try again.`;
+        result.ms = Date.now() - started;
+        return result;
+      }
+    }
     const mainFiles = await listedFiles(options.cwd);
     const siblingFiles = await Promise.all(siblingScratches.map((s) => listedFiles(s.root)));
     const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
@@ -341,10 +397,10 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       return result;
     }
     throwIfAborted(ctl.signal);
-    await copyWorktree(options.cwd, scratch, mainFiles, 0, { signal: ctl.signal });
+    await copyWorktree(options.cwd, scratch, mainFiles, 0, { signal: ctl.signal, remap });
     for (let idx = 0; idx < siblingScratches.length; idx++) {
       throwIfAborted(ctl.signal);
-      await copyWorktree(siblingScratches[idx].root, siblingScratches[idx].dest, siblingFiles[idx], 0, { signal: ctl.signal });
+      await copyWorktree(siblingScratches[idx].root, siblingScratches[idx].dest, siblingFiles[idx], 0, { signal: ctl.signal, remap });
     }
     for (const dir of scratchRoots) {
       throwIfAborted(ctl.signal);
@@ -354,9 +410,9 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     const sdk = options.sdk ?? (await loadSdk());
     const created = await createFreshSession(sdk, {
       cwd: scratch,
-      systemPrompt: TRIer_SYSTEM,
+      systemPrompt: trierSystem(workingSandbox() !== undefined),
       guardName: "contract-try-guard",
-      guardFactory: tryGuardFactory(scratchRoots),
+      guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv }),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
       modelRef: options.modelRef,
     });

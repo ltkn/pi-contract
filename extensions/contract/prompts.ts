@@ -145,20 +145,34 @@ When every "Done when" line has a passing test and the suite is green, call ct_d
 
 /* ================================== ct_try ================================== */
 
-export const TRIer_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. Check the project map in AGENTS.md first, if it has one.
+/**
+ * The trier's system prompt, sandbox-aware: what confinement actually
+ * holds on this machine is stated, never promised absolutely.
+ */
+export function trierSystem(sandboxed: boolean): string {
+  const linkedNote = sandboxed
+    ? "read-only in effect: a write there fails or is refused; work in the copy"
+    : "linked to the real installs: a write through them lands in the real tree — work in the copy itself";
+  const writeNote = sandboxed
+    ? "a write elsewhere fails or is refused"
+    : "a write outside the copy is refused when Contract can read its target from the command text; a script file's own writes are not contained, so keep writes inside the copy";
+  return `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. Check the project map in AGENTS.md first, if it has one.
 
-You work in a scratch copy of the workspace: the project is your working directory, any sibling repositories the contract or the project config names sit beside it as \`../sibling-<name>\`, and installed dependencies are linked in (read-only in effect: a write there fails or is refused; work in the copy). Change anything in the copy. Write scripts with write and edit, in the copy or its parent temp folder, and run them with bash: pipes, &&, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner. Your budget is tool calls, so batch: write a script once and run it, chain related commands in one bash call, read several files in one turn.
+You work in a scratch copy of the workspace: the project is your working directory, any sibling repositories the contract or the project config names sit beside it under their own names (\`../<name>\`, exactly as in your workspace, so relative references between them work), and installed dependencies are linked in (${linkedNote}). Change anything in the copy. Write scripts with write and edit, in the copy or its parent temp folder, and run them with bash: pipes, &&, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner. Your budget is tool calls, so batch: write a script once and run it, chain related commands in one bash call, read several files in one turn.
 
-Some commands are refused outright in the copy: anything that writes to a system outside this machine, uses the human's logins, installs packages, touches a credential file, uses sudo, or writes outside the copy and the temp directory (a write elsewhere fails or is refused). Environment variables are present and a command may use one — a key in an API header is fine — but printing the environment or expanding a credential into output is refused, and no credential value ever belongs in your answer. A refusal is not a puzzle to route around: say in your answer what you would run and why. ${PRODUCTION_RULE} Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; Contract stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
+Some commands are refused outright in the copy: anything that writes to a system outside this machine, uses the human's logins, installs packages, touches a credential file, uses sudo, or writes outside the copy and the temp directory (${writeNote}). Environment variables are present and a command may use one — a key in an API header is fine — but printing the environment or expanding a credential into output is refused, and no credential value ever belongs in your answer. A refusal is not a puzzle to route around: say in your answer what you would run and why. ${PRODUCTION_RULE} Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
+}
+
+export const TRIer_SYSTEM = trierSystem(true);
 
 /* ================================== ct_explore ================================== */
 
 export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. Check the project map in AGENTS.md first, if it has one: read its headings, then the area notes for the folders you touch; look only beyond what they answer. You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Your reads are confined to this project's repositories; a refused path is outside them — answer without it. Anything that needs running code belongs in ct_try, called by the session that asked. The question is all you know of the conversation: when it is ambiguous, answer its most likely reading and say which. Stop as soon as it is answered. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
 
 export function exploreBrief(question: string, maxSteps: number): string {
-  return `# Question\n\n${safeBlock(question).trim()}\n\nBudget: at most ${maxSteps} tool calls; Contract stops you there, so answer before that with what you have. Read at most ~20 files.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
+  return `# Question\n\n${safeBlock(question).trim()}\n\nBudget: at most ${maxSteps} tool calls (Contract steers you to answer at ${maxSteps} and stops you at ${maxSteps + 5}) — answer before that from what you have. Read at most ~20 files.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
 }
 
 export function tryBrief(question: string, maxSteps: number): string {
-  return `# Question\n\n${safeBlock(question).trim()}\n\nBudget: at most ${maxSteps} tool calls; Contract stops you there, so answer before that with what you have. Batch related work into single calls.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — the output that matters, trimmed\n## Conclusion — the answer, 2-5 lines`;
+  return `# Question\n\n${safeBlock(question).trim()}\n\nBudget: at most ${maxSteps} tool calls (Contract steers you to answer at ${maxSteps} and stops you at ${maxSteps + 5}) — answer before that from what you have. Batch related work into single calls.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — the output that matters, trimmed\n## Conclusion — the answer, 2-5 lines`;
 }

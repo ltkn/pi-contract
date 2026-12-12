@@ -6,11 +6,12 @@ import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
 import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, isConfigLike, isHarnessLike, loadFailureFile, onlyRemovals, runGate, hygieneIssues, missingAddedFile, weakeningIssue } from "../extensions/contract/gate.ts";
-import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, plannerSection } from "../extensions/contract/prompts.ts";
+import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { sessionKey } from "../extensions/contract/plan.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheRoots, sandboxCommand, tempRoots } from "../extensions/contract/sandbox.ts";
 import { commandRisk } from "../extensions/contract/risk.ts";
-import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, listedFiles, materialiseSubmodulesAt, readAt, runShell, sweepBaseRefs, worktreeBytes } from "../extensions/contract/git.ts";
+import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, linkInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectCommands } from "../extensions/contract/stack.ts";
 import { changeDir, doneWhenItems, doneWhenOverflow, readChange, readContract, writeChange, writeContract } from "../extensions/contract/state.ts";
@@ -72,6 +73,93 @@ test("commandRisk names what a sandbox cannot contain", () => {
   assert.match(commandRisk("npm install left-pad", opts)?.reason ?? "", /installs/);
   assert.match(commandRisk("cat ~/.ssh/id_rsa", opts)?.reason ?? "", /credential/);
   assert.equal(commandRisk("git status --porcelain", opts), undefined);
+});
+
+test("commandRisk asks about mutating git and canonical installs, but not git in a temp scratch", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  const sandboxed = { ...opts, sandboxed: true };
+  for (const cmd of ["git stash", "git fetch origin", "git switch -c feature", "git add -A"]) {
+    assert.match(commandRisk(cmd, sandboxed)?.reason ?? "", /modifies git state/, cmd);
+  }
+  assert.match(commandRisk("git config user.email x@y.z", sandboxed)?.reason ?? "", /\.git\/config/);
+  assert.equal(commandRisk("git status --porcelain", sandboxed), undefined);
+  assert.equal(commandRisk("git log --oneline -3", sandboxed), undefined);
+  for (const cmd of ["npm ci", "npx vitest run", "cargo install watchexec", "pnpm install"]) {
+    assert.match(commandRisk(cmd, opts)?.reason ?? "", /installs/, cmd);
+  }
+  // Inside a disposable temp copy, git is the experiment, not the history.
+  const scratch = path.join(os.tmpdir(), "contract-scratch-probe");
+  const tryOpts = { cwd: scratch, writableRoots: [scratch], sandboxed: true };
+  assert.equal(commandRisk("git add -A && git commit -q -m trial", tryOpts), undefined);
+  assert.equal(commandRisk("git stash", tryOpts), undefined);
+});
+
+test("sessionKey prefers the session id over the per-process counter for file-less sessions", () => {
+  const mk = (id: string) => ({ sessionManager: { getSessionFile: () => undefined, getSessionId: () => id } }) as never;
+  assert.equal(sessionKey(mk("aaa")), "session:aaa");
+  assert.equal(sessionKey(mk("aaa")), "session:aaa", "stable within the session");
+  assert.notEqual(sessionKey(mk("aaa")), sessionKey(mk("bbb")), "two ephemeral processes never collide");
+});
+
+test("repoProblem names missing and non-git roots, and passes a work tree", async () => {
+  const gitDir = tempRepo();
+  assert.equal(await repoProblem(gitDir), undefined);
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "contract-plain-"));
+  assert.match((await repoProblem(plain)) ?? "", /not a git work tree/);
+  assert.match((await repoProblem(path.join(plain, "missing"))) ?? "", /does not exist/);
+  fs.rmSync(gitDir, { recursive: true, force: true });
+  fs.rmSync(plain, { recursive: true, force: true });
+});
+
+test("cacheRoots follow tool env overrides, lock file included", () => {
+  const roots = cacheRoots({ CARGO_HOME: "/x/cargo", GOPATH: "/x/go", NPM_CONFIG_CACHE: "/x/npm", XDG_CACHE_HOME: "/x/cache" });
+  for (const expected of ["/x/cargo/registry", "/x/cargo/.package-cache", "/x/go/pkg/mod", "/x/npm", "/x/cache/pip", "/x/cache/uv"]) {
+    assert.ok(roots.includes(expected), `${expected} in ${roots.join(", ")}`);
+  }
+});
+
+test("trier prompt and briefs state the sandbox and step budget as they are", () => {
+  assert.match(trierSystem(true), /a write elsewhere fails or is refused/);
+  assert.match(trierSystem(false), /script file's own writes are not contained/);
+  assert.match(trierSystem(true), /sit beside it under their own names/);
+  assert.doesNotMatch(trierSystem(true), /sibling-<name>/);
+  assert.match(tryBrief("q?", 25), /steers you to answer at 25 and stops you at 30/);
+  assert.match(exploreBrief("q?", 20), /steers you to answer at 20 and stops you at 25/);
+});
+
+test("linkInstalls mirrors absolute install links and .pth files at the scratch roots", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "contract-remap-"));
+  const realMain = path.join(base, "main");
+  const realSib = path.join(base, "core");
+  const mirrorMain = path.join(base, "mirror-main");
+  const mirrorSib = path.join(base, "mirror-core");
+  fs.mkdirSync(path.join(realSib, "pkg"), { recursive: true });
+  fs.writeFileSync(path.join(realSib, "pkg", "lib.txt"), "lib\n");
+  fs.mkdirSync(path.join(realMain, "node_modules"), { recursive: true });
+  fs.symlinkSync(path.join(realSib, "pkg"), path.join(realMain, "node_modules", "pkg"), "dir");
+  const site = path.join(realMain, ".venv", "lib", "python3.12", "site-packages");
+  fs.mkdirSync(site, { recursive: true });
+  fs.writeFileSync(path.join(site, "editable.pth"), `${realSib}\n`);
+  fs.writeFileSync(path.join(site, "somepkg.py"), "x = 1\n");
+  const remap = new Map([
+    [realMain, mirrorMain],
+    [realSib, mirrorSib],
+  ]);
+  linkInstalls(realMain, mirrorMain, remap);
+  assert.equal(fs.readlinkSync(path.join(mirrorMain, "node_modules", "pkg")), path.join(mirrorSib, "pkg"));
+  assert.equal(fs.readFileSync(path.join(mirrorMain, ".venv/lib/python3.12/site-packages/editable.pth"), "utf8"), `${mirrorSib}\n`);
+  assert.equal(fs.lstatSync(path.join(mirrorMain, ".venv", "lib")).isDirectory(), true);
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+test("config extra truncation is named, not silent", () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "config.json"), JSON.stringify({ extra: { build: "x".repeat(5_000) } }));
+  const { config, notes } = readConfig(dir);
+  assert.equal(config.extra.build?.length, 4_000);
+  assert.match(notes.join("\n"), /extra\.build is longer than 4000 characters/);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("commandRisk judges literal write targets where they land", () => {
@@ -1263,6 +1351,54 @@ test("gate spans a declared sibling repository with its own base and proof", asy
   assert.equal(broken.ok, false);
 });
 
+test("commands overrides apply only to the project repository; siblings auto-detect", async () => {
+  const root = tempRepo();
+  const sibling = path.join(root, "..", `contract-override-sib-${path.basename(root)}`);
+  fs.mkdirSync(sibling, { recursive: true });
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe", encoding: "utf8" });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(root, "client.mjs"), "export const cancelPath = () => '/hold';\n");
+  const mainBase = commitAll(root, "main base");
+  git(sibling, "init", "-q");
+  git(sibling, "config", "user.email", "test@local");
+  git(sibling, "config", "user.name", "test");
+  const siblingRel = `../${path.basename(sibling)}`;
+  fs.writeFileSync(path.join(sibling, "package.json"), JSON.stringify({ scripts: { test: "node broken.mjs" } }));
+  fs.writeFileSync(path.join(sibling, "broken.mjs"), "console.error('sibling suite broken');\nprocess.exit(1);\n");
+  fs.mkdirSync(path.join(sibling, "src"), { recursive: true });
+  fs.writeFileSync(path.join(sibling, "src", "api.mjs"), "export const cancel = () => 'pending';\n");
+  git(sibling, "add", "-A");
+  git(sibling, "commit", "-q", "--no-verify", "-m", "sibling base");
+  const siblingBase = git(sibling, "rev-parse", "HEAD").trim();
+  fs.writeFileSync(path.join(sibling, "src", "api.mjs"), "export const cancel = () => 'cancelled';\n");
+  fs.mkdirSync(path.join(sibling, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(sibling, "test", "api.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { cancel } from '../src/api.mjs';\ntest('cancel works', () => { assert.equal(cancel(), 'cancelled'); });\n",
+  );
+  fs.writeFileSync(path.join(root, "client.mjs"), "export const cancelPath = () => '/cancel';\n");
+  fs.mkdirSync(path.join(root, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "test", "client.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { cancelPath } from '../client.mjs';\ntest('path', () => { assert.equal(cancelPath(), '/cancel'); });\n",
+  );
+  fs.mkdirSync(path.join(root, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".pi", "contract", "changes", "x", "state.json"),
+    JSON.stringify({ baseSha: mainBase, baseShas: { ".": mainBase, [siblingRel]: siblingBase }, repos: [siblingRel] }),
+  );
+  writeContract(root, "x", "# C\n\n## Done when\n- the client uses the cancel path\n- the provider returns cancelled\n");
+  // The override names the project's command; the sibling must still run
+  // its own (broken) detected script, not the project's override.
+  const config = { ...DEFAULT_CONFIG, commands: { test: "node --test" } };
+  const gate = await runGate(root, "x", config, { reportedTests: ["test/client.test.mjs", `${siblingRel}/test/api.test.mjs`] });
+  assert.equal(gate.ok, false, gate.failures.join("\n"));
+  assert.match(gate.failures.join("\n"), /tests \(npm run test\) failed/);
+  assert.match(gate.failures.join("\n"), /sibling suite broken/);
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(sibling, { recursive: true, force: true });
+});
+
 test("gate refuses PASS without proof: coverage floor, skipped proof, empty checklist", async () => {
   async function scenario(o: { contract: string | null; testCases: number; withTestCommand: boolean }): Promise<{ ok: boolean; failures: string[] }> {
     const dir = tempRepo();
@@ -1731,5 +1867,6 @@ test("config workspace keeps only plain sibling paths", () => {
   );
   const { config, notes } = readConfig(dir);
   assert.deepEqual(config.workspace, ["../platform-core"]);
-  assert.equal(notes.filter((n) => n.includes("workspace")).length, 2);
+  assert.equal(notes.filter((n) => n.includes("workspace")).length, 3, "two invalid entries named, plus the kept sibling's health");
+  assert.match(notes.join("\n"), /workspace entry "\.\.\/platform-core" \([^)]*does not exist\)/, "the kept sibling's health is named too");
 });

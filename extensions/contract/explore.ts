@@ -81,7 +81,8 @@ export async function runExplore(options: {
     stoppedBy ??= by;
     void Promise.resolve(session?.abort()).catch(() => {});
   };
-  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : 300;
+  // No time cap: the step budget bounds the run, Esc still stops it.
+  const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : undefined;
   const deadline = sessionDeadline(options.signal, timeoutSec, stop);
   try {
     const sdk = options.sdk ?? (await loadSdk());

@@ -20,6 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hasProtectedSegment, landingPath, realPathOrSelf } from "./git.ts";
+import { tempRoots } from "./sandbox.ts";
 
 export interface Risk {
   reason: string;
@@ -734,11 +735,12 @@ function installReason(peeled: Peeled): string | undefined {
   const { verb, args } = peeled;
   const first = args.find((a) => !a.startsWith("-")) ?? "";
   const second = args.filter((a) => !a.startsWith("-"))[1] ?? "";
-  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "dlx"].includes(first)) return "installs software";
+  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci", "dlx"].includes(first)) return "installs software";
+  if (verb === "npx" || verb === "bunx") return "installs software";
   if ((verb === "pip" || verb === "pip3") && first === "install") return "installs software";
   if (verb === "uv" && ((first === "pip" && second === "install") || first === "add")) return "installs software";
   if (verb === "poetry" && (first === "add" || first === "install")) return "installs software";
-  if (verb === "cargo" && first === "add") return "installs software";
+  if (verb === "cargo" && (first === "add" || first === "install")) return "installs software";
   if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") return "installs software";
   if (verb === "go" && first === "install") return "installs software";
   return undefined;
@@ -893,6 +895,56 @@ interface JudgeContext {
   sandboxed: boolean;
 }
 
+const MUTATING_GIT_SUBS = new Set([
+  "add",
+  "commit",
+  "stash",
+  "checkout",
+  "switch",
+  "reset",
+  "rebase",
+  "merge",
+  "cherry-pick",
+  "revert",
+  "rm",
+  "clean",
+  "fetch",
+  "pull",
+  "gc",
+  "prune",
+]);
+
+/**
+ * A git invocation that rewrites the index, worktree, refs or `.git/config`:
+ * a sandbox cannot contain it (`.git` is denied there), so it must be
+ * askable instead of dying with EPERM — judged before the sandboxed return.
+ * Exempt inside a disposable temp copy (ct_try's scratch, cwd still known):
+ * git there is the experiment, not the user's history.
+ */
+function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext): string | undefined {
+  if (peeled.verb !== "git") return undefined;
+  if (state.dirKnown) {
+    // Canonicalise via the parent (which exists) so a not-yet-created
+    // scratch leaf still compares equal to its temp root.
+    const cwd = path.join(landingPath(path.dirname(ctx.cwd), "."), path.basename(ctx.cwd));
+    if (tempRoots().some((t) => cwd === t || cwd.startsWith(`${t}${path.sep}`))) return undefined;
+  }
+  const { sub, rest } = gitSubcommand(peeled.args);
+  if (sub === "config") {
+    const nonOpts = rest.filter((a) => !a.startsWith("-"));
+    const mutating =
+      rest.some((a) => ["--unset", "--unset-all", "--remove-section", "--rename-section", "--add"].includes(a)) || nonOpts.length >= 2;
+    return mutating ? "writes into a repository's .git/config (git config)" : undefined;
+  }
+  if (sub === "branch" && rest.some((a) => ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"].includes(a) || /^-[dDmMcC]/.test(a))) {
+    return "modifies git state in the repository (git branch)";
+  }
+  if (sub === "tag" && (rest.some((a) => !a.startsWith("-")) || rest.some((a) => ["-d", "-a", "-m", "-f", "-s", "-u"].includes(a)))) {
+    return "modifies git state in the repository (git tag)";
+  }
+  return MUTATING_GIT_SUBS.has(sub) ? `modifies git state in the repository (git ${sub})` : undefined;
+}
+
 function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: JudgeContext): Risk | undefined {
   trackAssignments(seg, peeled, state);
   if (peeled.unreadableVerb) {
@@ -917,18 +969,11 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   if (peeled.verb === "eval" && seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
     return { reason: "pipes a downloaded script into a shell" };
   }
+  const gitMut = mutatingGitReason(peeled, state, ctx);
+  if (gitMut) return { reason: gitMut };
   if (ctx.sandboxed) return undefined;
   const inline = inlineWriteReason(peeled);
   if (inline) return { reason: inline };
-  // A mutating `git config` writes the repository's .git/config wherever
-  // it runs; its targets are not path operands to judge.
-  if (peeled.verb === "git") {
-    const { sub, rest } = gitSubcommand(peeled.args);
-    const nonOpts = rest.filter((a) => !a.startsWith("-"));
-    const mutating =
-      rest.some((a) => ["--unset", "--unset-all", "--remove-section", "--rename-section", "--add"].includes(a)) || nonOpts.length >= 2;
-    if (sub === "config" && mutating) return { reason: "writes into a repository's .git/config (git config)" };
-  }
   const targets = writeTargetsFor(seg, peeled);
   // rsync to a remote destination is a remote write wherever it lands.
   if (peeled.verb === "rsync") {

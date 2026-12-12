@@ -180,6 +180,23 @@ export async function headSha(cwd: string): Promise<string | null> {
   return exitCode === 0 && /^[0-9a-f]{7,40}$/.test(sha) ? sha : null;
 }
 
+/**
+ * Why `root` cannot serve as a Contract repository — missing, not a
+ * directory, or not a git work tree — or undefined when it can. The one
+ * check every entry point (config notes, ct_try copies, planning, freeze)
+ * consumes, so a non-git folder or a typo'd sibling is named up front
+ * instead of silently copying empty or dying mid-copy.
+ */
+export async function repoProblem(root: string): Promise<string | undefined> {
+  try {
+    if (!fs.statSync(root).isDirectory()) return `${root} is not a directory`;
+  } catch {
+    return `${root} does not exist`;
+  }
+  const r = await git(root, ["rev-parse", "--is-inside-work-tree"], { allowFail: true });
+  return r.exitCode === 0 && r.stdout.trim() === "true" ? undefined : `${root} is not a git work tree`;
+}
+
 /** Files git itself counts as the worktree: tracked, plus untracked-and-not-ignored. */
 export async function listedFiles(cwd: string): Promise<string[]> {
   const { stdout } = await git(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { allowFail: true });
@@ -268,7 +285,14 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
   // A status that could not run is not a clean tree: falling back to HEAD
   // would silently count the human's uncommitted work as this contract's
   // changes. Failure is the caller's to refuse on, never a base to freeze at.
-  if (status.exitCode !== 0) throw new Error(`git status failed in ${cwd}`);
+  if (status.exitCode !== 0) {
+    const problem = await repoProblem(cwd);
+    throw new Error(
+      problem
+        ? `git status failed in ${cwd} (${problem}) — run \`git init\` there and commit (or stash) the work, then freeze again`
+        : `git status failed in ${cwd}`,
+    );
+  }
   const { stdout } = status;
   const dirtyFiles: string[] = [];
   const tokens = stdout.split("\0");
@@ -474,8 +498,59 @@ export async function readAt(cwd: string, sha: string, rel: string): Promise<str
   return exitCode === 0 ? stdout : null;
 }
 
-/** Link every `node_modules` under `src` (depth-limited) into `dest` at the same path. */
-export function linkInstalls(src: string, dest: string): void {
+/**
+ * Link every `node_modules` under `src` (depth-limited) into `dest` at the same path.
+ * With `remap` (real root → scratch mirror), installs are mirrored per
+ * entry instead: absolute links pointing at a real root are repointed at
+ * its scratch mirror, and `.pth` files are copied with root prefixes
+ * rewritten — otherwise a linked install resolves editable code back in
+ * the real tree and the copy answers about the wrong code.
+ */
+export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<string, string>): void {
+  const mirrorEntry = (from: string, to: string): void => {
+    try {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      const stat = fs.lstatSync(from);
+      if (stat.isSymbolicLink()) {
+        let text = fs.readlinkSync(from);
+        if (path.isAbsolute(text) && remap) {
+          const landed = landingPath(path.dirname(from), text);
+          for (const [s, d] of remap) {
+            const rs = realPathOrSelf(s);
+            if (landed === rs || landed.startsWith(`${rs}${path.sep}`)) {
+              text = path.join(d, path.relative(rs, landed));
+              break;
+            }
+          }
+        }
+        fs.symlinkSync(text, to);
+        return;
+      }
+      if (stat.isFile() && from.endsWith(".pth")) {
+        let content = fs.readFileSync(from, "utf8");
+        if (remap) {
+          for (const [s, d] of remap) {
+            for (const prefix of new Set([s, realPathOrSelf(s)])) {
+              content = content.split(`${prefix}/`).join(`${d}/`).split(`${prefix}\n`).join(`${d}\n`);
+            }
+          }
+        }
+        fs.writeFileSync(to, content);
+        return;
+      }
+      fs.symlinkSync(from, to, "dir");
+    } catch {
+      /* already linked or raced */
+    }
+  };
+  const mirrorDir = (fromDir: string, toDir: string): void => {
+    try {
+      fs.mkdirSync(toDir, { recursive: true });
+      for (const name of fs.readdirSync(fromDir)) mirrorEntry(path.join(fromDir, name), path.join(toDir, name));
+    } catch {
+      /* vanished */
+    }
+  };
   const walk = (dir: string, depth: number): void => {
     if (depth > 4) return;
     let entries: fs.Dirent[];
@@ -492,11 +567,14 @@ export function linkInstalls(src: string, dest: string): void {
       const from = path.join(dir, entry.name);
       if (entry.name === "node_modules") {
         const to = path.join(dest, path.relative(src, from));
-        try {
-          fs.mkdirSync(path.dirname(to), { recursive: true });
-          fs.symlinkSync(from, to, "dir");
-        } catch {
-          /* already linked or raced */
+        if (remap) mirrorDir(from, to);
+        else {
+          try {
+            fs.mkdirSync(path.dirname(to), { recursive: true });
+            fs.symlinkSync(from, to, "dir");
+          } catch {
+            /* already linked or raced */
+          }
         }
         continue;
       }
@@ -505,14 +583,42 @@ export function linkInstalls(src: string, dest: string): void {
   };
   walk(src, 0);
   // A root Python environment is the project's install: link it whole, or
-  // the copy's interpreter has none of the project's packages.
+  // the copy's interpreter has none of the project's packages. In mirror
+  // mode only site-packages is per-entry (so `.pth` editable installs can
+  // be repointed); the rest stays linked whole.
   for (const name of [".venv", "venv"]) {
     const from = path.join(src, name);
+    const to = path.join(dest, name);
     try {
       if (!fs.statSync(from).isDirectory()) continue;
-      const to = path.join(dest, name);
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.symlinkSync(from, to, "dir");
+      if (!remap) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.symlinkSync(from, to, "dir");
+        continue;
+      }
+      fs.mkdirSync(to, { recursive: true });
+      for (const entry of fs.readdirSync(from)) {
+        const entryFrom = path.join(from, entry);
+        const entryTo = path.join(to, entry);
+        if (entry !== "lib") {
+          mirrorEntry(entryFrom, entryTo);
+          continue;
+        }
+        fs.mkdirSync(entryTo, { recursive: true });
+        for (const sub of fs.readdirSync(entryFrom)) {
+          const subFrom = path.join(entryFrom, sub);
+          const subTo = path.join(entryTo, sub);
+          if (!sub.startsWith("python")) {
+            mirrorEntry(subFrom, subTo);
+            continue;
+          }
+          fs.mkdirSync(subTo, { recursive: true });
+          for (const inner of fs.readdirSync(subFrom)) {
+            if (inner === "site-packages") mirrorDir(path.join(subFrom, inner), path.join(subTo, inner));
+            else mirrorEntry(path.join(subFrom, inner), path.join(subTo, inner));
+          }
+        }
+      }
     } catch {
       /* absent or already linked */
     }
@@ -536,7 +642,7 @@ export async function copyWorktree(
   dest: string,
   files: readonly string[],
   depth = 0,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; remap?: ReadonlyMap<string, string> } = {},
 ): Promise<void> {
   fs.mkdirSync(dest, { recursive: true });
   const root = fs.realpathSync(src);
@@ -550,9 +656,22 @@ export async function copyWorktree(
       if (stat.isSymbolicLink()) {
         const linkText = fs.readlinkSync(from);
         const landed = landingPath(path.dirname(from), linkText);
-        if (!insideRoot(landed)) continue;
+        // A link into another repository of the same copy (absolute
+        // editable install) is recreated at its scratch mirror when a
+        // remap is given; otherwise out-of-root links are skipped.
+        let remapped: string | undefined;
+        if (!insideRoot(landed) && options.remap) {
+          for (const [s, d] of options.remap) {
+            const rs = realPathOrSelf(s);
+            if (landed === rs || landed.startsWith(`${rs}${path.sep}`)) {
+              remapped = path.join(d, path.relative(rs, landed));
+              break;
+            }
+          }
+        }
+        if (!insideRoot(landed) && !remapped) continue;
         fs.mkdirSync(path.dirname(to), { recursive: true });
-        const destText = path.isAbsolute(linkText) ? path.join(dest, path.relative(root, landed)) : linkText;
+        const destText = path.isAbsolute(linkText) ? (remapped ?? path.join(dest, path.relative(root, landed))) : linkText;
         try {
           fs.symlinkSync(destText, to);
         } catch {
@@ -575,7 +694,7 @@ export async function copyWorktree(
       /* vanished between listing and copying: the copy is a snapshot, not a lock */
     }
   }
-  linkInstalls(src, dest);
+  linkInstalls(src, dest, options.remap);
 }
 
 /**

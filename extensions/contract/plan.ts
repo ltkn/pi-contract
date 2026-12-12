@@ -9,6 +9,7 @@
  * `contract.md` alone.
  */
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +17,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { gateSummary, readGate, removeGate } from "./gate.ts";
-import { freezeBase, sweepBaseRefs } from "./git.ts";
+import { freezeBase, repoProblem, sweepBaseRefs } from "./git.ts";
 import {
   PLANNER_SECTION,
   PLANNER_SUMMARY_INSTRUCTIONS,
@@ -48,10 +49,19 @@ import {
 const ephemeralKeys = new WeakMap<object, string>();
 let ephemeralCounter = 0;
 
-/** Stable per-session key: the session file when saved, else the session manager's identity. */
+/**
+ * Stable per-session key: the session file when saved, else the session
+ * manager's own id (unique per session, stable in-memory). Persisted
+ * ownership (planning owner, builder claim) must never key on the
+ * per-process counter below: it resets every process, so a restarted
+ * ephemeral session would inherit a dead session's claim. The counter is
+ * only a last resort for managers offering neither.
+ */
 export function sessionKey(ctx: ExtensionContext): string {
   const file = ctx.sessionManager.getSessionFile();
   if (file) return file;
+  const id = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.();
+  if (id) return `session:${id}`;
   const manager = ctx.sessionManager as unknown as object;
   let key = ephemeralKeys.get(manager);
   if (!key) {
@@ -83,8 +93,15 @@ const pendingFreeze = new Map<string, { direction?: string; here: boolean; froze
 /** Builds armed by the settle dispatch, keyed by session: name + generation they may build. */
 const armedDispatch = new Map<string, { name: string; generation: number; direction?: string; here: boolean }>();
 const compactingSessions = new Set<string>();
-const decidedCommands = new Set<string>();
-const treesBefore = new Map<string, string>();
+/** Every dialog outcome (approved/refused/dismissed) per session+reason+command: a refusal is remembered too, or the model retries and re-prompts in a loop. */
+type DialogOutcome = "approved" | "refused" | "dismissed";
+const decidedCommands = new Map<string, DialogOutcome>();
+/** Per-root status + content fingerprints taken before a planning bash call, so tool_result can name everything it changed — approved commands included, already-dirty overwrites included. */
+interface TreeSnapshot {
+  values: Map<string, string>;
+  relOf: Map<string, string>;
+}
+const treesBefore = new Map<string, TreeSnapshot>();
 
 export function forgetPlanningSession(ctx: ExtensionContext): void {
   const key = sessionKey(ctx);
@@ -92,6 +109,9 @@ export function forgetPlanningSession(ctx: ExtensionContext): void {
   pendingFreeze.delete(key);
   armedDispatch.delete(key);
   compactingSessions.delete(key);
+  for (const entry of [...decidedCommands.keys()]) {
+    if (entry.startsWith(`${key}\0`)) decidedCommands.delete(entry);
+  }
   clearPlanningOwner(ctx.cwd, key);
 }
 
@@ -103,19 +123,46 @@ function statusLines(cwd: string): string {
   }
 }
 
-async function askRunCommand(ctx: ExtensionContext, session: string, reason: string, command: string): Promise<boolean> {
+function fileFingerprint(abs: string): string {
+  try {
+    const stat = fs.lstatSync(abs);
+    if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(abs)}`;
+    if (!stat.isFile()) return "other";
+    if (stat.size > 8 * 1024 * 1024) return `meta:${stat.size}:${stat.mtimeMs}`;
+    return crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex").slice(0, 16);
+  } catch {
+    return "absent";
+  }
+}
+
+/** Status line + content fingerprint per dirty path, across every measured root. */
+function snapshotTrees(repos: readonly { rel: string; root: string }[]): TreeSnapshot {
+  const values = new Map<string, string>();
+  const relOf = new Map<string, string>();
+  for (const repo of repos) {
+    relOf.set(repo.root, repo.rel);
+    for (const line of statusLines(repo.root).split("\n")) {
+      if (!line) continue;
+      const file = line.slice(3).trim();
+      if (!file) continue;
+      values.set(`${repo.root}\0${shownRepoPath(repo.rel, file)}`, `${line}\0${fileFingerprint(path.join(repo.root, file))}`);
+    }
+  }
+  return { values, relOf };
+}
+
+async function askRunCommand(ctx: ExtensionContext, session: string, reason: string, command: string): Promise<DialogOutcome> {
   const key = `${session}\0${reason}\0${command}`;
-  if (decidedCommands.has(key)) return true;
-  if (!ctx.hasUI) return false;
+  const decided = decidedCommands.get(key);
+  if (decided) return decided;
+  if (!ctx.hasUI) return "refused";
   const choice = await ctx.ui.select(`While planning, Pi wants to run ${reason}:\n\n${JSON.stringify(command)}`, [
     "Run it",
     "Refuse it",
   ]);
-  if (choice === "Run it") {
-    decidedCommands.add(key);
-    return true;
-  }
-  return false;
+  const outcome: DialogOutcome = choice === "Run it" ? "approved" : choice === "Refuse it" ? "refused" : "dismissed";
+  decidedCommands.set(key, outcome);
+  return outcome;
 }
 
 export interface StartBuildOptions {
@@ -281,6 +328,17 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         ctx.ui.notify("Contract: planning off in this conversation. Plain Pi again.", "info");
         return;
       }
+      // Planning inside the live builder session would block its writes
+      // mid-build (the planner guard refuses edits) while its footer still
+      // promises ct_done — refuse it there; plan in another session.
+      const activeNow = readActive(ctx.cwd);
+      if (activeNow?.phase === "building" && activeNow.builderSession === key) {
+        ctx.ui.notify(
+          `Contract: this session is building "${activeNow.name}". Planning here would block the builder's writes — plan the next change in another session, or let this build reach ct_done first.`,
+          "error",
+        );
+        return;
+      }
       // One planning conversation owns the freeze: another session planning
       // here is taken over only by the human's explicit choice. The
       // already-planning short-circuit must not swallow that dialog for a
@@ -304,6 +362,19 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       setPlanning(pi, ctx, true);
       writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
       onPlanningChange?.(ctx);
+      // Surface a non-git/missing repository now — ct_try would copy it
+      // empty and freeze would only fail at the very end.
+      const problems: string[] = [];
+      for (const repo of resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace)) {
+        const problem = await repoProblem(repo.root);
+        if (problem) problems.push(problem);
+      }
+      if (problems.length > 0) {
+        ctx.ui.notify(
+          `Contract: planning here, but ${problems.join("; ")} — ct_try experiments and freezing need a git work tree there (\`git init\`, then commit or snapshot the work).`,
+          "warning",
+        );
+      }
       if (words) {
         // A new topic ends any freeze a previous /contract:build armed:
         // dispatch state expires with its moment, not with the session.
@@ -311,7 +382,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         armedDispatch.delete(key);
         pi.sendUserMessage(planPrompt(words));
       }
-      else ctx.ui.notify("Contract: planning in this conversation. The project's files stay untouched until the contract is frozen. Say what's next.", "info");
+      else ctx.ui.notify("Contract: planning in this conversation. File edits are refused and any shell change is named as it happens; nothing is built until the contract is frozen. Say what's next.", "info");
     },
   });
 
@@ -347,17 +418,21 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         }
       }
       // A frozen spec builds from any session: typing /contract:build is
-      // itself the go signal. Only inside the live planning conversation
-      // does the command mean "re-freeze the plan as it now stands" (below).
+      // itself the go signal. Only the owning planner's conversation means
+      // "re-freeze the plan as it now stands" (below) — a displaced planner
+      // (still locally in planning mode, no longer the owner) builds the
+      // frozen spec directly instead of looping into a refused freeze.
+      const planOwner = readPlanningOwner(ctx.cwd);
+      const ownerPlanner = planningSessions.has(key) && (!planOwner || planOwner.session === key);
       if (
         active &&
         change?.specReady &&
-        (active.phase === "paused" || active.phase === "building" || (active.phase === "planning" && !planningSessions.has(key)))
+        (active.phase === "paused" || active.phase === "building" || (active.phase === "planning" && !ownerPlanner))
       ) {
         await startBuild(ctx, { here, direction }, pi);
         return;
       }
-      if (active?.phase === "done" && planningSessions.has(key)) {
+      if (active?.phase === "done" && change?.specReady) {
         ctx.ui.notify(
           `Contract: "${active.name}" is done and not yet committed. /contract:commit lands it (or /contract:abandon closes it without committing) — then /contract:build freezes the next plan.`,
           "warning",
@@ -419,24 +494,32 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (ev.toolName !== "bash") return undefined;
     const command = String(ev.input.command ?? "");
     const sandbox = workingSandbox();
-    const writableRoots = resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace).map((r) => r.root);
+    const repos = resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace);
+    const writableRoots = repos.map((r) => r.root);
+    // Snapshot before any dialog: an approved command is measured too.
+    if (ev.toolCallId) treesBefore.set(ev.toolCallId, snapshotTrees(repos));
     const risk = commandRisk(command, {
       cwd: ctx.cwd,
       writableRoots: [...writableRoots, ...tempRoots()],
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const approved = await askRunCommand(ctx, key, risk.reason, command);
-      if (!approved) {
+      const outcome = await askRunCommand(ctx, key, risk.reason, command);
+      if (outcome === "refused") {
         return {
           block: true,
-          reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a ct_try experiment.`,
+          reason: `The human refused ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a ct_try experiment.`,
+        };
+      }
+      if (outcome === "dismissed") {
+        return {
+          block: true,
+          reason: `The human dismissed the dialog for ${risk.reason}; don't retry it in this session. Say what you would run and why, or put it in a ct_try experiment.`,
         };
       }
       return undefined;
     }
     if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox);
-    if (ev.toolCallId) treesBefore.set(ev.toolCallId, statusLines(ctx.cwd));
     return undefined;
   });
 
@@ -445,17 +528,23 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     const before = treesBefore.get(ev.toolCallId);
     if (!before) return undefined;
     treesBefore.delete(ev.toolCallId);
-    const after = statusLines(ctx.cwd);
-    const beforeSet = new Set(before.split("\n"));
-    const changed = after.split("\n").filter((line) => line && !beforeSet.has(line));
-    if (changed.length === 0) return undefined;
-    const names = changed.slice(0, 20).map((line) => line.slice(3).trim());
+    const roots = [...before.relOf.entries()].map(([root, rel]) => ({ root, rel }));
+    const after = snapshotTrees(roots);
+    const changedShown: string[] = [];
+    for (const [key, value] of after.values) {
+      if (before.values.get(key) !== value) changedShown.push(key.split("\0")[1]);
+    }
+    for (const key of before.values.keys()) {
+      if (!after.values.has(key)) changedShown.push(key.split("\0")[1]);
+    }
+    if (changedShown.length === 0) return undefined;
+    const names = changedShown.slice(0, 20);
     return {
       content: [
         ...ev.content,
         {
           type: "text" as const,
-          text: `\n\n[contract] This command changed files in the workspace: ${names.join(", ")}${changed.length > 20 ? ` and ${changed.length - 20} more` : ""}. Planning leaves the workspace as it is: say so to the human; these stay out of the change.`,
+          text: `\n\n[contract] This command changed files in the workspace: ${names.join(", ")}${changedShown.length > 20 ? ` and ${changedShown.length - 20} more` : ""}. Planning leaves the workspace as it is: say so to the human; these stay out of the change.`,
         },
       ],
     };
@@ -464,19 +553,33 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
   // The human's /contract:build is the go signal; once the freeze turn
   // settles, re-dispatch it as a command (whose context can open the fresh
   // build session) without another round-trip through the planner. The
-  // dispatch is armed for the exact freeze generation it waited for — a
-  // spec frozen before the command (or by an earlier contract) never arms
-  // it. An aborted (-Esc) turn drops the pending build with the turn.
+  // dispatch arms only for a freeze this session authored (`frozenBy`)
+  // that advanced the generation past the pending snapshot — a spec frozen
+  // by another session never arms it here. An aborted turn drops the
+  // pending build only when no such freeze landed: Esc on post-freeze
+  // chatter still builds, because the freeze is already durable; Esc
+  // before any freeze simply never advances the generation.
   pi.on("agent_settled", (e, ctx) => {
     const key = sessionKey(ctx);
-    if (e.aborted) {
+    const pending = pendingFreeze.get(key);
+    if (!pending) {
+      if (e.aborted) armedDispatch.delete(key);
+      return;
+    }
+    const active = readActive(ctx.cwd);
+    const change = active ? readChange(ctx.cwd, active.name) : undefined;
+    const generation = change?.specGeneration ?? 0;
+    const advanced = Boolean(
+      active &&
+        change?.specReady &&
+        change.frozenBy === key &&
+        (active.name !== pending.frozenName || generation > pending.frozenGeneration),
+    );
+    if (e.aborted && !advanced) {
       pendingFreeze.delete(key);
       armedDispatch.delete(key);
       return;
     }
-    const pending = pendingFreeze.get(key);
-    if (!pending) return;
-    const active = readActive(ctx.cwd);
     if (!active) {
       // The contract this freeze was armed for is gone (committed or
       // abandoned): the pending build expires with it instead of firing
@@ -485,10 +588,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       if (pending.frozenName !== undefined) pendingFreeze.delete(key);
       return;
     }
-    const change = readChange(ctx.cwd, active.name);
-    if (!change?.specReady) return;
-    const generation = change.specGeneration ?? 0;
-    if (active.name === pending.frozenName && generation <= pending.frozenGeneration) return;
+    if (!advanced) return;
     pendingFreeze.delete(key);
     armedDispatch.set(key, { name: active.name, generation, direction: pending.direction, here: pending.here });
     const args = [pending.here ? "--here" : "", pending.direction ?? ""].filter(Boolean).join(" ");
@@ -647,13 +747,17 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         title,
         specReady: true,
         specGeneration: (previous?.specGeneration ?? 0) + 1,
+        frozenBy: key,
         baseSha,
         baseShas,
         repos: siblings,
-        attempts: previous?.attempts ?? 0,
-        bestFailures: previous?.bestFailures ?? null,
-        tests: previous?.tests ?? [],
-        assumptions: previous?.assumptions ?? [],
+        // Fresh build evidence every freeze: a same-name predecessor's
+        // attempts/tests/assumptions belong to a dead contract (phase
+        // planning is unreachable after any build ran).
+        attempts: 0,
+        bestFailures: null,
+        tests: [],
+        assumptions: [],
         dirtyAtFreeze: dirtyAtFreeze.slice(0, 50),
         createdAt: previous?.createdAt ?? Date.now(),
       });

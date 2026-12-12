@@ -9,9 +9,10 @@
  * the next plan starts from idle instead of rebuilding the finished one.
  * With no UI to confirm in, it refuses — a commit is the human's act.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { computeTreeHash, readGate } from "./gate.ts";
-import { changedFiles, git, headSha, listedFiles, sweepBaseRefs } from "./git.ts";
+import { changedFiles, git, hashFileContent, headSha, listedFiles, sweepBaseRefs } from "./git.ts";
 import { readActive, readChange, resolveRepos, shownRepoPath, writeActive } from "./state.ts";
 
 /** Paths with uncommitted changes against HEAD (untracked files included). */
@@ -28,7 +29,7 @@ async function uncommittedFiles(root: string): Promise<Set<string>> {
   return out;
 }
 
-export function registerCommit(pi: ExtensionAPI): void {
+export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
   pi.registerCommand("contract:commit", {
     description: "Commit the contract's changed files (per repository, when the contract spans several), after you confirm the list and message.",
     handler: async (_args, ctx) => {
@@ -62,6 +63,7 @@ export function registerCommit(pi: ExtensionAPI): void {
           );
           if (choice === "Close the contract") {
             writeActive(ctx.cwd, undefined);
+            onPhaseChange?.(ctx);
             ctx.ui.notify(`Contract: "${active.name}" closed. /contract:plan starts the next one.`, "info");
           }
         } else {
@@ -109,6 +111,11 @@ export function registerCommit(pi: ExtensionAPI): void {
         for (const repo of perRepo) {
           for (const file of repo.files) offered.set(shownRepoPath(repo.rel, file), { root: repo.root, file });
         }
+        // Snapshot the offered bytes as the editor opens: whatever the
+        // confirmation settles on must be exactly what it settles on at
+        // commit time, on every path (plain PASS or commit-anyway).
+        const offeredHashes = new Map<string, string>();
+        for (const [shown, hit] of offered) offeredHashes.set(shown, await hashFileContent(path.join(hit.root, hit.file)));
         const edited = await ctx.ui.editor(
           `Contract commit — ${total} file(s); remove a line to leave that file out`,
           `${subject}\n\n${listing.join("\n")}`,
@@ -133,6 +140,17 @@ export function registerCommit(pi: ExtensionAPI): void {
         if (chosen.length === 0) {
           ctx.ui.notify("Contract: no offered files left selected; nothing committed.", "warning");
           return;
+        }
+        // Bytes can move under the minutes-long editor (a builder in
+        // another window): re-prove every picked file against the snapshot
+        // taken as the editor opened, whatever the verdict path.
+        for (const repo of chosen) {
+          for (const file of repo.files) {
+            if ((await hashFileContent(path.join(repo.root, file))) !== offeredHashes.get(shownRepoPath(repo.rel, file))) {
+              ctx.ui.notify("Contract: a file changed while the commit editor was open, so committing would land bytes you never confirmed. Nothing was committed — rerun /contract:commit.", "warning");
+              return;
+            }
+          }
         }
       }
       // A plain PASS skipped the commit-anyway ask on the strength of the
@@ -160,6 +178,7 @@ export function registerCommit(pi: ExtensionAPI): void {
       }
       for (const repo of repos) await sweepBaseRefs(repo.root, []);
       writeActive(ctx.cwd, undefined);
+      onPhaseChange?.(ctx);
       ctx.ui.notify(`Contract: committed ${chosenTotal} file(s)${chosen.length > 1 ? ` across ${chosen.length} repositories` : ""}: ${subject}. The contract is closed — /contract:plan starts the next one.`, "info");
     },
   });
@@ -187,6 +206,7 @@ export function registerCommit(pi: ExtensionAPI): void {
       if (choice !== "Abandon it") return;
       for (const repo of resolveRepos(ctx.cwd, active.repos ?? [])) await sweepBaseRefs(repo.root, []);
       writeActive(ctx.cwd, undefined);
+      onPhaseChange?.(ctx);
       ctx.ui.notify(`Contract: "${active.name}" abandoned. Its files are untouched; /contract:plan starts the next one.`, "info");
     },
   });

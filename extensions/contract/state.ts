@@ -30,6 +30,8 @@ export interface ChangeState {
   specReady: boolean;
   /** Bumped on every freeze of this contract; a build dispatch arms one exact generation. */
   specGeneration?: number;
+  /** Session key of the planner whose freeze produced this generation; a settle dispatch arms only its own session's freeze. */
+  frozenBy?: string;
   baseSha: string | null;
   baseShas?: Record<string, string | null>;
   repos: string[];

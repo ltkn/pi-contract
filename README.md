@@ -24,9 +24,10 @@ parts that actually buy quality and drops the ceremony:
 3. **Build fresh.** The build starts in a new session whose whole context is
    the contract plus the files it names — no planning chatter, no dead ends.
    The builder writes a test per behaviour as it goes.
-4. **The gate decides "done", not the builder.** `ct_done` runs the gate in a
-   private copy: format, build, the suite, lint, hygiene (secrets, conflict
-   markers), weakened-test checks — and the **fail-before proof**: each new
+4. **The gate decides "done", not the builder.** `ct_done` runs the gate:
+   format in the real tree, then build, the suite, lint, hygiene (secrets,
+   conflict markers), weakened-test checks and the **fail-before proof** in
+   a private copy: each new
    test file is overlaid alone on a built copy of the code as it was before
    the change and must fail there on its own account (a baseline run without
    it proves the failure is this test's, by identity — a baseline already red
@@ -56,7 +57,7 @@ Add `.pi/` to your `.gitignore`; Contract keeps its state in `.pi/contract/`.
 
 | Command | What it does |
 |---|---|
-| `/contract:plan [what]` | planning mode in this conversation (files stay untouched); `/contract:plan off` leaves it |
+| `/contract:plan [what]` | planning mode in this conversation (file edits refused, shell changes named); `/contract:plan off` leaves it |
 | `/contract:build [--here] [direction]` | freeze the contract and build it in a fresh session (`--here`: this session); on a paused build, one more pass with your direction |
 | `/contract:check` | run the gate now on the active change (a pass marks it done) |
 | `/contract:commit` | commit the contract's files: full list in an editor (remove lines to leave files out), last gate verdict shown and bound to the tree it judged |
@@ -78,12 +79,12 @@ the machine has `sandbox-exec`/`bwrap`.
 | Key | Default | Meaning |
 |---|---|---|
 | `workspace` | `[]` | sibling repositories (`"../platform-core"`) `ct_try` copies and planning measures even before a contract names them |
-| `commands` | auto-detected | per-key `format`/`build`/`test`/`lint` command, or `null` to disable |
-| `maxAttempts` | 3 | gate stalls (no fewer failures) before the build pauses for you |
+| `commands` | auto-detected | per-key `format`/`build`/`test`/`lint` command, or `null` to disable (project repository only; siblings auto-detect) |
+| `maxAttempts` | 3 | red gates that don't improve the gate score before the build pauses (the first red gate sets the baseline and spends no stall) |
 | `trySteps` | 25 | tool-call budget for one `ct_try` run |
 | `exploreSteps` | 20 | tool-call budget for one `ct_explore` run |
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
-| `extra.plan` / `extra.build` | — | your own instructions appended to those roles |
+| `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
 Detection reads the project's own manifests (`package.json` scripts
 (scaffold placeholders skipped; a monorepo runs the touched subpackage's

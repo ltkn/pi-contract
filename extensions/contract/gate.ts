@@ -1114,7 +1114,9 @@ async function runGateInner(
     // Detection is change-aware (a monorepo root runs the touched
     // subpackage's suite), here against the pre-format tree.
     const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
-    const commands = detectCommands(repo.root, config.commands, [...preChanged, ...reportedFor(repo.rel)]);
+    // Overrides describe the project repository (config lives there);
+    // siblings always auto-detect from their own manifests.
+    const commands = detectCommands(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
     if (commands.format) {
       const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
       const r = await runShell(sandboxCommand(commands.format, repo.root, [repo.root]), repo.root, {
@@ -1152,7 +1154,7 @@ async function runGateInner(
       failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
     }
     const changed = await changedFiles(repo.root, baseSha);
-    const commands = detectCommands(repo.root, config.commands, [...changed, ...reportedFor(repo.rel)]);
+    const commands = detectCommands(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...reportedFor(repo.rel)]);
     const env = gateCommandEnv(repoEnv(repo.root));
     for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
     for (const rel of changed) {

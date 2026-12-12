@@ -5,17 +5,27 @@ Contract is a Pi extension: plan in the current conversation, freeze a spec
 programmatic gate decide "done" (`ct_done`).
 
 - `extensions/contract/index.ts` — composition root: registers plan/build/try/
-  commit/status and the footer status line.
+  commit/status and the footer status line. Its one refresh callback (footer
+  + config notes) is passed to plan/build/commit and fired after every
+  command phase write, since commands run at idle with no turn_end redraw.
 - `plan.ts` — planning mode (per-session toggle, one recorded owner session
   at a time: takeover asks, only the owner's `ct_spec` freezes): planner
-  prompt section, write-block + sandboxed/asked shell, changed-file naming,
-  context watchdog, `ct_spec` freeze (refused over building/paused/done;
-  refuses when the tree cannot be snapshotted; re-proves owner + active
-  record after the snapshot loop; clears the old verdict),
+  prompt section, write-block + sandboxed/asked shell (every dialog outcome
+  remembered per session), changed-file naming over all measured roots by
+  status + content fingerprint, taken before the dialog so approved
+  commands are measured too, context watchdog, `ct_spec` freeze (refused
+  over building/paused/done; refuses when the tree cannot be snapshotted;
+  re-proves owner + active record after the snapshot loop; mints fresh
+  build evidence and stamps `frozenBy`; clears the old verdict),
   `/contract:build` dispatch (fresh session via `ctx.newSession`, or
   `--here` in-session; builder claim is compare-and-swap, a frozen spec
-  builds from any session, pending dispatches expire with their contract).
+  builds from any session — owner-aware routing, so a displaced planner
+  builds directly; pending dispatches arm only their own session's freeze
+  generation and expire with their contract; `/contract:plan` refuses
+  inside the live builder session).
   Planning ownership is reconciled on session restore (fork/resume).
+  Persisted session keys prefer the session file, then Pi's session id —
+  never the per-process ephemeral counter.
 - `build.ts` — the builder session: file guard (no writes land in a repo's
   `.git`/`.pi` — hooks, config and Contract's state — judged where bytes
   land, roots canonicalised; same segment rule as `risk.ts`'s shell
@@ -51,28 +61,37 @@ programmatic gate decide "done" (`ct_done`).
   the changed files it judged — mode and link target included
   (`computeTreeHash` re-derives it; commit compares).
 - `try.ts` + `research.ts` — `ct_try`: a fresh in-process SDK session in a
-  scratch copy (declared/config siblings beside it as `../sibling-<name>`);
-  an inline guard extension refuses `commandRisk` hits and wraps bash in the
-  OS sandbox (with no build-tool caches — a trier must not write the real
-  ones). Fresh sessions go through one helper (`createFreshSession`): Pi
+  scratch copy mirroring the real layout (project and siblings keep their
+  basenames under one parent, so `../<sibling>` references resolve; absolute
+  install links/.pth files remapped to the mirrors); an inline guard
+  extension refuses `commandRisk` hits and wraps bash in the OS sandbox
+  (private build-tool caches under the temp root via env redirection — the
+  real ones are never granted; scratch `.git` unprotected since the copy is
+  disposable, so git works in scratch). Refuses by name up front when a
+  root `repoProblem` (missing / not a git work tree) would copy empty.
+  Fresh sessions go through one helper (`createFreshSession`): Pi
   does not reload a caller-supplied loader, so it reloads and proves the
   guard and prompt landed, and passes `projectTrusted: false` settings to
   loader and session alike so a scratch copy's `.pi/settings.json` cannot
-  configure shells or installs. The run's deadline starts at entry (copy
-  included), races the prompt, and salvages partial answers; at most two
-  scratch copies run at once. Known gap: no env scrub (shared process).
+  configure shells or installs. Runs are step-budgeted, not time-capped
+  (Esc still stops them, races the prompt, and salvages partial answers);
+  at most two scratch copies run at once. Known gap: no env scrub (shared process).
 - `explore.ts` — `ct_explore`: read-only SDK session in the real project
   (tools `read/grep/find/ls` only, reads guarded to the contract's repos —
-  shared temp excluded — usage recorded with `pi.appendUsage`).
+  shared temp excluded — usage recorded with `pi.appendUsage`; step-budgeted,
+  not time-capped).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule, a shell lexer (quote removal and
   concatenation, `${IFS}`, wrapper peeling with elevation recorded, fd
   redirects, heredoc bodies as data unless fed to a shell, substitutions
   judged recursively, per-verb destination operands, assignment-tracked
-  env printing); `sandbox.ts` — proven OS sandbox (seatbelt/bwrap probe;
-  `.git`/`.pi` denied whether or not they exist yet, caches optional per
-  caller); `git.ts` — git listing/copying (submodule and
+  env printing, mutating-git verbs askable even sandboxed — exempt only in
+  a disposable temp copy); `sandbox.ts` — proven OS sandbox (seatbelt/bwrap
+  probe; `.git`/`.pi` denied whether or not they exist yet, env-derived
+  cache roots incl. lock files, `unprotectTemp` for disposable copies);
+  `git.ts` — git listing/copying (`repoProblem` names missing/non-git roots
+  for every entry point; submodule and
   symlinked-dir aware, links recreated, every entry containment-checked;
   change detection mode/type-aware so chmod and file↔link swaps stay
   changes, `--no-renames` so moves surface as delete+add; base submodules

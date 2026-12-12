@@ -18,11 +18,13 @@ import { commandRisk } from "./risk.ts";
 import { sandboxCommand, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
 
-const decidedCommands = new Set<string>();
+/** Every dialog outcome (approved/refused/dismissed) per session+reason+command: a refusal is remembered too, or the model retries and re-prompts in a loop. */
+type DialogOutcome = "approved" | "refused" | "dismissed";
+const decidedCommands = new Map<string, DialogOutcome>();
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
   const key = sessionKey(ctx);
-  for (const entry of [...decidedCommands]) {
+  for (const entry of [...decidedCommands.keys()]) {
     if (entry.startsWith(`${key}\0`)) decidedCommands.delete(entry);
   }
 }
@@ -68,22 +70,21 @@ function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; 
   return { tests, dropped };
 }
 
-async function askRunCommand(ctx: ExtensionContext, reason: string, command: string): Promise<boolean> {
+async function askRunCommand(ctx: ExtensionContext, reason: string, command: string): Promise<DialogOutcome> {
   const key = `${sessionKey(ctx)}\0${reason}\0${command}`;
-  if (decidedCommands.has(key)) return true;
-  if (!ctx.hasUI) return false;
+  const decided = decidedCommands.get(key);
+  if (decided) return decided;
+  if (!ctx.hasUI) return "refused";
   const choice = await ctx.ui.select(`Contract's builder wants to run ${reason}:\n\n${JSON.stringify(command)}`, [
     "Run it",
     "Refuse it",
   ]);
-  if (choice === "Run it") {
-    decidedCommands.add(key);
-    return true;
-  }
-  return false;
+  const outcome: DialogOutcome = choice === "Run it" ? "approved" : choice === "Refuse it" ? "refused" : "dismissed";
+  decidedCommands.set(key, outcome);
+  return outcome;
 }
 
-export function registerBuild(pi: ExtensionAPI): void {
+export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
   pi.on("tool_call", async (e, ctx) => {
     if (!isBuilderSession(ctx)) return undefined;
     const ev = e as unknown as { toolName: string; input: Record<string, unknown> };
@@ -128,11 +129,17 @@ export function registerBuild(pi: ExtensionAPI): void {
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const approved = await askRunCommand(ctx, risk.reason, command);
-      if (!approved) {
+      const outcome = await askRunCommand(ctx, risk.reason, command);
+      if (outcome === "refused") {
         return {
           block: true,
-          reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call ct_done.`,
+          reason: `The human refused ${risk.reason}. Don't look for another way: name what you would run and why when you call ct_done.`,
+        };
+      }
+      if (outcome === "dismissed") {
+        return {
+          block: true,
+          reason: `The human dismissed the dialog for ${risk.reason}; don't retry it in this session. Name what you would run and why when you call ct_done.`,
         };
       }
       return undefined;
@@ -298,7 +305,7 @@ export function registerBuild(pi: ExtensionAPI): void {
         content: [
           {
             type: "text",
-            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalled attempts: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${wasDone ? "\n\nContract has moved back to paused (this gate is red after a pass); the human resumes with /contract:build <direction>." : ""}${dropNote}`,
+            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${wasDone ? "\n\nContract has moved back to paused (this gate is red after a pass); the human resumes with /contract:build <direction>." : ""}${dropNote}`,
           },
         ],
         details: { ok: false },
@@ -307,7 +314,7 @@ export function registerBuild(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("contract:check", {
-    description: "Run Contract's gate now, in a private copy, on the active change (or the working tree).",
+    description: "Run Contract's gate now on the active change (format runs in the real tree; build, tests, lint and fail-before run in a private copy).",
     handler: async (_args, ctx) => {
       const active = readActive(ctx.cwd);
       const { config } = readConfig(ctx.cwd);
@@ -374,6 +381,7 @@ export function registerBuild(pi: ExtensionAPI): void {
         if (gate.ok && now.phase !== "done" && now.phase !== "planning") writeActive(ctx.cwd, { ...now, phase: "done" });
         else if (!gate.ok && now.phase === "done") writeActive(ctx.cwd, { ...now, phase: "paused" });
       }
+      onPhaseChange?.(ctx);
       ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
     },
   });

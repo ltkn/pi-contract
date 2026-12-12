@@ -142,10 +142,20 @@ function notifyConfigNotes(ctx: ExtensionContext): void {
 }
 
 export default function contract(pi: ExtensionAPI): void {
-  registerPlan(pi, (ctx) => refreshStatus(ctx));
-  registerBuild(pi);
+  // One refresh path for every phase write a command makes (plan toggle,
+  // check verdict, commit, abandon): commands run at idle, so no turn_end
+  // follows to redraw the footer — without this the footer and
+  // /contract:status disagree on the same screen. Config notes ride along,
+  // so a config edited mid-session is named at its next use, not only at
+  // session start.
+  const refresh = (ctx: ExtensionContext): void => {
+    refreshStatus(ctx);
+    notifyConfigNotes(ctx);
+  };
+  registerPlan(pi, refresh);
+  registerBuild(pi, refresh);
   registerTry(pi);
-  registerCommit(pi);
+  registerCommit(pi, refresh);
 
   pi.registerCommand("contract:status", {
     description: "Where the active contract stands, and what to do next.",
@@ -160,7 +170,7 @@ export default function contract(pi: ExtensionAPI): void {
       const gate = readGate(ctx.cwd, active.name);
       if (gate) bits.push(`last gate ${gate.ok ? "PASS" : "FAIL"} (${new Date(gate.at).toLocaleString()})`, `${gate.changedFiles.length} changed file(s)`);
       const change = readChange(ctx.cwd, active.name);
-      if (change) bits.push(`attempts ${change.attempts}`, `${change.tests.length} reported test file(s)`);
+      if (change) bits.push(`stalls ${change.attempts}`, `${change.tests.length} reported test file(s)`);
       ctx.ui.notify(`${bits.join(" · ")} — next: ${next.status}`, "info");
     },
   });

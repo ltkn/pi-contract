@@ -2,6 +2,7 @@
  * `.pi/contract/config.json`: the few knobs Contract has. Unknown keys are
  * named back to the human through `notes`, never silently ignored.
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isSiblingRel, stateRoot } from "./state.ts";
@@ -92,8 +93,11 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
     }
     for (const key of ["plan", "build"] as const) {
       const value = (raw.extra as Record<string, unknown>)[key];
-      if (typeof value === "string" && value.trim()) extra[key] = value.trim().slice(0, 4_000);
-      else if (value !== undefined) notes.push(`config extra.${key} must be a string`);
+      if (typeof value === "string" && value.trim()) {
+        const trimmed = value.trim();
+        if (trimmed.length > 4_000) notes.push(`config extra.${key} is longer than 4000 characters; only the first 4000 are used — shorten it`);
+        extra[key] = trimmed.slice(0, 4_000);
+      } else if (value !== undefined) notes.push(`config extra.${key} must be a string`);
     }
   } else if (raw.extra !== undefined) {
     notes.push(`config "extra" must be an object`);
@@ -101,8 +105,32 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   const workspace: string[] = [];
   if (Array.isArray(raw.workspace)) {
     for (const entry of raw.workspace) {
-      if (typeof entry === "string" && isSiblingRel(entry)) workspace.push(entry);
-      else notes.push(`config workspace entry ${JSON.stringify(entry)} is not a plain "../name" sibling and is ignored`);
+      if (typeof entry === "string" && isSiblingRel(entry)) {
+        workspace.push(entry);
+        // Name a sibling that cannot be copied/measured, at config-read
+        // time (notes surface at session start and on refresh), not as a
+        // raw copy error deep inside ct_try.
+        const root = path.resolve(cwd, entry);
+        let problem: string | undefined;
+        try {
+          fs.statSync(root);
+        } catch {
+          problem = `${root} does not exist`;
+        }
+        if (!problem) {
+          try {
+            const inside = execFileSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], {
+              encoding: "utf8",
+              timeout: 5_000,
+              stdio: ["ignore", "pipe", "ignore"],
+            });
+            if (inside.trim() !== "true") problem = `${root} is not a git work tree`;
+          } catch {
+            problem = `${root} is not a git work tree`;
+          }
+        }
+        if (problem) notes.push(`config workspace entry "${entry}" (${problem}) — ct_try will refuse with this named until it is fixed`);
+      } else notes.push(`config workspace entry ${JSON.stringify(entry)} is not a plain "../name" sibling and is ignored`);
     }
   } else if (raw.workspace !== undefined) {
     notes.push(`config "workspace" must be a list of "../name" siblings`);

@@ -82,6 +82,7 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
 
 test("ct_try runs a scratch SDK session and returns its answer", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-test-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
   fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
   const fakeSdk = await loadFakeSdk();
   try {
@@ -1023,6 +1024,345 @@ test("/contract:commit aborts when the tree changes while the editor is open on 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("a displaced planner builds the frozen spec directly instead of looping into a refused freeze", async () => {
+  const { dir } = repoWithDoneContract();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "planning", builderSession: undefined }));
+  const { pi, commands, sent } = fakePi();
+  contract(pi);
+  const countersA = { newSessions: 0, builderSent: [] as string[] };
+  const ctxA = lifecycleCtx(dir, path.join(dir, "planA.jsonl"), countersA);
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  // B takes planning over; A stays locally in planning mode but displaced.
+  const countersB = { newSessions: 0, builderSent: [] as string[] };
+  const ctxB = lifecycleCtx(dir, path.join(dir, "planB.jsonl"), countersB);
+  (ctxB.ui as { select: unknown }).select = async () => "Take over planning here";
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  sent.length = 0;
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  assert.equal(countersA.newSessions, 1, "the displaced planner builds the frozen spec directly");
+  assert.ok(!sent.some((t) => t.includes("[contract:freeze]")), "no freeze prompt loop in the displaced session");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:plan refuses inside the live builder session", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => builderFile, getEntries: () => [] },
+    ui: { notify: (t: string) => notes.push(t), select: async () => "Refuse it", setStatus: () => {} },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("next feature", ctx as never);
+  assert.ok(notes.some((n) => n.includes("building")), notes.join("\n"));
+  assert.equal(isPlanningSession(ctx as never), false, "the builder's writes stay unblocked");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("Esc after the freeze still dispatches the build", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-dispatch-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "seed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const { pi, commands, tools, handlers, sent } = fakePi();
+  contract(pi);
+  const countersA = { newSessions: 0, builderSent: [] as string[] };
+  const ctxA = lifecycleCtx(dir, path.join(dir, "planA.jsonl"), countersA);
+  const runSettled = async (aborted: boolean, ctx: unknown) => {
+    for (const handler of handlers.get("agent_settled") ?? []) {
+      await (handler as (e: unknown, c: unknown) => unknown)({ aborted }, ctx);
+    }
+  };
+  const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
+  const md = "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n";
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await spec("1", { name: "alpha", title: "Alpha", contract: md }, undefined, undefined, ctxA);
+  sent.length = 0;
+  await runSettled(true, ctxA);
+  assert.ok(sent.some((t) => t.startsWith("/contract:build")), `Esc after the freeze must still dispatch, got: ${sent.join("\n")}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("another session's freeze does not arm this session's pending build", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-dispatch-foreign-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "seed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const { pi, commands, tools, handlers, sent } = fakePi();
+  contract(pi);
+  const ctxA = lifecycleCtx(dir, path.join(dir, "planA.jsonl"), { newSessions: 0, builderSent: [] });
+  const ctxB = lifecycleCtx(dir, path.join(dir, "planB.jsonl"), { newSessions: 0, builderSent: [] });
+  (ctxB.ui as { select: unknown }).select = async () => "Take over planning here";
+  const runSettled = async (aborted: boolean, ctx: unknown) => {
+    for (const handler of handlers.get("agent_settled") ?? []) {
+      await (handler as (e: unknown, c: unknown) => unknown)({ aborted }, ctx);
+    }
+  };
+  const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
+  const md = "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n";
+  // A asks to build; its planner asks a question instead of freezing.
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  await runSettled(false, ctxA);
+  // B takes over planning and freezes.
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  await (commands.get("contract:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  await spec("1", { name: "beta", title: "Beta", contract: md }, undefined, undefined, ctxB);
+  sent.length = 0;
+  await runSettled(false, ctxA);
+  assert.ok(!sent.some((t) => t.startsWith("/contract:build")), "A's settle must not arm on B's freeze");
+  await runSettled(false, ctxB);
+  assert.ok(sent.some((t) => t.startsWith("/contract:build")), `B's own settle arms B's build, got: ${sent.join("\n")}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("re-freezing a reused name mints fresh build evidence, not the dead contract's", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-refreeze-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "seed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const chDir = path.join(dir, ".pi/contract/changes/x-change");
+  fs.mkdirSync(chDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(chDir, "state.json"),
+    JSON.stringify({ name: "x-change", title: "Old", specReady: true, specGeneration: 3, baseSha: null, repos: [], attempts: 2, bestFailures: 4, tests: ["test/old.test.mjs"], assumptions: ["stale assumption"], createdAt: 1 }),
+  );
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const ctx = lifecycleCtx(dir, path.join(dir, "plan.jsonl"), { newSessions: 0, builderSent: [] });
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const spec = (tools.get("ct_spec") as unknown as { execute: ToolExecute }).execute;
+  await spec(
+    "1",
+    { name: "x-change", title: "New", contract: "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const state = JSON.parse(fs.readFileSync(path.join(chDir, "state.json"), "utf8")) as { attempts: number; bestFailures: number | null; tests: string[]; assumptions: string[] };
+  assert.equal(state.attempts, 0);
+  assert.equal(state.bestFailures, null);
+  assert.deepEqual(state.tests, []);
+  assert.deepEqual(state.assumptions, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:check refreshes the footer to the verdict it just wrote", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const statuses: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => builderFile, getEntries: () => [] },
+    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: (_k: string, v: string) => statuses.push(v) },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  await (commands.get("contract:check") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  assert.ok(statuses.some((s) => s.includes("done")), statuses.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_try refuses a non-git folder and a missing sibling by name", async () => {
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-nongit-"));
+  fs.writeFileSync(path.join(plain, "a.txt"), "hello\n");
+  const refused = await runTry({ cwd: plain, question: "does it work?", maxSteps: 5 });
+  assert.match(refused.answer, /is not a git work tree/);
+  const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-missib-"));
+  execFileSync("git", ["init", "-q"], { cwd: gitDir, stdio: "pipe" });
+  const missing = await runTry({
+    cwd: gitDir,
+    question: "does it work?",
+    maxSteps: 5,
+    siblings: [{ rel: "../nope", root: path.join(os.tmpdir(), "contract-definitely-missing-sib") }],
+  });
+  assert.match(missing.answer, /does not exist/);
+  fs.rmSync(plain, { recursive: true, force: true });
+  fs.rmSync(gitDir, { recursive: true, force: true });
+});
+
+test("ct_try scratch keeps the project's real directory name", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-layout-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
+  fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+  const fakeSdk = await loadFakeSdk();
+  await runTry({ cwd: dir, question: "does it work?", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+  const sessionOptions = (globalThis as { __contractSessionOptions?: { cwd?: string } }).__contractSessionOptions;
+  assert.equal(path.basename(sessionOptions?.cwd ?? ""), path.basename(dir));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("ct_try's guard lets git run in the scratch copy", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-git-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "seed\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  let handler: (e: unknown) => unknown = () => undefined;
+  tryGuardFactory([dir])({ on: (_event: string, fn: never) => (handler = fn as never) } as never);
+  const input = { command: "git add -A" };
+  assert.equal(handler({ toolName: "bash", input }), undefined, "git in scratch is not refused");
+  fs.writeFileSync(path.join(dir, "b.txt"), "hi\n");
+  execFileSync("bash", ["-c", input.command], { cwd: dir, stdio: "pipe" });
+  const status = execFileSync("git", ["status", "--porcelain"], { cwd: dir, encoding: "utf8" });
+  assert.match(status, /^A\s+b\.txt$/m, status);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("planning measurement names approved-command changes in siblings and dirty overwrites", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-measure-"));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+  git(dir, "init", "-q");
+  git(dir, "config", "user.email", "test@local");
+  git(dir, "config", "user.name", "test");
+  const sibName = `contract-measure-sib-${process.pid}`;
+  const sibling = path.join(dir, "..", sibName);
+  fs.mkdirSync(sibling, { recursive: true });
+  git(sibling, "init", "-q");
+  git(sibling, "config", "user.email", "test@local");
+  git(sibling, "config", "user.name", "test");
+  fs.writeFileSync(path.join(sibling, "seed.txt"), "seed\n");
+  git(sibling, "add", "-A");
+  git(sibling, "commit", "-q", "--no-verify", "-m", "seed");
+  fs.writeFileSync(path.join(dir, "dirty.txt"), "base\n");
+  fs.writeFileSync(path.join(dir, "seed.txt"), "seed\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "--no-verify", "-m", "base");
+  // User's own uncommitted work, present before the planning command runs.
+  fs.writeFileSync(path.join(dir, "dirty.txt"), "user work\n");
+  fs.mkdirSync(path.join(dir, ".pi/contract"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/config.json"), JSON.stringify({ workspace: [`../${sibName}`] }));
+
+  const { pi, commands, handlers } = fakePi();
+  contract(pi);
+  let selects = 0;
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "plan.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async () => {
+        selects++;
+        return "Run it";
+      },
+    },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  const toolCall = (handlers.get("tool_call") ?? [])[0] as (e: unknown, c: unknown) => Promise<unknown>;
+  const toolResult = (handlers.get("tool_result") ?? [])[0] as (e: unknown, c: unknown) => { content: { text: string }[] } | undefined;
+  const judged = await toolCall({ toolName: "bash", toolCallId: "t1", input: { command: "npm install" } }, ctx);
+  assert.equal(judged, undefined, "the approved command runs");
+  assert.equal(selects, 1, "the risky command was asked about once");
+  // What the approved command did: overwrote the dirty file, touched the sibling.
+  fs.writeFileSync(path.join(dir, "dirty.txt"), "overwritten\n");
+  fs.writeFileSync(path.join(sibling, "changed.txt"), "new\n");
+  const result = toolResult({ toolCallId: "t1", content: [{ type: "text", text: "ok" }] }, ctx);
+  const text = (result?.content ?? []).map((c) => c.text).join("\n");
+  assert.match(text, /dirty\.txt/, text);
+  assert.match(text, new RegExp(`\\.\\./${sibName}/changed\\.txt`), text);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(sibling, { recursive: true, force: true });
+});
+
+test("a refused or dismissed planning dialog is remembered, not re-prompted", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-dialog-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "seed\n");
+  const { pi, commands, handlers } = fakePi();
+  contract(pi);
+  let answer: string | undefined = "Refuse it";
+  let selects = 0;
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "plan.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async () => {
+        selects++;
+        return answer;
+      },
+    },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  await (commands.get("contract:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  const toolCall = (handlers.get("tool_call") ?? [])[0] as (e: unknown, c: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>;
+  const first = await toolCall({ toolName: "bash", toolCallId: "d1", input: { command: "npm install" } }, ctx);
+  assert.equal(first?.block, true);
+  assert.match(first?.reason ?? "", /refused/);
+  const retry = await toolCall({ toolName: "bash", toolCallId: "d2", input: { command: "npm install" } }, ctx);
+  assert.match(retry?.reason ?? "", /refused/);
+  assert.equal(selects, 1, "the same command is never asked about twice");
+  answer = undefined;
+  const dismissed = await toolCall({ toolName: "bash", toolCallId: "d3", input: { command: "npm install other" } }, ctx);
+  assert.match(dismissed?.reason ?? "", /dismissed/);
+  const retryDismissed = await toolCall({ toolName: "bash", toolCallId: "d4", input: { command: "npm install other" } }, ctx);
+  assert.match(retryDismissed?.reason ?? "", /dismissed/);
+  assert.equal(selects, 2, "a dismissed dialog stays dismissed for that command");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/contract:commit aborts when files change under the editor on a commit-anyway", async () => {
+  const { dir } = builderRepo();
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  const headBefore = git("rev-parse", "HEAD").trim();
+  const notes: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: (t: string) => notes.push(t),
+      setStatus: () => {},
+      select: async () => "Commit anyway",
+      editor: async (_title: string, prefill?: string) => {
+        fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b + 1;\n");
+        return prefill;
+      },
+    },
+    model: undefined,
+  };
+  await (commands.get("contract:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(notes.some((n) => n.includes("never confirmed")), notes.join("\n"));
+  assert.equal(git("rev-parse", "HEAD").trim(), headBefore, "nothing may be committed");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("ct_spec refuses when ownership moved during its snapshot loop", async () => {
   const dir = tempRepoForRace();
   // A sibling with enough files that snapshoting it takes a moment.
@@ -1351,7 +1691,7 @@ test("/contract:status reports the last gate and attempts, not just the phase", 
   await (commands.get("contract:status") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
   const text = notes.join("\n");
   assert.match(text, /last gate PASS/);
-  assert.match(text, /attempts 2/);
+  assert.match(text, /stalls 2/);
   assert.match(text, /2 changed file\(s\)/);
   assert.match(text, /next:.*\/contract:commit/);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -1408,6 +1748,7 @@ test("ct_try and ct_explore return only the post-tool answer, not the narration 
   const fakeSdk = await loadFakeSdk();
   try {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-chatty-"));
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
     fs.mkdirSync(path.join(dir, "src"), { recursive: true });
     fs.writeFileSync(path.join(dir, "src/a.ts"), "export const x = 1;\n");
     const tried = await runTry({ cwd: dir, question: "chatty: does it work?", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
@@ -1424,6 +1765,7 @@ test("ct_try and ct_explore return only the post-tool answer, not the narration 
 
 test("ct_try salvages a partial answer when the deadline stops a hung session", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-hang-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
   fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
   const fakeSdk = await loadFakeSdk();
   const result = await runTry({ cwd: dir, question: "hang: will this settle?", maxSteps: 5, timeoutSec: 1, sdk: fakeSdk });
@@ -1434,6 +1776,7 @@ test("ct_try salvages a partial answer when the deadline stops a hung session", 
 
 test("parallel ct_try runs are capped at two scratch copies", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-slow-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
   fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
   const fakeSdk = await loadFakeSdk();
   const g = globalThis as { __contractFakeMax?: number; __contractFakeActive?: number };
