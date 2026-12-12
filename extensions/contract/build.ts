@@ -298,7 +298,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         });
       } catch (err) {
         return {
-          content: [{ type: "text", text: `The gate did not run: ${err instanceof Error ? err.message : String(err)}. Nothing was recorded; call ct_done again once it has finished.` }],
+          content: [{ type: "text", text: `The gate did not run: ${err instanceof Error ? err.message : String(err)}. Nothing was recorded. If the cause is still present, fix it first — retrying unchanged will fail the same way; if it has cleared, call ct_done again.` }],
           details: { ok: false },
         };
       }

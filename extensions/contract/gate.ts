@@ -30,6 +30,7 @@ import {
   listedFiles,
   materialiseSubmodulesAt,
   readAt,
+  repoProblem,
   runShell,
   type ShellResult,
   worktreeBytes,
@@ -1000,16 +1001,51 @@ export function failingTests(output: string): FailingTest[] {
       // baseline and today runs — a false proof (verified: same dict
       // row prints in different orders across two real swift runs).
       const rawValues = /arguments?\s+(.+)\s+at\s+\S+:\d+:\d+:/.exec(t)?.[1];
+      // Canonicalize ONLY dictionary-shaped brackets (top-level `k: v`
+      // pairs), recursively: Dictionary/Set printings are hash-seed
+      // ordered per process, while arrays/tuples are ordered data —
+      // sorting those collapses distinct rows ([1, 2] vs [2, 1]) into
+      // false FAILs, and brackets inside string literals are inert.
+      const hasTopLevelColon = (e: string): boolean => {
+        let quote: string | undefined;
+        let depth = 0;
+        for (let i = 0; i < e.length; i++) {
+          const ch = e[i];
+          if (quote) {
+            if (ch === "\\") i++;
+            else if (ch === quote) quote = undefined;
+            continue;
+          }
+          if (ch === "'" || ch === '"') quote = ch;
+          else if (ch === "(" || ch === "[" || ch === "{") depth++;
+          else if (ch === ")" || ch === "]" || ch === "}") depth--;
+          else if (ch === ":" && depth === 0) return true;
+        }
+        return false;
+      };
       const canonPart = (part: string): string => {
-        const bracket = part.indexOf("[");
+        let quote: string | undefined;
+        let bracket = -1;
+        for (let i = 0; i < part.length; i++) {
+          const ch = part[i];
+          if (quote) {
+            if (ch === "\\") i++;
+            else if (ch === quote) quote = undefined;
+            continue;
+          }
+          if (ch === "'" || ch === '"') quote = ch;
+          else if (ch === "[") {
+            bracket = i;
+            break;
+          }
+        }
         if (bracket < 0) return part;
         const end = balancedEnd(part, bracket);
-        const elems = topLevelParts(part.slice(bracket + 1, end - 1))
-          .map((e) => e.trim())
-          .sort();
-        return part.slice(0, bracket) + `[${elems.join(", ")}]` + part.slice(end);
+        const elems = topLevelParts(part.slice(bracket + 1, end - 1)).map((e) => canonPart(e.trim()));
+        const ordered = elems.length > 0 && elems.every(hasTopLevelColon) ? [...elems].sort() : elems;
+        return part.slice(0, bracket) + `[${ordered.join(", ")}]` + part.slice(end);
       };
-      const values = rawValues ? topLevelParts(rawValues).map((p) => canonPart(p.trim())).sort().join(", ") : undefined;
+      const values = rawValues ? topLevelParts(rawValues).map((p) => canonPart(p.trim())).join(", ") : undefined;
       add(`${m[1]}${labels}${values ? `[${values}]` : ""}`);
       continue;
     }
@@ -1717,7 +1753,19 @@ async function runGateInner(
   // is the one the copy is made from).
   const copyCap = options.maxCopyBytes ?? MAX_COPY_BYTES;
   const listedByRepo = new Map<string, { listed: string[]; bytes: number }>();
+  // A repo that vanished or stopped being a work tree refuses the gate
+  // BY NAME here (a failure entry, not a raw git throw): ct_done's caller
+  // would otherwise retry forever against a cause retrying cannot fix.
+  const badRepos = new Set<string>();
   for (const repo of repos) {
+    const problem = await repoProblem(repo.root);
+    if (problem) {
+      badRepos.add(repo.rel);
+      testsBlocked = true;
+      countingComplete = false;
+      failures.push(`${label(repo.rel)}${problem} — restore the repository or fix the contract's repositories; the gate cannot run without it`);
+      continue;
+    }
     const listed = await listedFiles(repo.root);
     listedByRepo.set(repo.rel, { listed, bytes: await worktreeBytes(repo.root, listed, copyCap) });
   }
@@ -1745,6 +1793,10 @@ async function runGateInner(
   };
   for (const repo of repos) {
     if (signal?.aborted) break;
+    if (badRepos.has(repo.rel)) {
+      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
+      continue;
+    }
     if (options.ephemeral) {
       checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "an ephemeral check does not format the tree" });
       continue;
@@ -1776,8 +1828,18 @@ async function runGateInner(
         });
         const ok = r.exitCode === 0;
         const detail = tail(r.output) + timedOutNote(r.timedOut);
-        checks.push({ check: "format", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: ok ? "passed" : "failed", command: cmd, ...(ok ? {} : { detail }) });
-        if (!ok) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
+        // An aborted command is not a failed format: record the abort,
+        // let the single "gate aborted" line at the end carry the cause.
+        checks.push({
+          check: "format",
+          repo: repo.rel,
+          ...(stacks.length > 1 ? { stack: stack.label } : {}),
+          status: r.aborted ? "skipped" : ok ? "passed" : "failed",
+          command: cmd,
+          ...(ok || r.aborted ? {} : { detail }),
+          ...(r.aborted ? { detail: "aborted" } : {}),
+        });
+        if (!ok && !r.aborted) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
       }
       // The copy must judge the formatted tree: re-list and re-measure after
       // format (a formatter can create files and can blow the cap that the
@@ -1798,6 +1860,13 @@ async function runGateInner(
 
   for (const repo of repos) {
     if (signal?.aborted) break;
+    if (badRepos.has(repo.rel)) {
+      checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
+      checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
+      checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
+      checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
+      continue;
+    }
     const recordedBase = baseFor(repo.rel);
     // The recorded base goes into a shell string below (git archive); anything
     // but a plain hex object id is a forged state file, never executed.
@@ -1949,8 +2018,16 @@ async function runGateInner(
         const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
         const ok = r.exitCode === 0;
         const detail = tail(r.output) + timedOutNote(r.timedOut);
-        checks.push({ check, repo: repo.rel, ...stackBit, status: ok ? "passed" : "failed", command, ...(ok ? {} : { detail }) });
-        if (!ok) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
+        checks.push({
+          check,
+          repo: repo.rel,
+          ...stackBit,
+          status: r.aborted ? "skipped" : ok ? "passed" : "failed",
+          command,
+          ...(ok || r.aborted ? {} : { detail }),
+          ...(r.aborted ? { detail: "aborted" } : {}),
+        });
+        if (!ok && !r.aborted) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
         return { ok, ran: true, timedOut: r.timedOut ?? false };
       };
       // Every detected stack builds/tests/lints on its own account; a repo
@@ -2318,7 +2395,7 @@ async function runGateInner(
     );
   }
 
-  for (const f of failBefore) if (!f.proved) failures.push(`fail-before: ${f.detail ?? f.test}`);
+  for (const f of failBefore) if (!f.proved && !signal?.aborted) failures.push(`fail-before: ${f.detail ?? f.test}`);
 
   if (signal?.aborted && !failures.some((f) => f.includes("aborted"))) failures.push("gate aborted");
   const result: GateResult = {

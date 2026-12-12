@@ -3198,9 +3198,10 @@ test("a build failure is not also narrated as missing test detection", async () 
 
 test("printenv of an assignment-derived credential is still an env dump", () => {
   const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
-  assert.match(commandRisk("K=$API_KEY; printenv K", opts)?.reason ?? "", /print the environment/);
+  // Unexported shell vars are invisible to external printenv (real bash rc=1).
+  assert.equal(commandRisk("K=$API_KEY; printenv K", opts), undefined);
   assert.match(commandRisk("export K=$API_KEY; printenv K", opts)?.reason ?? "", /print the environment/);
-  assert.match(commandRisk("bash -c 'K=$API_KEY; printenv K'", opts)?.reason ?? "", /print the environment/);
+  assert.equal(commandRisk("bash -c 'K=$API_KEY; printenv K'", opts), undefined, "inside the payload K is likewise unexported");
   assert.equal(commandRisk("K=hello; printenv K", opts), undefined, "an ordinary derived value prints fine");
 });
 
@@ -3657,4 +3658,97 @@ test("Swift Dictionary/Set row identities are canonical across hash-seed orderin
   // A string argument containing a location-shaped substring stays one row value.
   const sRow = (v: string) => `\u2718 Test stringArg(s:) recorded an issue with 1 argument s \u2192 "${v}" at ProbeTests.swift:9:9: Expectation failed`;
   assert.notEqual(failingTests(sRow("a at f.swift:1:2: X"))[0]?.id, failingTests(sRow("Y"))[0]?.id);
+});
+
+test("env -S follows the full BSD escape table (verified cell by cell against /usr/bin/env)", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // \c truncates the split string unquoted: the sudo payload still judges.
+  assert.match(commandRisk("env -S'bash -c \"sudo true\"\\cignored'", opts)?.reason ?? "", /sudo/);
+  // \_ is a word separator unquoted.
+  assert.match(commandRisk("env -S'sudo\\_true'", opts)?.reason ?? "", /sudo/);
+  assert.match(commandRisk("env -S'printenv\\_API_KEY'", opts)?.reason ?? "", /print the environment/, "\\_ separates verb and credential name");
+  // \# is a literal hash, not a comment.
+  assert.equal(commandRisk("env -S'echo \\#x'", opts), undefined);
+  // \` is an invalid sequence in BSD env: nothing runs.
+  assert.equal(commandRisk("env -S'echo \\`sudo'", opts), undefined);
+  // \$ is inert literal text; bare $ forms are errors (nothing runs).
+  assert.equal(commandRisk("env -S'echo \\${API_KEY}'", opts), undefined);
+  assert.equal(commandRisk("env -S'echo $API_KEY'", opts), undefined);
+  assert.match(commandRisk("env -S'echo ${API_KEY}'", opts)?.reason ?? "", /credential variable/, "braced expansion is real and judged");
+});
+
+test("shell-variable vs environment visibility for printenv and payloads", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.equal(commandRisk("K=$API_KEY; printenv K", opts), undefined, "unexported shell var is invisible to external printenv");
+  assert.match(commandRisk("export K=$API_KEY; printenv K", opts)?.reason ?? "", /print the environment/);
+  assert.match(commandRisk("B=$API_KEY printenv B", opts)?.reason ?? "", /print the environment/, "leading assignment is in the child's env");
+  assert.equal(commandRisk("unset API_KEY; echo $API_KEY", opts), undefined);
+  assert.equal(commandRisk("K=$API_KEY; unset K; echo $K", opts), undefined);
+  assert.equal(commandRisk("declare -x K=hello; echo done", opts), undefined, "-x marks exported, does not print");
+  assert.match(commandRisk("declare -p PATH >/dev/null; echo done", opts)?.reason ?? "", /exported shell variables/);
+  // Declare-created vars never reach a payload child.
+  assert.equal(commandRisk("declare A=$API_KEY; bash -c 'A=hello B=$A printenv B'", opts), undefined);
+  assert.equal(envLeakReason("declare A=$API_KEY; bash -c 'A=hello B=$A printenv B'"), undefined);
+});
+
+test("envLeakReason follows the same boundaries as commandRisk (cleared forks, payload import)", () => {
+  assert.match(envLeakReason("env -i echo $(printenv API_KEY)") ?? "", /print the environment/, "substitution expands in the caller, before -i applies");
+  assert.match(envLeakReason("export A=$API_KEY; bash -c 'A=hello B=$A printenv B'") ?? "", /print the environment/, "payload imports exported A; B derives from it");
+});
+
+test("Swift canonicalization sorts only dictionary-shaped brackets, recursively", () => {
+  const row = (v: string) => `\u2718 Test p(x:) recorded an issue with 1 argument x \u2192 ${v} at P.swift:1:1: Expectation failed`;
+  const id = (v: string) => failingTests(row(v))[0]?.id;
+  assert.equal(id('["d": 4, "b": 2]'), id('["b": 2, "d": 4]'), "dictionary order canonicalizes");
+  assert.notEqual(id("[1, 2]"), id("[2, 1]"), "ordered arrays stay distinct rows");
+  assert.notEqual(id('"[3, 1]"'), id('"[1, 3]"'), "brackets inside string literals are inert");
+  assert.equal(
+    id('["a": ["y": 2, "x": 1], "b": 3]'),
+    id('["b": 3, "a": ["x": 1, "y": 2]]'),
+    "nested dictionaries canonicalize recursively",
+  );
+});
+
+test("an abort mid-gate leaves only the abort as the cause", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { build: "node --check src/app.mjs", test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const controller = new AbortController();
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, {
+    reportedTests: ["test/add.test.mjs"],
+    signal: controller.signal,
+    onProgress: (m) => {
+      if (m.includes("gate: build")) controller.abort();
+    },
+  });
+  assert.deepEqual(gate.failures, ["gate aborted"], gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a missing sibling repository refuses the gate by name instead of throwing", async () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "app.mjs"), "export const x = 1;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".pi", "contract", "changes", "x", "state.json"),
+    JSON.stringify({ baseSha, baseShas: { ".": baseSha, "../sib": baseSha }, repos: ["../sib"] }),
+  );
+  writeContract(dir, "x", "# C\n\n## Done when\n- x works\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, {});
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("../sib") && f.includes("does not exist")), gate.failures.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
