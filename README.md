@@ -90,6 +90,8 @@ the machine has `sandbox-exec`/`bwrap`.
 | `gateEnv` | [] | extra environment variable names passed to gate commands beyond the toolchain allowlist (e.g. a test `DATABASE_URL`) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
+**Config trust:** execution/security keys (`allowUnsandboxed`, `gateNetwork`, `gateEnv`, `commands`, `extra`, `workspace`) are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a *tracked* `.pi/contract/config.json` (a repo-shipped file, delivered by clone) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets/network, or inject prompt text. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config.
+
 Detection reads the project's own manifests, per stack — a hybrid repo
 (Node + Python, Go + Node) gates every stack it declares and proves each
 test file under its owning stack: `package.json` scripts (scaffold
@@ -118,13 +120,18 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
 
 - **Unattended execution is confined, not text-judged.** `ct_try` and gate
   scripts run in the OS sandbox where one exists — writes confined to the
-  copy, credential stores (`~/.ssh`, `~/.aws`, …) unreadable, network egress
-  denied (loopback stays; `gateNetwork` lifts it for the gate), and
+  copy, reads confined to the copy/siblings/system/toolchain homes
+  (seatbelt), credential stores (`~/.ssh`, `~/.aws`, …) unreadable, network
+  egress denied (loopback stays; `gateNetwork` lifts it for the gate), and
   credential-shaped environment variables unset / allowlist-only. With no
-  working sandbox they refuse by name unless `allowUnsandboxed` is set.
-  The attended builder shell keeps its environment (dev commands
-  legitimately use tool credentials) behind its dialogs; the planner's is
-  scrubbed like `ct_try`'s.
+  working sandbox they refuse by name unless `allowUnsandboxed` is set, and
+  sandbox-incompatible commands (sudo, system installs, SwiftPM) are
+  refused in `ct_try` rather than run unwrapped — there is no unwrapped
+  unattended execution. The attended planner/builder shells are scrubbed
+  and network-denied by default too (approved install/remote/git risks and
+  plain fetch-class verbs lift the network deny); what still needs a
+  credential in env is named via the user-level config, not inherited
+  silently.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
 - **Gate copies are fresh per run** (no warm copy, refused past 2GB): every

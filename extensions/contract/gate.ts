@@ -25,6 +25,7 @@ import {
   copyWorktree,
   filesAt,
   hashFileContent,
+  headSha,
   initSnapshotRepo,
   linkInstalls,
   listedFiles,
@@ -61,7 +62,9 @@ export interface GateResult {
   changedFiles: string[];
   hygiene: string[];
   weakening: string[];
-  failBefore: { test: string; proved: boolean; detail?: string }[];
+  failBefore: { test: string; proved: boolean; detail?: string; weak?: boolean }[];
+  /** Manifest/runner files whose test/build definitions differ from the base: the PASS was earned under today's instruments, named so commit can downgrade it. */
+  instrumentChanged?: string[];
   /** Per-file proof keys (`<repo>\0<path>` → hash of base + build/test commands + test and runner-config contents) whose fail-before proof was earned. */
   failBeforeProofKeys?: Record<string, string>;
   /** Hash of the changed files' contents this verdict judged; commit re-checks it so a PASS cannot silently go stale. */
@@ -87,6 +90,7 @@ export function readGate(cwd: string, name: string): GateResult | undefined {
       if (!parsed.failBeforeProofKeys || typeof parsed.failBeforeProofKeys !== "object" || Array.isArray(parsed.failBeforeProofKeys)) return undefined;
       if (!Object.values(parsed.failBeforeProofKeys).every((v) => typeof v === "string")) return undefined;
     }
+    if (parsed.instrumentChanged !== undefined && (!Array.isArray(parsed.instrumentChanged) || !parsed.instrumentChanged.every((v) => typeof v === "string"))) return undefined;
     return {
       ...parsed,
       hygiene: Array.isArray(parsed.hygiene) ? parsed.hygiene : [],
@@ -120,6 +124,13 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
   if (gate.formatChanged?.length) {
     lines.push(`Format changed: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
+  }
+  if (gate.instrumentChanged?.length) {
+    lines.push(`Measurement changed vs base: ${gate.instrumentChanged.slice(0, 20).join(", ")}${gate.instrumentChanged.length > 20 ? ` and ${gate.instrumentChanged.length - 20} more` : ""} (test/build scripts or runner config differ from the contract base)`);
+  }
+  const weakProofs = gate.failBefore.filter((f) => f.weak).length;
+  if (weakProofs > 0) {
+    lines.push(`Proved by missing surface only (existence, not a failing assertion on the base): ${weakProofs} test file(s)`);
   }
   if (gate.failures.length > 0) {
     lines.push("", ...gate.failures.slice(0, opts.maxFailures ?? 12).map((f) => `- ${f}`));
@@ -686,6 +697,20 @@ export function countTestCases(text: string): number {
  * declaration counts, assertions are the floor. (Weakening keeps the two
  * counts separate, above.)
  */
+/**
+ * Whether the file parametrizes cases from an *imported* table
+ * (`test.each(CASES)`, `parametrize(..., CASES)`): static counters see
+ * one call site for N executed rows, so a case-count delta against such
+ * a file (either side) is noise, not weakening. The weakening ledger
+ * ignores the delta for those files; executed counts still govern.
+ */
+export function hasImportedCaseTable(text: string): boolean {
+  return (
+    /\.(?:only\s*\.\s*)?each\s*\(\s*[A-Za-z_$]/.test(text) ||
+    /\bparametrize\s*\([^,]+,\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\)/.test(text)
+  );
+}
+
 export function effectiveCaseCount(text: string): number {
   const cases = countTestCases(text);
   return cases > 0 ? cases : countAssertions(text);
@@ -1299,6 +1324,53 @@ export function executedTestCount(output: string): number | undefined {
   return undefined;
 }
 
+/**
+ * Executed count from runner-written JUnit report files inside the judged
+ * copy (Gradle/Maven `test-results`/`surefire-reports` and kin) — the
+ * structured alternative to stdout grammar: a runner that writes no
+ * report (or writes one with zero executed cases) proves nothing by
+ * banner text. Bounded walk; unreadable/oversize reports are ignored and
+ * the caller falls back to output evidence.
+ */
+export function executedFromReportFiles(copyRoot: string): number | undefined {
+  const REPORT_DIRS = new Set(["test-results", "surefire-reports", "failsafe-reports", "test-reports"]);
+  let total = 0;
+  let seen = false;
+  let files = 0;
+  const walk = (dir: string, rel: string, depth: number): void => {
+    if (depth > 5 || files > 200) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (files > 200) return;
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (e.name === "node_modules" || e.name === ".git") continue;
+        walk(path.join(dir, e.name), childRel, depth + 1);
+      } else if (/\.xml$/i.test(e.name) && childRel.split("/").some((s) => REPORT_DIRS.has(s))) {
+        files++;
+        try {
+          const at = path.join(dir, e.name);
+          if (fs.statSync(at).size > 4 * 1024 * 1024) continue;
+          const summary = parseJUnitReport(fs.readFileSync(at, "utf8"));
+          if (summary) {
+            seen = true;
+            total += summary.executed;
+          }
+        } catch {
+          /* unreadable report: output evidence decides */
+        }
+      }
+    }
+  };
+  walk(copyRoot, "", 0);
+  return seen ? total : undefined;
+}
+
 export function testsRanEvidence(output: string): boolean {
   if (zeroExecOutput(output)) return false;
   const count = executedTestCount(output);
@@ -1706,6 +1778,58 @@ function savePathState(target: string): PathState {
   }
 }
 
+/**
+ * Apply formatted bytes from a gate mirror back to the real tree, one
+ * listed path at a time (deletions included). A submodule root in the
+ * real tree is never replaced wholesale — its working files arrive as
+ * individual paths; a gitlink path itself cannot be applied and is
+ * named instead. Returns an error string, or undefined on success.
+ */
+function applyFormattedFiles(copyRoot: string, realRoot: string, rels: readonly string[]): string | undefined {
+  for (const rel of rels) {
+    const src = path.join(copyRoot, rel);
+    const dst = path.join(realRoot, rel);
+    let srcStat: fs.Stats;
+    try {
+      srcStat = fs.lstatSync(src);
+    } catch {
+      // Deleted by the formatter: delete in the real tree too.
+      try {
+        fs.rmSync(dst, { recursive: true, force: true });
+      } catch (err) {
+        return `${rel}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      continue;
+    }
+    try {
+      let dstStat: fs.Stats | undefined;
+      try {
+        dstStat = fs.lstatSync(dst);
+      } catch {
+        dstStat = undefined;
+      }
+      if (dstStat?.isDirectory() && fs.existsSync(path.join(dst, ".git"))) {
+        return `formatter touched submodule ${rel}, which Contract cannot apply back safely — format it inside the submodule`;
+      }
+      if (srcStat.isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true });
+        continue;
+      }
+      fs.rmSync(dst, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (srcStat.isSymbolicLink()) {
+        fs.symlinkSync(fs.readlinkSync(src), dst);
+      } else if (srcStat.isFile()) {
+        fs.copyFileSync(src, dst);
+        fs.chmodSync(dst, srcStat.mode & 0o777);
+      }
+    } catch (err) {
+      return `${rel}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  return undefined;
+}
+
 function restorePathState(target: string, saved: PathState): void {
   try {
     if (saved.kind === "absent") {
@@ -1823,6 +1947,44 @@ const LOCKFILES = new Set([
  * cached proof, and lockfile changes would swap the executed dependencies
  * under an old proof.
  */
+/**
+ * The measurement surface of a manifest file: for `package.json` its
+ * scripts object (dependency edits are not instrument changes), for a
+ * Makefile its recipe lines, for everything else the whole text.
+ */
+function instrumentSurfaceOf(rel: string, text: string): string {
+  const base = rel.split("/").pop() ?? rel;
+  if (base === "package.json") {
+    try {
+      const parsed = JSON.parse(text) as { scripts?: unknown };
+      return JSON.stringify(parsed.scripts ?? {});
+    } catch {
+      return text;
+    }
+  }
+  if (/^(makefile|gnumakefile)$/i.test(base)) {
+    return text
+      .split("\n")
+      .filter((l) => l.startsWith("\t"))
+      .join("\n");
+  }
+  return text;
+}
+
+/**
+ * Whether a changed manifest's test/build definitions differ from the
+ * base revision's. The gate's instruments are builder-editable text;
+ * a PASS earned under rewritten scripts must be named, never silent —
+ * commit downgrades it to an explicit commit-anyway.
+ */
+export function instrumentDiffers(rel: string, baseText: string | null, curText: string | undefined): boolean {
+  const base = rel.split("/").pop() ?? rel;
+  if (!CONFIG_MANIFESTS.has(base) && !/\.csproj$/i.test(base)) return false;
+  if (curText === undefined) return baseText !== null;
+  if (baseText === null) return true;
+  return instrumentSurfaceOf(rel, baseText) !== instrumentSurfaceOf(rel, curText);
+}
+
 export function isConfigLike(rel: string): boolean {
   const base = rel.split("/").pop() ?? rel;
   const lower = base.toLowerCase();
@@ -2027,7 +2189,31 @@ export function acquireGateLock(cwd: string, name: string): () => void {
           `Contract gate is already running${holder.name ? ` for "${holder.name}"` : ""} (pid ${holder.pid}); wait for it to finish — if no gate is running (stale claim), remove ${file}`,
         );
       }
-      fs.rmSync(file, { force: true });
+      // Stale claim: steal by atomic rename (exactly one contender
+      // lands on the claim that was there), verify what was renamed,
+      // and link a live claim straight back — an unconditional delete
+      // could remove a live claim linked in the window, leaving two
+      // gates formatting one tree.
+      const stale = `${file}.stale.${token}`;
+      try {
+        fs.renameSync(file, stale);
+        let stolenPid: number | undefined;
+        try {
+          stolenPid = (JSON.parse(fs.readFileSync(stale, "utf8")) as { pid?: number }).pid;
+        } catch {
+          stolenPid = undefined;
+        }
+        if (typeof stolenPid === "number" && pidAlive(stolenPid)) {
+          try {
+            fs.linkSync(stale, file);
+          } catch {
+            /* path retaken meanwhile */
+          }
+        }
+        fs.rmSync(stale, { force: true });
+      } catch {
+        /* raced steal: the retry above re-reads the holder */
+      }
     }
   }
   throw new Error(`Contract gate is already running; wait for it to finish — if no gate is running (stale claim), remove ${file}`);
@@ -2082,6 +2268,7 @@ async function runGateInner(
   const failBefore: GateResult["failBefore"] = [];
   const changedShown: string[] = [];
   const formatChanged: string[] = [];
+  const instrumentChanged: string[] = [];
   const treeParts: string[] = [];
   const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
   const contractText = readContract(cwd, name);
@@ -2183,11 +2370,13 @@ async function runGateInner(
     listedByRepo.set(repo.rel, { listed, bytes: await worktreeBytes(repo.root, listed, copyCap) });
   }
 
-  // Format in each real tree first, so copies judge (and ship) formatted
-  // bytes — sandboxed like every other gate command and with the credential
-  // scrub, since the format script is project text the builder may have
-  // edited. An ephemeral check formats nothing: it must not mutate the tree
-  // it only came to measure.
+  // Format first, so copies judge (and ship) formatted bytes — but in
+  // each repo's gate mirror, never the real tree: the format script is
+  // unattended builder-edited project text, and the real tree holds the
+  // human's uncommitted work. Formatted bytes are applied back and
+  // named. Sandboxed like every other gate command, installs denied,
+  // credential-scrubbed env. An ephemeral check formats nothing: it
+  // must not mutate the tree it only came to measure.
   // Builder-reported tests as repo-relative paths for one repo (spellings
   // normalised so a file is never counted/proved twice under two names).
   const reportedFor = (repoRel: string): string[] =>
@@ -2204,94 +2393,9 @@ async function runGateInner(
     for (const rel of await changedFiles(root, sha)) map.set(rel, await hashFileContent(path.join(root, rel)));
     return map;
   };
-  for (const repo of repos) {
-    if (signal?.aborted) break;
-    if (badRepos.has(repo.rel)) {
-      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
-      continue;
-    }
-    if (options.ephemeral) {
-      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "an ephemeral check does not format the tree" });
-      continue;
-    }
-    if ((listedByRepo.get(repo.rel)?.bytes ?? 0) > copyCap) {
-      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
-      continue;
-    }
-    // Detection is change-aware (a monorepo root runs the touched
-    // subpackage's suite), here against the pre-format tree. Every stack's
-    // formatter runs in the real tree; the copy below judges the result.
-    const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
-    // Overrides describe the project repository (config lives there);
-    // siblings always auto-detect from their own manifests.
-    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
-    const formatStacks = stacks.filter((s) => s.commands.format);
-    if (formatStacks.length > 0) {
-      const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
-      const seenFormat = new Set<string>();
-      for (const stack of formatStacks) {
-        const cmd = stack.commands.format!;
-        if (seenFormat.has(cmd)) continue;
-        seenFormat.add(cmd);
-        progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
-        // A formatter is builder-authored text running in the real tree:
-        // its temp grant is a private per-run dir, never the shared
-        // scratch beside other runs' copies.
-        const fmtTmp = fs.mkdtempSync(path.join(os.tmpdir(), "contract-fmt-"));
-        let r: Awaited<ReturnType<typeof runShell>>;
-        try {
-          r = await runBudgeted(
-            sandboxCommand(cmd, repo.root, [repo.root], undefined, { tempRoot: fmtTmp, denyCredentialReads: true, denyNetwork: !config.gateNetwork }),
-            repo.root,
-            {
-            timeoutSec,
-            signal,
-            env: gateCommandEnv(process.env, config.gateEnv),
-          });
-        } finally {
-          fs.rmSync(fmtTmp, { recursive: true, force: true });
-        }
-        const ok = r.exitCode === 0;
-        const detail = tail(r.output) + timedOutNote(r.timedOut);
-        // An aborted command is not a failed format: record the abort,
-        // let the single "gate aborted" line at the end carry the cause.
-        checks.push({
-          check: "format",
-          repo: repo.rel,
-          ...(stacks.length > 1 ? { stack: stack.label } : {}),
-          status: r.aborted ? "skipped" : ok ? "passed" : "failed",
-          command: cmd,
-          ...(ok || r.aborted ? {} : { detail }),
-          ...(r.aborted ? { detail: "aborted" } : {}),
-        });
-        if (!ok && !r.aborted) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
-      }
-      // The copy must judge the formatted tree: re-list and re-measure after
-      // format (a formatter can create files and can blow the cap that the
-      // pre-format measurement settled), and name what it changed.
-      const afterList = await listedFiles(repo.root);
-      listedByRepo.set(repo.rel, { listed: afterList, bytes: await worktreeBytes(repo.root, afterList, copyCap) });
-      const afterHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
-      for (const [rel, hash] of afterHashes) {
-        if (beforeHashes.get(rel) !== hash) formatChanged.push(shownRepoPath(repo.rel, rel));
-      }
-      for (const rel of beforeHashes.keys()) {
-        if (!afterHashes.has(rel)) formatChanged.push(shownRepoPath(repo.rel, rel));
-      }
-    } else {
-      checks.push({ check: "format", repo: repo.rel, status: "not configured" });
-    }
-  }
-
-  // Sibling mirrors: every repo is copied under one temp parent (the
-  // ct_try layout) so `../sib` path deps and relative cross-repo imports
-  // resolve inside the gate exactly as they do at home — a lone mkdtemp
-  // per repo made them fail (or, when temp depth coincided, silently
-  // resolve to the real sibling and judge the wrong tree). Declared
-  // repos and config.workspace siblings mirror; the remap spans all
-  // roots so absolute install links repoint at the mirrors. Mirrors are
-  // read-only to the judged commands (only the primary copy root is a
-  // writable root below).
+  // Sibling-mirror infrastructure, created up front so the format step
+  // can run in a repo's mirror copy (never the real tree — see below)
+  // and the mirror loop further down reuses it.
   const gateParent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
   const mirrorDestByRoot = new Map<string, string>();
   const usedMirrorNames = new Set<string>();
@@ -2316,12 +2420,170 @@ async function runGateInner(
   }
   const gateRemap = new Map<string, string>();
   for (const m of mirrorSpecs) gateRemap.set(realPathOrSelf(m.root), mirrorDestFor(m.root));
-  // Judged-bytes hashes taken immediately before each declared repo's copy
-  // (the copy→hash window spanning every other repo's mirror let a save
-  // landing mid-copy be hashed as judged while the suite ran older bytes).
+  /** Realpaths whose mirror copy (plus snapshot) already landed. */
+  const copiedMirrors = new Set<string>();
+  /** Judged-bytes hashes, taken from the snapshot below after formatting. */
   const preCopyHashes = new Map<string, string>();
+  for (const repo of repos) {
+    if (signal?.aborted) break;
+    if (badRepos.has(repo.rel)) {
+      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "repository unavailable" });
+      continue;
+    }
+    if (options.ephemeral) {
+      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "an ephemeral check does not format the tree" });
+      continue;
+    }
+    if ((listedByRepo.get(repo.rel)?.bytes ?? 0) > copyCap) {
+      checks.push({ check: "format", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
+      continue;
+    }
+    // Detection is change-aware (a monorepo root runs the touched
+    // subpackage's suite), here against the pre-format tree. Every stack's
+    // formatter runs in the repo's gate mirror below; the formatted bytes
+    // are then applied back to the real tree and named.
+    const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
+    // Overrides describe the project repository (config lives there);
+    // siblings always auto-detect from their own manifests.
+    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
+    const formatStacks = stacks.filter((s) => s.commands.format);
+    if (formatStacks.length > 0) {
+      const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
+      // Format in this repo's gate mirror, never the real tree: the
+      // format script is builder-edited project text executing
+      // unattended, and the real tree holds the human's uncommitted
+      // work (and the installs the gate links into its copy). Formatted
+      // bytes are applied back below, then named.
+      const mirrorRoot = mirrorDestFor(repo.root);
+      let formatCopyOk = copiedMirrors.has(realPathOrSelf(repo.root));
+      if (!formatCopyOk && !signal?.aborted) {
+        try {
+          await copyWorktree(repo.root, mirrorRoot, listedByRepo.get(repo.rel)?.listed ?? [], 0, { signal, remap: gateRemap });
+          await initSnapshotRepo(mirrorRoot, signal);
+          copiedMirrors.add(realPathOrSelf(repo.root));
+          formatCopyOk = true;
+        } catch {
+          formatCopyOk = false;
+        }
+      }
+      const uniqueFormats = [...new Map(formatStacks.map((s) => [s.commands.format!, s])).values()];
+      let formatAborted = false;
+      if (!formatCopyOk) {
+        if (!signal?.aborted) {
+          failures.push(`${label(repo.rel)}format copy unavailable: Contract could not copy the tree to format it in — formatter scripts never run against the real tree`);
+          for (const stack of uniqueFormats) {
+            checks.push({
+              check: "format",
+              repo: repo.rel,
+              ...(stacks.length > 1 ? { stack: stack.label } : {}),
+              status: "failed",
+              command: stack.commands.format,
+              detail: "gate copy unavailable for formatting",
+            });
+          }
+        }
+      } else {
+        for (const stack of uniqueFormats) {
+          const cmd = stack.commands.format!;
+          progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
+          // A formatter is builder-authored text: its temp grant is a
+          // private per-run dir, never the shared scratch beside other
+          // runs' copies; installs stay read-only (the mirror links the
+          // real ones, and a formatter must never patch what ships).
+          const fmtTmp = fs.mkdtempSync(path.join(os.tmpdir(), "contract-fmt-"));
+          let r: Awaited<ReturnType<typeof runShell>>;
+          try {
+            r = await runBudgeted(
+              sandboxCommand(cmd, mirrorRoot, [mirrorRoot], undefined, {
+                tempRoot: fmtTmp,
+                denyCredentialReads: true,
+                denyNetwork: !config.gateNetwork,
+                denyInstalls: true,
+                restrictReads: true,
+                readableRoots: [gateParent],
+              }),
+              mirrorRoot,
+              {
+                timeoutSec,
+                signal,
+                env: gateCommandEnv(process.env, config.gateEnv),
+              },
+            );
+          } finally {
+            fs.rmSync(fmtTmp, { recursive: true, force: true });
+          }
+          if (r.aborted) formatAborted = true;
+          const ok = r.exitCode === 0;
+          const detail = tail(r.output) + timedOutNote(r.timedOut);
+          // An aborted command is not a failed format: record the abort,
+          // let the single "gate aborted" line at the end carry the cause.
+          checks.push({
+            check: "format",
+            repo: repo.rel,
+            ...(stacks.length > 1 ? { stack: stack.label } : {}),
+            status: r.aborted ? "skipped" : ok ? "passed" : "failed",
+            command: cmd,
+            ...(ok || r.aborted ? {} : { detail }),
+            ...(r.aborted ? { detail: "aborted" } : {}),
+          });
+          if (!ok && !r.aborted) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
+        }
+        // Apply the formatted bytes back to the real tree: the touched
+        // set is everything already changed vs base plus everything the
+        // mirror snapshot now differs on (formatter-created files).
+        if (!formatAborted && !signal?.aborted) {
+          const mirrorHead = await headSha(mirrorRoot);
+          const touchedByFormatter = mirrorHead ? await changedFiles(mirrorRoot, mirrorHead).catch(() => [] as string[]) : [];
+          const touched = new Set([...beforeHashes.keys(), ...touchedByFormatter]);
+          const applyError = applyFormattedFiles(mirrorRoot, repo.root, [...touched]);
+          if (applyError) failures.push(`${label(repo.rel)}formatter changes could not be applied back to the real tree: ${applyError}`);
+        }
+      }
+      // The copy must judge the formatted tree: re-list and re-measure after
+      // format (a formatter can create files and can blow the cap that the
+      // pre-format measurement settled), and name what it changed.
+      const afterList = await listedFiles(repo.root);
+      listedByRepo.set(repo.rel, { listed: afterList, bytes: await worktreeBytes(repo.root, afterList, copyCap) });
+      const afterHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
+      for (const [rel, hash] of afterHashes) {
+        if (beforeHashes.get(rel) !== hash) formatChanged.push(shownRepoPath(repo.rel, rel));
+      }
+      for (const rel of beforeHashes.keys()) {
+        if (!afterHashes.has(rel)) formatChanged.push(shownRepoPath(repo.rel, rel));
+      }
+    } else {
+      checks.push({ check: "format", repo: repo.rel, status: "not configured" });
+    }
+  }
+
+  // Judged-bytes snapshot (snapshot-once): hashes of the real tree as
+  // formatted, taken now — before the remaining mirror copies — from
+  // which the verdict's treeParts and the end-of-gate re-hash both
+  // derive. A changed file with no entry here appeared after the
+  // snapshot: "tree moved", never bound by a live fallback hash.
+  if (!signal?.aborted) {
+    for (const repo of repos) {
+      if (badRepos.has(repo.rel)) continue;
+      if ((listedByRepo.get(repo.rel)?.bytes ?? 0) > copyCap) continue;
+      for (const rel of await changedFiles(repo.root, validSha(baseFor(repo.rel)))) {
+        preCopyHashes.set(`${repo.root}\0${rel}`, await hashFileContent(path.join(repo.root, rel)));
+      }
+    }
+  }
+
+  // Sibling mirrors: every repo is copied under one temp parent (the
+  // ct_try layout, infrastructure above) so `../sib` path deps and
+  // relative cross-repo imports resolve inside the gate exactly as they
+  // do at home — a lone mkdtemp per repo made them fail (or, when temp
+  // depth coincided, silently resolve to the real sibling and judge the
+  // wrong tree). Declared repos and config.workspace siblings mirror;
+  // the remap spans all roots so absolute install links repoint at the
+  // mirrors. Mirrors are read-only to the judged commands (only the
+  // primary copy root is a writable root below). A repo whose mirror
+  // already landed for formatting is not copied twice.
   for (const m of mirrorSpecs) {
     if (signal?.aborted) break;
+    if (copiedMirrors.has(realPathOrSelf(m.root))) continue;
     try {
       let files: string[];
       let bytes: number;
@@ -2336,13 +2598,9 @@ async function runGateInner(
       }
       if (bytes > copyCap) continue;
       const dest = mirrorDestFor(m.root);
-      if (measured) {
-        for (const rel of await changedFiles(m.root, validSha(baseFor(m.rel)))) {
-          preCopyHashes.set(`${m.root}\0${rel}`, await hashFileContent(path.join(m.root, rel)));
-        }
-      }
       await copyWorktree(m.root, dest, files, 0, { signal, remap: gateRemap });
       await initSnapshotRepo(dest, signal);
+      copiedMirrors.add(realPathOrSelf(m.root));
     } catch (err) {
       if ((err as { name?: string }).name === "AbortError") break;
       /* mirror failed: a primary repo falls back to its own copy below;
@@ -2377,10 +2635,28 @@ async function runGateInner(
     }
     const env = gateCommandEnv(repoEnv(repo.root), config.gateEnv);
     for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
+    // Measurement-vs-base: manifests whose scripts/runner definitions
+    // changed since the freeze (added, edited, deleted). Recorded on the
+    // verdict and named at commit — never a silent instrument swap.
+    if (baseSha) {
+      for (const rel of changed) {
+        const baseText = await readAt(repo.root, baseSha, rel);
+        if (instrumentDiffers(rel, baseText, readTextFile(repo.root, rel))) {
+          instrumentChanged.push(shownRepoPath(repo.rel, rel));
+        }
+      }
+    }
     for (const rel of changed) {
-      const hash = preCopyHashes.get(`${repo.root}\0${rel}`) ?? (await hashFileContent(path.join(repo.root, rel)));
-      treeParts.push(`${shownRepoPath(repo.rel, rel)}\0${hash}`);
-      treeCheck.push({ root: repo.root, rel, shown: shownRepoPath(repo.rel, rel), hash });
+      const snapHash = preCopyHashes.get(`${repo.root}\0${rel}`);
+      if (snapHash === undefined) {
+        // Appeared (or the snapshot was refused) after the judged-bytes
+        // snapshot: binding it by a live hash would let the verdict and
+        // commit agree on bytes the copy never contained.
+        failures.push(`${label(repo.rel)}tree moved during gate: ${shownRepoPath(repo.rel, rel)} was not in the judged-bytes snapshot taken before copying, so this verdict does not describe the current tree — rerun the gate`);
+        continue;
+      }
+      treeParts.push(`${shownRepoPath(repo.rel, rel)}\0${snapHash}`);
+      treeCheck.push({ root: repo.root, rel, shown: shownRepoPath(repo.rel, rel), hash: snapHash });
     }
 
     const contents: { rel: string; content: string }[] = [];
@@ -2395,11 +2671,14 @@ async function runGateInner(
     // Oversize test/config files cannot be verified at all — say so once,
     // centrally, instead of each check quietly skipping them (fail-open
     // for weakening, fail-closed confusion for coverage and proof).
-    // Lockfiles are exempt: they are generated, routinely exceed the cap,
-    // and cannot be "split" — they enter proof keys and base overlays by
-    // bytes (below), so nothing needs their text.
+    // Lockfiles and snapshot/golden artifacts are exempt: they are
+    // generated, routinely exceed the cap, and cannot be "split" — they
+    // enter proof keys and base overlays by bytes (below), so nothing
+    // needs their text. Only code/config text must be verifiable.
+    const isSnapshotLike = (rel: string): boolean =>
+      /(^|\/)__snapshots__(\/|$)/.test(rel) || /(^|\/)snapshots?(\/|$)/.test(rel) || /\.(snap|golden)$/i.test(rel) || /\.snap\./.test(rel);
     for (const rel of changed) {
-      if (!isHarnessLike(rel) || isLockfile(rel)) continue;
+      if (!isHarnessLike(rel) || isLockfile(rel) || isSnapshotLike(rel)) continue;
       try {
         if (fs.statSync(path.join(repo.root, rel)).size > MAX_FILE_BYTES) {
           failures.push(
@@ -2432,9 +2711,16 @@ async function runGateInner(
       // enter as negative deltas, and only a net loss is weakening.
       let dCases = 0;
       let dAsserts = 0;
-      let curAssertsTotal = 0;
       const shrank: string[] = [];
       const deletedNames: string[] = [];
+      // Set-based assertion loss: distinct assertion expressions present
+      // at the base but nowhere today. A pure deletion (no added
+      // expressions anywhere) is weakening even when the raw count drops
+      // by one of many; folding asserts into a loop/row adds an
+      // expression, and deleting a duplicate changes no set member.
+      const baseCorpusSet = new Set<string>();
+      const curCorpusSet = new Set<string>();
+      let anyCorpusAdds = false;
       for (const rel of testBearingRels) {
         const base = await readAt(repo.root, baseSha, rel);
         const shown = shownRepoPath(repo.rel, rel);
@@ -2444,7 +2730,7 @@ async function runGateInner(
           if (current !== undefined) {
             dCases += countTestCases(current);
             dAsserts += countAssertions(current);
-            curAssertsTotal += countAssertions(current);
+            for (const expr of assertionCorpus(current)) curCorpusSet.add(expr);
           }
           continue;
         }
@@ -2454,24 +2740,33 @@ async function runGateInner(
           if (!exists) {
             dCases -= countTestCases(base);
             dAsserts -= countAssertions(base);
+            for (const expr of assertionCorpus(base)) baseCorpusSet.add(expr);
             deletedNames.push(shown);
             shrank.push(shown);
           }
           continue;
         }
-        const dc = countTestCases(current) - countTestCases(base);
+        for (const expr of assertionCorpus(base)) baseCorpusSet.add(expr);
+        for (const expr of assertionCorpus(current)) curCorpusSet.add(expr);
+        if (corpusAddsAssertion(current, base)) anyCorpusAdds = true;
+        let dc = countTestCases(current) - countTestCases(base);
         const da = countAssertions(current) - countAssertions(base);
+        // Imported case tables: the counter sees one call site either
+        // way, so a negative delta against such a file is not evidence.
+        if (dc < 0 && (hasImportedCaseTable(current) || hasImportedCaseTable(base))) dc = 0;
         dCases += dc;
         dAsserts += da;
-        curAssertsTotal += countAssertions(current);
         if (dc < 0 || da < 0) shrank.push(shown);
       }
-      // Assertion-count drops alone are consolidation-shaped (a surviving
-      // assert inside a row/loop body executes many times but counts once):
-      // hard-fail on case loss, or when every assertion left the changed
-      // test files. The fail-before delta and the prompt carry the rest.
-      if (dCases < 0 || (dAsserts < 0 && curAssertsTotal === 0)) {
-        const issue = `test cases fell across changed test files (${deletedNames.length ? `deleted: ${deletedNames.join(", ")}; ` : ""}net ${dCases} case(s), ${dAsserts} assertion(s); shrank: ${[...new Set(shrank)].join(", ")})`;
+      // Hard-fail on case loss, or on distinct assertions deleted with
+      // no added expression and no net case growth (pure gutting in
+      // place). Consolidation shapes — asserts folded into a proving
+      // sibling file while cases grow, or a surviving assert inside a
+      // row/loop body — stay advisory here; the fail-before delta and
+      // the prompt carry the rest.
+      const lostAssertions = [...baseCorpusSet].filter((expr) => !curCorpusSet.has(expr));
+      if (dCases < 0 || (lostAssertions.length > 0 && dAsserts < 0 && !anyCorpusAdds && dCases === 0)) {
+        const issue = `test cases/assertions fell across changed test files (${deletedNames.length ? `deleted: ${deletedNames.join(", ")}; ` : ""}net ${dCases} case(s), ${dAsserts} assertion(s)${lostAssertions.length ? `, ${lostAssertions.length} distinct assertion(s) deleted` : ""}; shrank: ${[...new Set(shrank)].join(", ")})`;
         weakening.push(issue);
         failures.push(`weakened test: ${issue}`);
       }
@@ -2523,7 +2818,13 @@ async function runGateInner(
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
         const r = await runBudgeted(
-          sandboxCommand(command, copyRoot, [copyRoot], undefined, { denyInstalls: true, denyCredentialReads: true, denyNetwork: !config.gateNetwork }),
+          sandboxCommand(command, copyRoot, [copyRoot], undefined, {
+            denyInstalls: true,
+            denyCredentialReads: true,
+            denyNetwork: !config.gateNetwork,
+            restrictReads: true,
+            readableRoots: [path.dirname(copyRoot)],
+          }),
           copyRoot,
           { timeoutSec, signal, env },
         );
@@ -2542,8 +2843,13 @@ async function runGateInner(
         // "Ran" is execution evidence, not exit status: a zero-exec
         // summary (or silent `true`) ran nothing whatever its exit code.
         // A timed-out/aborted run did execute — it was killed, not absent.
-        const executed = check === "tests" ? executedTestCount(r.output) : undefined;
-        const ran = check === "tests" ? testsRanEvidence(r.output) || r.timedOut === true || r.aborted === true : true;
+        // Runner-written report files in the copy outrank stdout grammar.
+        const fileExecuted = check === "tests" ? executedFromReportFiles(copyRoot) : undefined;
+        const executed = check === "tests" ? (fileExecuted ?? executedTestCount(r.output)) : undefined;
+        const ran =
+          check === "tests"
+            ? (executed !== undefined ? executed > 0 : testsRanEvidence(r.output)) || r.timedOut === true || r.aborted === true
+            : true;
         return { ok, ran, timedOut: r.timedOut ?? false, aborted: r.aborted ?? false, executed };
       };
       // Every detected stack builds/tests/lints on its own account; a repo
@@ -2558,6 +2864,16 @@ async function runGateInner(
             if (tested.executed !== undefined) {
               executedKnown = true;
               totalExecuted += tested.executed;
+            }
+            // Per-stack participation: the floors below are aggregate, so
+            // one green stack used to satisfy them while a second stack's
+            // suite never ran (undetected-by-name scripts, silent
+            // runners). Each detected stack with a test command must
+            // produce its own execution evidence.
+            if (!tested.ran && !tested.aborted) {
+              failures.push(
+                `${label(repo.rel)}${stacks.length > 1 ? `[${stack.label}] ` : ""}test command (${stack.commands.test}) produced no evidence that any test executed — this stack's suite may not have run at all`,
+              );
             }
           }
           await runInCopy("lint", stack.label, stack.commands.lint);
@@ -2615,6 +2931,10 @@ async function runGateInner(
         }
       }
       const toProve: string[] = [];
+      // Files obligated only by a corpus-shape change (no case growth):
+      // if they pass on the base they are preservation-shaped, not
+      // unprovable — see the conversion at the verdict below.
+      const corpusOnlyRels = new Set<string>();
       for (const rel of counted) {
         if (!baseFiles.has(rel)) {
           const text = readTextFile(repo.root, rel);
@@ -2640,8 +2960,19 @@ async function runGateInner(
         // into a proving sibling file are consolidation, and obligating
         // the source file made every consolidation unprovable (its
         // remaining cases pass on the base by construction).
-        if (effectiveCaseCount(curText) > effectiveCaseCount(baseText ?? "") || corpusAddsAssertion(curText, baseText ?? "")) {
+        const grew = effectiveCaseCount(curText) > effectiveCaseCount(baseText ?? "");
+        if (grew || corpusAddsAssertion(curText, baseText ?? "")) {
           toProve.push(rel);
+          // Preservation conversion (below) applies only to pure
+          // additions: no distinct base assertion expression lost. A
+          // substitution (`assert.equal` → `assert.ok`) loses one and
+          // gains one — that is weaken-in-place's shape, and its
+          // obligation stays hard.
+          if (!grew) {
+            const curCorpus = new Set(assertionCorpus(curText));
+            const lostAny = assertionCorpus(baseText ?? "").some((expr) => !curCorpus.has(expr));
+            if (!lostAny) corpusOnlyRels.add(rel);
+          }
         }
       }
       // Fail-before proof, grouped by the stack that owns each file. Every
@@ -2670,6 +3001,30 @@ async function runGateInner(
       // *remaining* file dies on real provided surface — crediting the
       // harness file itself let a stubbing helper prove by load death.
       const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
+      // Proof-key inputs beyond this repo: workspace-sibling mirrors are
+      // copied at their *current* contents (no recorded base), and
+      // gateEnv/gateNetwork change what the base suite sees — all belong
+      // in the key, or a cached proof rides a sibling that has moved.
+      // A sibling's digest is its HEAD plus the content of whatever
+      // `git status` reports dirty (clean tracked content is HEAD's).
+      const proofExtraParts: string[] = [`env:${[...config.gateEnv].sort().join(",")}`, `net:${config.gateNetwork ? "1" : "0"}`];
+      for (const m of mirrorSpecs) {
+        if (declaredRealRoots.has(realPathOrSelf(m.root))) continue;
+        const head = (await headSha(m.root)) ?? "<none>";
+        const st = await runShell("git status --porcelain -z", m.root, { timeoutSec: 30 });
+        const dirtyRels: string[] = [];
+        const tokens = st.output.split("\0");
+        for (let i = 0; i < tokens.length; i++) {
+          const t = tokens[i];
+          if (!/^[ MARCUDT?!]{2} /.test(t)) continue;
+          if (/[RC]/.test(t.slice(0, 2))) i++;
+          if (t.slice(3)) dirtyRels.push(t.slice(3));
+        }
+        const parts = [head];
+        for (const rel of dirtyRels.sort()) parts.push(`${rel}\0${await hashFileContent(path.join(m.root, rel))}`);
+        proofExtraParts.push(`${m.rel}:${crypto.createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16)}`);
+      }
+      const proofExtra = proofExtraParts.join("|");
       if (toProve.length === 0) {
         const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
         checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
@@ -2708,8 +3063,11 @@ async function runGateInner(
           // v6 keys exclude other proved files (isolated runs) and are never
           // reused under the scoped-attribution rule; v7 keys cover the
           // classified harness set (test-only importers overlay and key
-          // beside name-pattern harness) and are never reused under it.
-          hash.update("fail-before-per-file-v7\n");
+          // beside name-pattern harness) and are never reused under it;
+          // v8 keys also cover workspace-sibling contents and the
+          // gateEnv/gateNetwork flags the base runs execute under.
+          hash.update("fail-before-per-file-v8\n");
+          hash.update(proofExtra);
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
           hash.update(testCommand);
@@ -2722,11 +3080,17 @@ async function runGateInner(
           return hash.digest("hex").slice(0, 24);
         };
         const keyOf = (rel: string) => `${repo.rel}\0${rel}`;
-        const results = new Map<string, { proved: boolean; detail?: string }>();
+        const results = new Map<string, { proved: boolean; detail?: string; weak?: boolean }>();
         const uncached: string[] = [];
         for (const rel of groupFiles) {
-          if (previous?.failBeforeProofKeys?.[keyOf(rel)] === (await proofKeyFor(rel))) {
-            results.set(rel, { proved: true, detail: "cached proof: this exact test failed on the base before" });
+          const key = await proofKeyFor(rel);
+          const stored = previous?.failBeforeProofKeys?.[keyOf(rel)];
+          if (stored === key || stored === `${key}:weak`) {
+            results.set(rel, {
+              proved: true,
+              detail: "cached proof: this exact test failed on the base before",
+              ...(stored.endsWith(":weak") ? { weak: true } : {}),
+            });
           } else {
             uncached.push(rel);
           }
@@ -2844,6 +3208,8 @@ async function runGateInner(
                     denyInstalls: true,
                     denyCredentialReads: true,
                     denyNetwork: !config.gateNetwork,
+                    restrictReads: true,
+                    readableRoots: [path.dirname(baseRoot)],
                   }),
                   baseRoot,
                   { timeoutSec, signal, env: baseEnv },
@@ -2856,6 +3222,8 @@ async function runGateInner(
                     denyInstalls: true,
                     denyCredentialReads: true,
                     denyNetwork: !config.gateNetwork,
+                    restrictReads: true,
+                    readableRoots: [path.dirname(baseRoot)],
                   }),
                   baseRoot,
                   { timeoutSec, signal, env: baseEnv },
@@ -2896,7 +3264,8 @@ async function runGateInner(
                   }
                   const target = path.join(baseRoot, rel);
                   const saved = savePathState(target);
-                  let outcome: { proved: boolean; detail?: string };
+                  let outcome: { proved: boolean; detail?: string; weak?: boolean };
+                  let verdictReason: string | undefined;
                   try {
                     fs.mkdirSync(path.dirname(target), { recursive: true });
                     // Mixed source/test files (colocated Rust tests): overlay
@@ -2915,6 +3284,7 @@ async function runGateInner(
                         surface && !baselineDead
                           ? {
                               proved: true,
+                              weak: true,
                               detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
                             }
                           : {
@@ -2940,10 +3310,12 @@ async function runGateInner(
                         providedNames,
                         setParams,
                       });
+                      verdictReason = verdict.reason;
                       outcome = verdict.proved
                         ? verdict.reason === "missing-surface"
                           ? {
                               proved: true,
+                              weak: true,
                               detail: `${shown}: proved by missing surface — the base run dies on ${verdict.loadFile ? shownRepoPath(repo.rel, verdict.loadFile) : `\`${verdict.surfaceName}\``}, which this change provides`,
                             }
                           : { proved: true }
@@ -2965,11 +3337,23 @@ async function runGateInner(
                                           : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
                           };
                     }
+                    // Preservation-shaped corpus change: obligated only by
+                    // corpus shape, and the file passes on the base — that
+                    // is preservation observed, not a proof owed. Recorded
+                    // weak (named at commit), so legit test refactors stop
+                    // deadlocking against an impossible obligation.
+                    if (!outcome.proved && verdictReason === "passes-on-base" && corpusOnlyRels.has(rel)) {
+                      outcome = {
+                        proved: true,
+                        weak: true,
+                        detail: `${shown}: preservation-shaped change — this file passes on the base code, so it owes no fail-before proof (its assertion corpus changed shape); weak evidence, not a behaviour proof`,
+                      };
+                    }
                   } finally {
                     restorePathState(target, saved);
                   }
                   results.set(rel, outcome);
-                  if (outcome.proved) proofKeys[keyOf(rel)] = await proofKeyFor(rel);
+                  if (outcome.proved) proofKeys[keyOf(rel)] = `${await proofKeyFor(rel)}${outcome.weak ? ":weak" : ""}`;
                 }
               }
               } // if (!baseBroken)
@@ -2986,6 +3370,7 @@ async function runGateInner(
             test: shownRepoPath(repo.rel, rel),
             proved: res.proved,
             ...(res.detail ? { detail: res.detail } : {}),
+            ...(res.weak ? { weak: true } : {}),
           });
         }
         checks.push({
@@ -3067,6 +3452,7 @@ async function runGateInner(
     failBeforeProofKeys: proofKeys,
     treeHash: hashTreeParts(treeParts),
     ...(formatChanged.length > 0 ? { formatChanged } : {}),
+    ...(instrumentChanged.length > 0 ? { instrumentChanged } : {}),
   };
   // An aborted run is no verdict: it writes nothing a later reader could
   // mistake for one (the caller still gets the result for its message).

@@ -18,7 +18,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { gateSummary, readGate, removeGate } from "./gate.ts";
-import { freezeBase, repoProblem, sweepBaseRefs } from "./git.ts";
+import { INSTALL_SEGMENTS, freezeBase, repoProblem, sweepBaseRefs } from "./git.ts";
 import {
   PLANNER_SECTION,
   PLANNER_SUMMARY_INSTRUCTIONS,
@@ -28,7 +28,7 @@ import {
   plannerSection,
 } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { cacheRedirectPrefix, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { cacheRedirectPrefix, commandNeedsNetwork, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
   type Active,
   changeDir,
@@ -277,6 +277,16 @@ function snapshotTrees(repos: readonly { rel: string; root: string }[]): TreeSna
     }
     if (!hasHead) for (const f of gitListedZ(repo.root, ["ls-files", "--cached", "-z"])) dirty.add(f);
     for (const f of gitListedZ(repo.root, ["ls-files", "--others", "--exclude-standard", "-z"])) dirty.add(f);
+    // Ignored files are measured too (outside install trees, capped):
+    // planning's promise is that a shell change is *named*, and an
+    // ignored local database/.env mutated silently broke it.
+    let ignoredMeasured = 0;
+    for (const f of gitListedZ(repo.root, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])) {
+      if (ignoredMeasured >= 2_000) break;
+      if (f.split("/").some((s) => INSTALL_SEGMENTS.includes(s))) continue;
+      dirty.add(f);
+      ignoredMeasured++;
+    }
     for (const file of dirty) {
       values.set(`${repo.root}\0${shownRepoPath(repo.rel, file)}`, fileFingerprint(path.join(repo.root, file)));
     }
@@ -446,7 +456,14 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
             // paused contract must still route close-first, not resume.
             if (entry.data.newTopic === true) planningNewTopic.add(key);
             else planningNewTopic.delete(key);
-            if (!owner) writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
+            if (!owner) {
+              // Claim-if-absent in one locked section: two sessions
+              // restoring together must not both reclaim (last write
+              // silently owning while the other still plans locally).
+              withStateLockSync(ctx.cwd, () => {
+                if (!readPlanningOwner(ctx.cwd)) writePlanningOwner(ctx.cwd, { session: key, startedAt: Date.now() });
+              });
+            }
           } else {
             planningSessions.delete(key);
             planningNewTopic.delete(key);
@@ -739,11 +756,18 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // there are otherwise invisible to the change naming, installs
       // being gitignored).
       const isInstall = (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("installs software"));
+      // Same attended posture as the builder: env scrubbed always;
+      // network denied unless the approved risk is remote by definition
+      // (installs, remote writes, git ops) or the verb plainly fetches.
+      const liftNetwork =
+        isInstall ||
+        (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("writes somewhere remote") || r.startsWith("modifies git state"));
       if (sandbox && !risk.sandboxIncompatible)
         ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
           caches: false,
           denyCredentialReads: true,
           scrubEnv: true,
+          denyNetwork: !liftNetwork,
           denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
           denyInstalls: !isInstall,
         });
@@ -754,6 +778,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         caches: false,
         denyCredentialReads: true,
         scrubEnv: true,
+        denyNetwork: !commandNeedsNetwork(command),
         denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
         denyInstalls: true,
       });
@@ -990,10 +1015,30 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         };
       }
       const baseSha = baseShas["."] ?? null;
-      // Generation read + the whole write block under the state lock: the
-      // ownership/active re-proofs above and these writes are one section
-      // no other process can interleave.
+      // The whole write block under the state lock, with the ownership
+      // and active-record re-proofs *inside* it: the pre-lock re-proofs
+      // above are only a fast path — a successor freeze completing
+      // between them and lock entry must refuse this freeze, not be
+      // overwritten by it.
+      let refusedInside: string | undefined;
       withStateLockSync(ctx.cwd, () => {
+      const ownerLocked = readPlanningOwner(ctx.cwd);
+      if (ownerLocked && ownerLocked.session !== key) {
+        refusedInside = "Another session owns planning in this project now, so this freeze was refused and nothing was overwritten. Tell the human: they can take over planning here with /c:plan, or finish in the other session.";
+        return;
+      }
+      const activeLocked = readActive(ctx.cwd);
+      const lockedMoved =
+        (running === undefined) !== (activeLocked === undefined) ||
+        (running !== undefined &&
+          activeLocked !== undefined &&
+          (activeLocked.name !== running.name ||
+            activeLocked.phase !== running.phase ||
+            (readChange(ctx.cwd, activeLocked.name)?.specGeneration ?? 0) !== entryGeneration));
+      if (lockedMoved) {
+        refusedInside = "The active contract changed while Contract was snapshotting the bases (another freeze landed first), so this freeze was refused and nothing was overwritten. Tell the human what happened; re-freeze from the owning planning session.";
+        return;
+      }
       const previous = readChange(ctx.cwd, name);
       writeContract(ctx.cwd, name, contract);
       writeChange(ctx.cwd, {
@@ -1020,6 +1065,9 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // gate.json (same name, earlier terms) must not be read as this one's.
       removeGate(ctx.cwd, name);
       });
+      if (refusedInside) {
+        return { content: [{ type: "text", text: refusedInside }], details: {} };
+      }
       // Persist the cleared intent through the same entry writer restore
       // trusts — a memory-only clear resurrects on restart.
       planningNewTopic.delete(key);

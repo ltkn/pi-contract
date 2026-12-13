@@ -902,9 +902,41 @@ function varRefs(text: string): string[] {
  * Segment-wise and case-insensitive, so `~/.SSH/ID_RSA` matches while
  * `process.env.NODE_ENV` and `.env.example` do not.
  */
+/** Representative credential filenames a glob segment is tested against (see the glob branch in isCredentialWord). */
+const CREDENTIAL_GLOB_REPRESENTATIVES = [
+  ".env",
+  ".env.local",
+  ".env.production",
+  ".env.development",
+  ".env.test",
+  ".envrc",
+  ".netrc",
+  ".pgpass",
+  ".npmrc",
+  "credentials",
+  "credentials.json",
+  "auth.json",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+];
+
+/** A shell glob segment (`*.env`, `.*.npmrc`) as an anchored regex: `*`/`?` only, brackets literal. File-name position only — a bare `**` segment must not match. */
+function globSegmentMatchesCredential(segment: string): boolean {
+  const re = new RegExp(`^${segment.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  return CREDENTIAL_GLOB_REPRESENTATIVES.some((name) => re.test(name));
+}
+
 export function isCredentialWord(word: string): boolean {
   const lower = word.toLowerCase();
   const segments = lower.split(/[/\s'";:]+/).filter(Boolean);
+  // Glob spellings (`cat ./*.env`, grep glob `*.env*`): segment-wise exact
+  // matching missed them, and the shell/grep tool expands the glob to the
+  // credential file anyway. Judge the final segment as a pattern against
+  // representative credential names.
+  const last = segments[segments.length - 1] ?? "";
+  if ((last.includes("*") || last.includes("?")) && globSegmentMatchesCredential(last)) return true;
   for (const s of segments) {
     if (s === ".envrc" || s === ".netrc" || s === ".pgpass" || s === ".npmrc") return true;
     if (s === ".env") return true;
@@ -1601,20 +1633,40 @@ const MUTATING_GIT_SUBS = new Set([
   "maintenance",
 ]);
 
-/** Git config keys whose values execute later (hooks, helpers, pagers, aliases, credential helpers, included config): setting one is a persistence act, not a routine config write. */
-function isPersistentGitConfigKey(key: string): boolean {
-  return (
-    key === "core.hookspath" ||
-    key === "core.fsmonitor" ||
-    key === "core.sshcommand" ||
-    key === "core.pager" ||
-    key === "core.alternateobjectdirectories" ||
-    key === "include.path" ||
-    key === "protocol.ext.allow" ||
-    key.startsWith("credential.") ||
-    key.startsWith("includeif.") ||
-    key.startsWith("alias.")
-  );
+/**
+ * Git config keys the dialog may treat as routine: inert identity/format
+ * preferences whose values never execute. The list is an allowlist, not a
+ * denylist — the denylist missed whole executor families (`filter.*.smudge`
+ * runs on checkout, `core.editor` in every interactive rebase, merge
+ * drivers, external diff), each a persistence act that executed later in
+ * the human's own terminal. Anything not provably inert is persistent.
+ */
+const INERT_GIT_CONFIG_KEYS = new Set([
+  "user.name",
+  "user.email",
+  "init.defaultbranch",
+  "pull.rebase",
+  "pull.ff",
+  "fetch.prune",
+  "color.ui",
+  "color.diff",
+  "color.status",
+  "merge.conflictstyle",
+  "advice.detachedhead",
+]);
+
+function isInertGitConfigKey(key: string): boolean {
+  return INERT_GIT_CONFIG_KEYS.has(key);
+}
+
+/** Destructive-effect signature for dialog kind scopes: a kind grant for the reversible spelling must never resurrect the destructive one (`reset --soft` → `reset --hard`, a kind-scoped `clean -n`...). */
+function gitDestructive(sub: string, rest: readonly string[]): boolean {
+  if (rest.some((a) => a === "--hard")) return true;
+  if (sub === "clean" && rest.some((a) => /^-[a-z]*[fdx]/.test(a))) return true;
+  if ((sub === "checkout" || sub === "restore" || sub === "switch") && rest.includes("--")) return true;
+  if (sub === "stash" && ["push", "pop", "drop", "clear", "apply"].includes(gitSubSub(rest) || "push")) return true;
+  if (sub === "branch" && rest.some((a) => ["-d", "-D", "--delete"].includes(a) || /^-[dD]/.test(a))) return true;
+  return false;
 }
 
 /** First non-option word after a git subcommand (the sub-subcommand, e.g. `stash list`). */
@@ -1631,7 +1683,11 @@ function gitSubSub(rest: readonly string[]): string {
  * aware: `stash list`, `tag -l`, `worktree list` and `clean -n` are reads,
  * and asking about them trains reflex approval of the real thing.
  */
-function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext): string | undefined {
+function mutatingGitReason(
+  peeled: Peeled,
+  state: JudgeState,
+  ctx: JudgeContext,
+): { reason: string; scope?: string } | undefined {
   if (peeled.verb !== "git") return undefined;
   if (state.dirKnown) {
     // Canonicalise via the parent (which exists) so a not-yet-created
@@ -1640,7 +1696,14 @@ function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext)
     if (tempRoots().some((t) => cwd === t || cwd.startsWith(`${t}${path.sep}`))) return undefined;
   }
   const { sub, rest } = gitSubcommand(peeled.args);
-  const gitState = (what: string): string => `modifies git state in the repository (${what})`;
+  // Effect-scoped kind: the dialog's "always this kind" memory keys on
+  // this scope, so a grant for git-reset-normal never resurrects
+  // git-reset-destructive (`--hard`), and `config` grants name their key
+  // class below.
+  const gitState = (what: string): { reason: string; scope: string } => ({
+    reason: `modifies git state in the repository (${what})`,
+    scope: `${sub}:${gitDestructive(sub, rest) ? "destructive" : "normal"}`,
+  });
   if (sub === "config") {
     const nonOpts = rest.filter((a) => !a.startsWith("-"));
     const mutating =
@@ -1649,10 +1712,15 @@ function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext)
     // Persistent/executing keys are a hard class, never kind-eligible: one
     // "always" for `user.email` must not auto-approve `core.hooksPath`
     // (runs on the human's next terminal git command, outside any session)
-    // or a shell alias. Distinct reason, outside every soft prefix.
+    // or a shell alias. Distinct reason, outside every soft prefix. Only
+    // allowlisted inert keys reach the soft reason; a `--global`/`--file`
+    // target is outside this repository entirely and always hard.
     const key = (nonOpts[0] ?? "").toLowerCase();
-    if (isPersistentGitConfigKey(key)) return `sets git config ${key} (executes on future git commands)`;
-    return "writes into a repository's .git/config (git config)";
+    const outsideRepo = rest.some((a) => ["--global", "--system", "--file", "--worktree"].includes(a));
+    if (outsideRepo || !isInertGitConfigKey(key)) {
+      return { reason: `sets persistent git config ${key || "(global)"} (executes on future git commands)` };
+    }
+    return { reason: "writes into a repository's .git/config (git config)", scope: "config:repo-inert" };
   }
   if (sub === "branch" && rest.some((a) => ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"].includes(a) || /^-[dDmMcC]/.test(a))) {
     return gitState("git branch");
@@ -1841,7 +1909,7 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
     return { reason: "pipes a downloaded script into a shell" };
   }
   const gitMut = mutatingGitReason(peeled, state, ctx);
-  if (gitMut) return { reason: gitMut, sandboxIncompatible: true };
+  if (gitMut) return { reason: gitMut.reason, ...(gitMut.scope ? { scope: gitMut.scope } : {}), sandboxIncompatible: true };
   // Install trees and hard links: both live inside the writable roots,
   // so the sandbox happily allows them — and both defeat the gate's
   // changed-file evidence (linked installs, shared inodes). Judged
@@ -1850,15 +1918,18 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   if (installHit) return { reason: installHit };
   const hardlinkHit = hardlinkReason(seg, peeled, ctx);
   if (hardlinkHit) return { reason: hardlinkHit, sandboxIncompatible: true };
-  if (ctx.sandboxed) return undefined;
-  const inline = inlineWriteReason(peeled);
-  if (inline) return { reason: inline };
-  const targets = writeTargetsFor(seg, peeled);
-  // rsync to a remote destination is a remote write wherever it lands.
+  // Egress is judged before the sandboxed return: the attended profiles
+  // keep the network open, so a remote write must reach the human exactly
+  // as it does unsandboxed (rsync to a remote destination is a remote
+  // write wherever it lands).
   if (peeled.verb === "rsync") {
     const dest = destinationOperand(peeled.args);
     if (dest && /^[^/\s]+:/.test(dest)) return { reason: "writes somewhere remote (not this machine)" };
   }
+  if (ctx.sandboxed) return undefined;
+  const inline = inlineWriteReason(peeled);
+  if (inline) return { reason: inline };
+  const targets = writeTargetsFor(seg, peeled);
   for (const target of targets) {
     if (UNREADABLE_TARGET.test(target)) {
       return { reason: `writes to a path spelled with a variable or glob (${target})` };

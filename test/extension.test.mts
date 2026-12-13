@@ -88,12 +88,13 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
   handler({ toolName: "bash", input: timed });
   assert.equal(timed.timeout, 30);
 
-  // A self-sandboxing toolchain (SwiftPM) cannot nest inside ours: in the
-  // disposable scratch it runs unwrapped instead of being refused —
-  // while sudo (also sandboxIncompatible) stays refused above.
+  // A self-sandboxing toolchain (SwiftPM) cannot nest inside ours — and
+  // unwrapped host execution by an unattended sub-agent is never
+  // granted: swift is refused by name here (the gate, whose commands
+  // Contract itself generates, may run `swift --disable-sandbox`
+  // inside its sandbox). Sudo stays refused above for the same reason.
   const swift = { toolName: "bash", input: { command: "swift build" } };
-  assert.equal(handler(swift), undefined, "swift build runs in the scratch, unwrapped");
-  assert.ok(!String(swift.input.command).includes("sandbox-exec"), "swift is not nested in a second sandbox");
+  assert.equal((handler(swift) as { block?: boolean }).block, true, "swift build is refused in ct_try, not unwrapped");
   // `bash -c` payloads are judged: printenv inside one is refused.
   const wrapped = handler({ toolName: "bash", input: { command: "bash -c 'printenv'" } }) as { block?: boolean; reason?: string };
   assert.equal(wrapped.block, true);

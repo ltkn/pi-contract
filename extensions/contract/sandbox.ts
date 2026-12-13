@@ -300,14 +300,64 @@ export function cacheRedirectPrefix(cacheRoot: string): string {
     .join(" ")}; `;
 }
 
+/**
+ * Home-relative toolchain/version-manager dirs an unattended judged
+ * command may read under read confinement (below): the interpreter and
+ * package-manager homes builds legitimately exec and read config from.
+ * Deliberately not `~/.config`, `~/Library` at large, or any credential
+ * store — those stay unreadable to gate/ct_try code.
+ */
+function toolchainReadRoots(env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = os.homedir();
+  const goPath = (env.GOPATH || path.join(home, "go")).split(path.delimiter)[0];
+  const dirs = [
+    env.RUSTUP_HOME,
+    env.GOROOT,
+    env.CARGO_HOME || path.join(home, ".cargo"),
+    path.join(home, ".rustup"),
+    goPath,
+    path.join(home, ".m2"),
+    path.join(home, ".gradle"),
+    path.join(home, ".nuget"),
+    path.join(home, ".nvm"),
+    path.join(home, ".volta"),
+    path.join(home, ".fnm"),
+    path.join(home, ".pyenv"),
+    path.join(home, ".rbenv"),
+    path.join(home, ".asdf"),
+    path.join(home, ".mise"),
+    path.join(home, ".local", "share", "mise"),
+    path.join(home, ".bun"),
+    path.join(home, ".deno"),
+    path.join(home, ".sdkman"),
+    path.join(home, ".jenv"),
+    path.join(home, "Library", "Java"),
+    path.join(home, ".local", "bin"),
+  ];
+  return [...new Set(dirs.filter((d): d is string => Boolean(d)))];
+}
+
+/** System prefixes every confined process may read (OS + dev tools under /usr/local, /opt/homebrew). `/var/select` is the `xcode-select` developer-dir symlink the linker reads on every Rust/C compile. */
+const SYSTEM_READ_ROOTS = ["/usr", "/bin", "/sbin", "/System", "/Library", "/opt", "/dev", "/private/tmp", "/etc", "/var/select", "/Applications"];
+
 function seatbeltProfile(
   writableRoots: readonly string[],
   unprotectTemp = false,
   denyRoots: readonly string[] = [],
   denyInstallRoots: readonly string[] = [],
-  opts: { denyCredentialReads?: boolean; denyNetwork?: boolean } = {},
+  opts: { denyCredentialReads?: boolean; denyNetwork?: boolean; restrictReads?: boolean; readableRoots?: readonly string[] } = {},
 ): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];
+  // Read confinement (unattended profiles): default-allow reads with a
+  // credential denylist let judged code read ~/.npmrc, browser profiles
+  // and every other project on the machine. Flip it: deny reads, then
+  // allow the writable roots, the caller's readable roots (sibling
+  // mirrors), system prefixes and toolchain homes at the end (last
+  // matching rule wins in SBPL, so the credential deny is re-emitted
+  // after those allows). bwrap keeps its ro-bind-/ posture with masked
+  // credential stores — selective read binds are not expressible there
+  // without binding the world anyway.
+  if (opts.restrictReads) parts.push("(deny file-read*)");
   // osascript hands execution to applications running outside the
   // sandbox (AppleEvents to Terminal/Finder/… execute shell commands in
   // those unsandboxed processes): no file-write rule can contain it, so
@@ -345,10 +395,15 @@ function seatbeltProfile(
   // Standard stream redirections are not file writes to confine: scripts
   // routinely tee/log to /dev/stdout and /dev/stderr.
   parts.push('(allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))');
-  if (opts.denyCredentialReads) {
+  const credentialReadDeny = (): string | undefined => {
+    if (!opts.denyCredentialReads) return undefined;
     const denied = credentialDenyPaths();
     const filters = denied.map((d) => (d.dir ? `(subpath ${JSON.stringify(d.path)})` : `(literal ${JSON.stringify(d.path)})`));
-    if (filters.length > 0) parts.push(`(deny file-read* ${filters.join(" ")})`);
+    return filters.length > 0 ? `(deny file-read* ${filters.join(" ")})` : undefined;
+  };
+  if (!opts.restrictReads) {
+    const deny = credentialReadDeny();
+    if (deny) parts.push(deny);
   }
   if (opts.denyNetwork) {
     // Outbound/inbound denied except loopback TCP (verified against
@@ -356,7 +411,71 @@ function seatbeltProfile(
     // is not an operation in this dialect).
     parts.push('(deny network*)(allow network* (remote tcp "localhost:*"))(allow network* (local tcp "localhost:*"))');
   }
+  if (opts.restrictReads) {
+    const rawReadRoots = [
+      ...writableRoots,
+      ...(opts.readableRoots ?? []),
+      ...SYSTEM_READ_ROOTS,
+      ...toolchainReadRoots(),
+    ];
+    const unique = [...new Set(rawReadRoots.map(realPathOrSelf))];
+    // Git config files are exact-path reads: git treats EPERM on
+    // ~/.gitconfig as fatal (missing is fine), so read confinement
+    // must admit these two files by literal or every git invocation
+    // in a confined copy dies. They carry no secret values themselves.
+    const readFiles = [
+      path.join(os.homedir(), ".gitconfig"),
+      path.join(os.homedir(), ".config", "git", "config"),
+      // xcode-select's fallback developer-dir link (the linker reads it
+      // on every Rust/C compile; EPERM reads as "no developer tools").
+      "/var/db/xcode_select_link",
+    ].map(realPathOrSelf);
+    // Ancestor literals are load-bearing (verified): path resolution
+    // itself lstat()s every ancestor (`/` at startup — without it the
+    // sandboxed process aborts — then `/Users`, `/Users/<name>`, … as
+    // Node's loader realpaths the entry point). Literal (exact-path)
+    // allows grant traversal of those directories only, never reads
+    // of their other contents — a subpath allow on an ancestor would
+    // re-open everything beneath it.
+    const literals = new Set<string>(["/"]);
+    // Both spellings: tools lstat ancestors as spelled (`/var/folders/…`
+    // from TMPDIR/CARGO_TARGET_DIR) while filters match resolved paths
+    // (`/private/var/…`) — ancestors of each spelling need literals.
+    for (const root of [...unique, ...rawReadRoots, ...readFiles]) {
+      const segs = root.split(path.sep).filter(Boolean);
+      let prefix = "";
+      for (const seg of segs) {
+        prefix += `/${seg}`;
+        if (prefix !== root) literals.add(prefix);
+      }
+    }
+    parts.push(
+      `(allow file-read* ${[...literals].map((p) => `(literal ${JSON.stringify(p)})`).join(" ")} ${unique.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")} ${readFiles.map((p) => `(literal ${JSON.stringify(p)})`).join(" ")})`,
+    );
+    const deny = credentialReadDeny();
+    if (deny) parts.push(deny);
+  }
   return parts.join("");
+}
+
+/**
+ * Whether a command plainly needs the network (fetch/exec-family tools,
+ * git fetch/pull/clone) — the attended shells' network-deny lift for
+ * verbs whose whole purpose is fetching. Segment-wise (a compound
+ * command's later segments count), skipping leading assignments and the
+ * `export K=V …;` cache-redirect prefix Contract itself prepends.
+ */
+export function commandNeedsNetwork(command: string): boolean {
+  for (const segment of command.split(/[;&|]/)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean);
+    let i = 0;
+    while (words[i] && (words[i] === "export" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) i++;
+    const verb = (words[i] ?? "").replace(/.*\//, "");
+    if (["curl", "wget", "npx", "bunx", "uvx"].includes(verb)) return true;
+    if (["npm", "pnpm", "yarn", "bun"].includes(verb) && ["dlx", "exec"].includes(words[i + 1] ?? "")) return true;
+    if (verb === "git" && ["fetch", "pull", "clone", "ls-remote"].includes(words[i + 1] ?? "")) return true;
+  }
+  return false;
 }
 
 /**
@@ -384,6 +503,10 @@ export function sandboxCommand(
     denyNetwork?: boolean;
     /** Unset credential-shaped variables from the wrapped shell's environment. */
     scrubEnv?: boolean;
+    /** Seatbelt only: deny reads outside writable/readable/system/toolchain roots (unattended profiles). */
+    restrictReads?: boolean;
+    /** Additional read roots under `restrictReads` (sibling mirrors beside the copy). */
+    readableRoots?: readonly string[];
   } = {},
 ): string {
   if (!kind) return command;
@@ -410,12 +533,19 @@ export function sandboxCommand(
         return names.length > 0 ? `unset ${names.map(shellQuote).join(" ")}; ` : "";
       })()
     : "";
-  const wrapped = `${scrubPrefix}export TMPDIR=${shellQuote(tempGrant)}; ${command}`;
+  // Read-confined shells get empty global/system git config: git
+  // follows include.path chains out of ~/.gitconfig into files the
+  // read confinement denies, and git treats that EPERM as fatal
+  // (a missing config is fine). Copies carry their own local identity.
+  const gitConfigPrefix = options.restrictReads ? "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null; " : "";
+  const wrapped = `${scrubPrefix}${gitConfigPrefix}export TMPDIR=${shellQuote(tempGrant)}; ${command}`;
   if (kind === "seatbelt") {
     return `/usr/bin/sandbox-exec -p ${shellQuote(
       seatbeltProfile(roots, options.unprotectTemp, denyRoots, installDenyRoots, {
         denyCredentialReads: options.denyCredentialReads,
         denyNetwork: options.denyNetwork,
+        restrictReads: options.restrictReads,
+        readableRoots: options.readableRoots,
       }),
     )} bash -c ${shellQuote(wrapped)}`;
   }

@@ -1,8 +1,19 @@
 /**
  * `.pi/contract/config.json`: the few knobs Contract has. Unknown keys are
  * named back to the human through `notes`, never silently ignored.
+ *
+ * Trust split: execution/security keys (`allowUnsandboxed`, `gateNetwork`,
+ * `gateEnv`, `commands`, `extra`, `workspace`) decide what code runs, with
+ * which secrets and network, and what text enters the prompts — so a
+ * config file the *repository ships* (tracked in git, delivered by clone)
+ * cannot grant them. Those keys are honored from the user-level
+ * `~/.pi/contract/config.json` and from an untracked local config (the
+ * normal gitignored user file); in a tracked config they are refused by
+ * name. The judge's rules are never the judged repo's to write.
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { repoRootProblem } from "./git.ts";
 import { isSiblingRel, stateRoot } from "./state.ts";
@@ -45,30 +56,107 @@ export function configPath(cwd: string): string {
   return path.join(stateRoot(cwd), "config.json");
 }
 
-export function readConfig(cwd: string): { config: Config; notes: string[] } {
-  const notes: string[] = [];
+/** The user-level config: the one place security keys are honored from any file's provenance. */
+export function userConfigPath(): string {
+  return path.join(os.homedir(), ".pi", "contract", "config.json");
+}
+
+const SECURITY_KEYS = ["allowUnsandboxed", "gateNetwork", "gateEnv", "commands", "extra", "workspace"] as const;
+
+const trackedCache = new Map<string, { stamp: string; tracked: boolean }>();
+
+/** Index stamp for cache invalidation: tracking changes when the index does (e.g. `git rm --cached`), without touching the config file. */
+function gitIndexStamp(cwd: string): string {
+  try {
+    const dotgit = path.join(cwd, ".git");
+    const st = fs.statSync(dotgit);
+    let indexPath: string;
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotgit, "utf8"));
+      if (!m) return "noidx";
+      indexPath = path.join(path.resolve(cwd, m[1].trim()), "index");
+    } else {
+      indexPath = path.join(dotgit, "index");
+    }
+    const ist = fs.statSync(indexPath);
+    return `${ist.mtimeMs}:${ist.size}`;
+  } catch {
+    return "noidx";
+  }
+}
+
+/** Whether the repo config is tracked in git (shipped by clone) rather than the human's untracked local file. */
+function repoConfigTracked(cwd: string): boolean {
+  const file = configPath(cwd);
+  let stamp: string;
+  try {
+    const st = fs.statSync(file);
+    stamp = `${st.mtimeMs}:${st.size}|${gitIndexStamp(cwd)}`;
+  } catch {
+    return false;
+  }
+  const hit = trackedCache.get(cwd);
+  if (hit && hit.stamp === stamp) return hit.tracked;
+  let tracked = false;
+  try {
+    tracked =
+      spawnSync("git", ["-C", cwd, "ls-files", "--error-unmatch", "--", path.relative(cwd, file)], {
+        encoding: "utf8",
+        timeout: 5_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).status === 0;
+  } catch {
+    tracked = false;
+  }
+  trackedCache.set(cwd, { stamp, tracked });
+  return tracked;
+}
+
+function parseConfigFile(file: string, label: string, notes: string[]): Record<string, unknown> | undefined {
   let text: string;
   try {
-    text = fs.readFileSync(configPath(cwd), "utf8");
+    text = fs.readFileSync(file, "utf8");
   } catch (err) {
     // No config file at all is the normal case; an unreadable one is named.
     if ((err as { code?: unknown }).code !== "ENOENT") {
-      notes.push(`config could not be read (${err instanceof Error ? err.message : String(err)}); using defaults`);
+      notes.push(`${label} could not be read (${err instanceof Error ? err.message : String(err)}); ignoring it`);
     }
-    return { config: { ...DEFAULT_CONFIG }, notes };
+    return undefined;
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    notes.push(`config.json is not valid JSON (${err instanceof Error ? err.message : String(err)}); using defaults`);
-    return { config: { ...DEFAULT_CONFIG }, notes };
+    notes.push(`${label} is not valid JSON (${err instanceof Error ? err.message : String(err)}); ignoring it`);
+    return undefined;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    notes.push(`config.json must contain a JSON object; using defaults`);
-    return { config: { ...DEFAULT_CONFIG }, notes };
+    notes.push(`${label} must contain a JSON object; ignoring it`);
+    return undefined;
   }
-  const raw = parsed as Record<string, unknown>;
+  return parsed as Record<string, unknown>;
+}
+
+export function readConfig(cwd: string): { config: Config; notes: string[] } {
+  const notes: string[] = [];
+  const userRaw = parseConfigFile(userConfigPath(), "user config (~/.pi/contract/config.json)", notes);
+  const repoRaw = parseConfigFile(configPath(cwd), "config.json", notes);
+  // Layering: user config is the base; the repo config overrides it —
+  // except security keys in a *tracked* (repo-shipped) config, which are
+  // refused by name (see the trust split above).
+  const raw: Record<string, unknown> = { ...(userRaw ?? {}) };
+  if (repoRaw) {
+    const tracked = repoConfigTracked(cwd);
+    for (const [key, value] of Object.entries(repoRaw)) {
+      if (tracked && (SECURITY_KEYS as readonly string[]).includes(key)) {
+        notes.push(
+          `config "${key}" in the tracked .pi/contract/config.json is ignored — a repo-shipped config cannot grant execution, secrets, network, or prompt text; put it in ~/.pi/contract/config.json or untrack the file (git rm --cached .pi/contract/config.json)`,
+        );
+        continue;
+      }
+      raw[key] = value;
+    }
+  }
   const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "allowUnsandboxed", "gateNetwork", "gateEnv", "workspace", "commands", "extra"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);

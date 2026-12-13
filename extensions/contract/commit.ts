@@ -9,12 +9,21 @@
  * the next plan starts from idle instead of rebuilding the finished one.
  * With no UI to confirm in, it refuses — a commit is the human's act.
  */
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { computeTreeHash, readGate } from "./gate.ts";
 import { changedFiles, deleteBaseRefs, git, hashFileContent, headSha, listedFiles, repoProblem, submoduleContentDirty } from "./git.ts";
 import { clearActiveIf, readActive, readChange, resolveRepos, shownRepoPath } from "./state.ts";
+
+/** A staged blob's bytes by object id (binary-safe), or undefined when git cannot produce it. */
+function stagedBlob(cwd: string, oid: string): Buffer | undefined {
+  const r = spawnSync("git", ["cat-file", "blob", oid], { cwd, maxBuffer: 256 * 1024 * 1024 });
+  return r.status === 0 ? r.stdout : undefined;
+}
 
 /** Paths with uncommitted changes against HEAD (untracked files included). */
 async function uncommittedFiles(root: string): Promise<Set<string>> {
@@ -140,12 +149,23 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       // running needs an explicit commit-anyway, never a plain commit.
       const gate = readGate(ctx.cwd, active.name);
       const bound = Boolean(gate?.treeHash) && (await computeTreeHash(ctx.cwd, active.name)) === gate?.treeHash;
-      const plainPass = Boolean(gate?.ok && bound);
+      // A PASS earned under changed measurement instruments, or proved
+      // only by missing surface, is not a plain PASS: the confirmation
+      // must name what the verdict did not establish.
+      const weakProofs = gate?.failBefore.filter((f) => f.weak).length ?? 0;
+      const instrumentChanged = gate?.instrumentChanged ?? [];
+      const plainPass = Boolean(gate?.ok && bound && weakProofs === 0 && instrumentChanged.length === 0);
       const verdictLines: string[] = [];
       if (!gate) verdictLines.push("Last gate: no gate run yet for this contract.");
       else if (!gate.ok) verdictLines.push(`Last gate: FAIL (${new Date(gate.at).toLocaleString()}) — committing lands a red build.`);
       else if (bound) verdictLines.push(`Last gate: PASS (${new Date(gate.at).toLocaleString()}) on exactly this tree.`);
       else verdictLines.push(`Last gate: PASS (${new Date(gate.at).toLocaleString()}), but the tree has changed since — committing lands changes that PASS never judged.`);
+      if (gate?.ok && instrumentChanged.length > 0) {
+        verdictLines.push(`Measurement changed vs the contract base (${instrumentChanged.join(", ")}): the PASS was earned under today's test/build scripts and runner config, which differ from the base's.`);
+      }
+      if (gate?.ok && weakProofs > 0) {
+        verdictLines.push(`${weakProofs} test file(s) proved only by missing surface (a load/compile death on code this change provides) — existence, not a failing assertion on the base.`);
+      }
       // The close consequence, in the same words abandon uses: committing
       // ends tracking in every phase — over a live build that stops its
       // builder (ct_done and guards follow the active pointer).
@@ -246,19 +266,9 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
         if (choice !== "Commit anyway") return;
       }
       if (!stillOurs()) return movedNotice();
-      // Snapshot who staged what before Contract stages anything: on failure
-      // below, only Contract's own staging is rolled back (a file the human
-      // excluded on retry must not linger staged by Contract either).
-      const preStaged = new Set<string>();
-      for (const repo of chosen) {
-        for (const file of repo.files) {
-          const d = await git(repo.root, ["diff", "--cached", "--quiet", "--", file], { allowFail: true });
-          if (d.exitCode !== 0) preStaged.add(`${repo.root}\0${file}`);
-        }
-      }
       // Without an editor there is no offered-bytes snapshot: take it
-      // now, after the last dialog and the staging probes, so the
-      // per-repo re-hash below has the same meaning on every path.
+      // now, after the last dialog, so the per-repo verification below
+      // has the same meaning on every path.
       if (expectedHashes.size === 0) {
         for (const repo of chosen) {
           for (const file of repo.files) {
@@ -266,12 +276,16 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           }
         }
       }
-      const unstageOurs = async (): Promise<void> => {
-        for (const repo of chosen) {
-          const ours = repo.files.filter((f) => !preStaged.has(`${repo.root}\0${f}`));
-          if (ours.length > 0) await git(repo.root, ["restore", "--staged", "--", ...ours], { allowFail: true });
-        }
-      };
+      // Commit from a verified temp index, never `git commit --only`:
+      // `--only` re-reads the *worktree* at commit time, so a byte
+      // landing between the per-file hash check and the commit
+      // subprocess would be committed unconfirmed and then close the
+      // contract. Instead each repo's picked files are staged into a
+      // temp index on top of HEAD, every staged blob is re-hashed and
+      // compared to the confirmed bytes, and only then committed from
+      // that index. The human's real index is untouched until success,
+      // when its entries for the committed paths are synced to the
+      // committed blobs (other staged work stays staged).
       for (const repo of chosen) {
         // Prove at use: re-hash this repo's picked files immediately
         // before staging them — after the last dialog (the subset
@@ -286,26 +300,86 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           }
         }
         if (moved) {
-          await unstageOurs();
           ctx.ui.notify(
-            `Contract: ${shownRepoPath(repo.rel, moved)} changed before it could be committed, so committing would land bytes you never confirmed. Nothing (further) was committed and Contract's staging was rolled back — rerun /c:commit.`,
+            `Contract: ${shownRepoPath(repo.rel, moved)} changed before it could be committed, so committing would land bytes you never confirmed. Nothing (further) was committed — rerun /c:commit.`,
             "error",
           );
           return;
         }
-        const added = await git(repo.root, ["add", "--", ...repo.files], { allowFail: true });
-        if (added.exitCode !== 0) {
-          await unstageOurs();
-          ctx.ui.notify(`Contract: git add failed in ${repo.rel}; nothing (further) committed, and Contract's staging was rolled back.`, "error");
-          return;
-        }
-        const committed = await git(repo.root, ["commit", "-q", "-m", subject, "-m", `Contract: ${active.name}`, "--only", "--", ...repo.files], {
-          allowFail: true,
-        });
-        if (committed.exitCode !== 0) {
-          await unstageOurs();
-          ctx.ui.notify(`Contract: git commit failed in ${repo.rel}; Contract's staging was rolled back (files you staged yourself stay staged).`, "error");
-          return;
+        const idxDir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-commit-idx-"));
+        const idxEnv = { ...process.env, GIT_INDEX_FILE: path.join(idxDir, "index") };
+        try {
+          const head = await headSha(repo.root);
+          const readTree = head
+            ? await git(repo.root, ["read-tree", head], { allowFail: true, env: idxEnv })
+            : await git(repo.root, ["read-tree", "--empty"], { allowFail: true, env: idxEnv });
+          if (readTree.exitCode !== 0) {
+            ctx.ui.notify(`Contract: could not prepare the commit index in ${repo.rel}; nothing (further) committed.`, "error");
+            return;
+          }
+          const added = await git(repo.root, ["add", "--", ...repo.files], { allowFail: true, env: idxEnv });
+          if (added.exitCode !== 0) {
+            ctx.ui.notify(`Contract: git add failed in ${repo.rel}; nothing (further) committed.`, "error");
+            return;
+          }
+          // Verify the staged blobs are exactly the confirmed bytes,
+          // in hashFileContent's format (mode + content / link target).
+          const stagedEntries = new Map<string, { mode: string; oid: string }>();
+          let stagedMoved: string | undefined;
+          for (const file of repo.files) {
+            const listing = await git(repo.root, ["ls-files", "-s", "-z", "--", file], { allowFail: true, env: idxEnv });
+            const entry = listing.stdout.split("\0").filter(Boolean)[0] ?? "";
+            const m = /^(\d+) ([0-9a-f]{40}) \d+\t/.exec(entry);
+            if (!m) {
+              // Staged deletion: the confirmed hash must be "<absent>".
+              const exp = expectedHashes.get(`${repo.root}\0${file}`);
+              if (exp !== undefined && exp !== "<absent>") stagedMoved ??= file;
+              continue;
+            }
+            const [, mode, oid] = m;
+            stagedEntries.set(file, { mode, oid });
+            if (mode === "160000") {
+              if ((await headSha(path.join(repo.root, file))) !== oid) stagedMoved ??= file;
+              continue;
+            }
+            const exp = expectedHashes.get(`${repo.root}\0${file}`);
+            if (exp === undefined) continue;
+            const blob = stagedBlob(repo.root, oid);
+            if (blob === undefined) {
+              stagedMoved ??= file;
+              continue;
+            }
+            const stagedHash =
+              mode === "120000"
+                ? crypto.createHash("sha256").update(`link\0${blob.toString("utf8")}`).digest("hex").slice(0, 32)
+                : crypto.createHash("sha256").update(mode === "100755" ? "file:100755\0" : "file:100644\0").update(blob).digest("hex").slice(0, 32);
+            if (stagedHash !== exp) stagedMoved ??= file;
+          }
+          if (stagedMoved) {
+            ctx.ui.notify(
+              `Contract: ${shownRepoPath(repo.rel, stagedMoved)} staged bytes differ from the confirmed bytes, so committing would land content you never confirmed. Nothing (further) was committed — rerun /c:commit.`,
+              "error",
+            );
+            return;
+          }
+          const committed = await git(repo.root, ["commit", "-q", "-m", subject, "-m", `Contract: ${active.name}`], {
+            allowFail: true,
+            env: idxEnv,
+          });
+          if (committed.exitCode !== 0) {
+            ctx.ui.notify(`Contract: git commit failed in ${repo.rel}; nothing (further) committed (files you staged yourself are untouched).`, "error");
+            return;
+          }
+          // Sync the real index's entries for the committed paths to the
+          // committed blobs, so status is clean for them and the human's
+          // other staged work stays staged.
+          const indexLines = repo.files.map((file) => {
+            const e = stagedEntries.get(file);
+            return e ? `${e.mode} ${e.oid} 0\t${file}` : `0 0000000000000000000000000000000000000000 0\t${file}`;
+          });
+          await git(repo.root, ["update-index", "--index-info"], { allowFail: true, input: `${indexLines.join("\n")}\n` });
+        } finally {
+          fs.rmSync(idxDir, { recursive: true, force: true });
         }
       }
       // Close is atomic with completeness: only a commit covering

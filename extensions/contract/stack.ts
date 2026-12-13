@@ -118,17 +118,30 @@ export function resolvePm(dirAbs: string, rootAbs: string): PmInfo {
   return { pm: "npm", berry: false };
 }
 
+/**
+ * Quote a path interpolated into a generated command when it is not
+ * plain-shell-safe. The one quoting seam for command construction: an
+ * unquoted spaced/`;`-named subpackage dir broke (or injected into)
+ * every gate command built from it, while quoting everything would
+ * churn every ordinary command string. Safe spellings pass through
+ * byte-identical; anything else is single-quoted.
+ */
+function quotePath(p: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(p) && !p.startsWith("-") ? p : shellQuote(p);
+}
+
 /** Run a script in a subpackage directory with its own PM's prefix spelling. */
 function pmPrefixRun(pm: PmInfo, rel: string, script: string): string {
+  const quoted = quotePath(rel);
   switch (pm.pm) {
     case "pnpm":
-      return `pnpm --dir ${rel} run ${script}`;
+      return `pnpm --dir ${quoted} run ${script}`;
     case "yarn":
-      return `yarn --cwd ${rel} run ${script}`;
+      return `yarn --cwd ${quoted} run ${script}`;
     case "bun":
-      return `bun --cwd ${rel} run ${script}`;
+      return `bun --cwd ${quoted} run ${script}`;
     default:
-      return `npm --prefix ${rel} run ${script}`;
+      return `npm --prefix ${quoted} run ${script}`;
   }
 }
 
@@ -440,10 +453,10 @@ function pythonTestCommandAt(cwd: string, dirRel: string): string | undefined {
   const interpreter = pythonInterpreterFor(cwd, dirRel);
   const pyFull = interpreter ?? "python3";
   const py = dirRel && interpreter ? path.posix.relative(dirRel, interpreter) || pyFull : pyFull;
-  const prefix = dirRel ? `cd ${dirRel} && ` : "";
-  if (pytestEvidencedAt(cwd, dirRel, interpreter)) return `${prefix}${py} -m pytest -q`;
-  if (has("manage.py")) return `${prefix}${py} manage.py test`;
-  if (manifests || findPythonTests(dirAbs)) return `${prefix}${py} -m unittest discover`;
+  const prefix = dirRel ? `cd ${quotePath(dirRel)} && ` : "";
+  if (pytestEvidencedAt(cwd, dirRel, interpreter)) return `${prefix}${quotePath(py)} -m pytest -q`;
+  if (has("manage.py")) return `${prefix}${quotePath(py)} manage.py test`;
+  if (manifests || findPythonTests(dirAbs)) return `${prefix}${quotePath(py)} -m unittest discover`;
   return undefined;
 }
 
@@ -588,7 +601,7 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     }
   }
 
-  const cdPrefix = (rel: string): string => (rel ? `cd ${rel} && ` : "");
+  const cdPrefix = (rel: string): string => (rel ? `cd ${quotePath(rel)} && ` : "");
   for (const rel of selectProjectDirs(allDirs.filter((r) => at(r, "Cargo.toml")), changedPaths)) {
     push("cargo", rel || "cargo", { build: `${cdPrefix(rel)}cargo build`, test: `${cdPrefix(rel)}cargo test` });
   }
@@ -662,7 +675,7 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     let modules = has("go.work") ? goWorkModules(cwd).filter((rel) => fs.existsSync(path.join(cwd, rel, "go.mod"))) : [];
     if (modules.length === 0) modules = nestedGoModules(cwd);
     for (const rel of modules) {
-      const prefix = rel === "." ? "" : `cd ${rel} && `;
+      const prefix = rel === "." ? "" : `cd ${quotePath(rel)} && `;
       push("go", rel === "." ? "go" : rel, { build: `${prefix}go build ./...`, test: `${prefix}go test ./...` });
     }
   }

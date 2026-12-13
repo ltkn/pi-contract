@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, classifyHarnessRels, compileFailure, computeTreeHash, corpusAddsAssertion, corpusChanged, countAssertions, countTestCases, effectiveCaseCount, declaredSetParams, declaredTestNames, executedTestCount, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, isConfigLike, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, parseTapReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, testsRanEvidence, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, classifyHarnessRels, compileFailure, computeTreeHash, corpusAddsAssertion, corpusChanged, countAssertions, countTestCases, effectiveCaseCount, declaredSetParams, declaredTestNames, executedTestCount, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, instrumentDiffers, isConfigLike, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, parseTapReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, testsRanEvidence, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
@@ -2647,7 +2647,7 @@ test("compound commands judge every segment, not just the first", () => {
   assert.equal(commandRisk("git status --porcelain", sandboxed), undefined);
 });
 
-test("ct_try unwraps only a command whose every risk is the self-sandboxing toolchain", () => {
+test("ct_try refuses every sandbox-incompatible class, swift included (no unwrapped unattended execution)", () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-tryguard-"));
   const handlers: ((e: unknown) => unknown)[] = [];
   const pi = { on: (_event: string, handler: (e: unknown) => unknown) => handlers.push(handler) } as never;
@@ -2656,8 +2656,9 @@ test("ct_try unwraps only a command whose every risk is the self-sandboxing tool
   const chained = handler({ toolName: "bash", input: { command: "swift build; sudo true" } });
   assert.equal(chained?.block, true, "sudo behind a swift segment stays refused in ct_try");
   assert.match(chained?.reason ?? "", /sudo/);
-  const swiftOnly = handler({ toolName: "bash", input: { command: "swift build" } });
-  assert.equal(swiftOnly, undefined, "pure swift still runs (unwrapped) in the scratch");
+  const swiftOnly = handler({ toolName: "bash", input: { command: "swift build" } }) as { block?: boolean; reason?: string };
+  assert.equal(swiftOnly.block, true, "pure swift is refused in ct_try: unwrapped host execution by an unattended sub-agent is never granted");
+  assert.match(swiftOnly.reason ?? "", /self-sandboxing/);
   fs.rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -3139,14 +3140,15 @@ test("bash -c payloads keep their split reasons: the conjunction survives nestin
   assert.equal(await askRunCommand(ctx, "sess-nested-flat", swiftNested?.reason ?? "", "bash -c 'swift build; sudo true'", "While planning", swiftNested?.reasons), "approved");
   assert.ok(!lastChoices.includes("Always this kind this session"), "nested sudo must not be kind-approvable");
   forgetDecidedCommands("sess-nested-flat");
-  // And ct_try's all-swift pass sees through the nesting too.
+  // And ct_try refuses the nested swift segment on sight too: no
+  // sandbox-incompatible class runs unwrapped unattended.
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-tryguard2-"));
   const handlers: ((e: unknown) => unknown)[] = [];
   const pi = { on: (_e: string, h: (e: unknown) => unknown) => handlers.push(h) } as never;
   tryGuardFactory(scratch, { tmpRoot: scratch, cacheEnv: {}, maxSteps: 25 })(pi);
   const handler = handlers[0] as (e: { toolName: string; input: Record<string, unknown> }) => { block?: boolean; reason?: string } | undefined;
   assert.equal(handler({ toolName: "bash", input: { command: "bash -c 'swift build; sudo true'" } })?.block, true);
-  assert.equal(handler({ toolName: "bash", input: { command: "bash -c 'swift build'" } }), undefined);
+  assert.equal(handler({ toolName: "bash", input: { command: "bash -c 'swift build'" } })?.block, true, "nested pure swift is refused in ct_try as well");
   fs.rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -4370,4 +4372,81 @@ test("state lock: writes nest under a held section and the claim is released aft
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("config trust: security keys in a tracked repo config are refused by name; untracked local config is honored", () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
+  fs.writeFileSync(configPath(dir), JSON.stringify({ allowUnsandboxed: true, gateNetwork: true, gateEnv: ["MY_SECRET"], maxAttempts: 5 }));
+  commitAll(dir, "ship config");
+  const tracked = readConfig(dir);
+  assert.equal(tracked.config.allowUnsandboxed, false, "tracked config cannot disarm the sandbox refusal");
+  assert.equal(tracked.config.gateNetwork, false);
+  assert.deepEqual(tracked.config.gateEnv, []);
+  assert.equal(tracked.config.maxAttempts, 5, "benign keys still honored from a tracked config");
+  assert.ok(tracked.notes.some((n) => n.includes("tracked") && n.includes("allowUnsandboxed")), tracked.notes.join("\n"));
+  execFileSync("git", ["rm", "-q", "--cached", ".pi/contract/config.json"], { cwd: dir, stdio: "pipe" });
+  const untracked = readConfig(dir);
+  assert.equal(untracked.config.allowUnsandboxed, true, "the human's untracked local config is honored");
+  assert.equal(untracked.config.gateNetwork, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("credential names match glob spellings, and rsync-remote judges before the sandboxed return", () => {
+  assert.equal(namesCredentialFile("/x", "./*.env"), true);
+  assert.equal(namesCredentialFile("/x", "**/*.env*"), true);
+  assert.equal(namesCredentialFile("/x", "*.npmrc"), true);
+  assert.equal(namesCredentialFile("/x", "*.test.mts"), false);
+  assert.match(commandRisk("cat ./*.env", { cwd: "/x", writableRoots: ["/x"], sandboxed: true })?.reason ?? "", /credential/);
+  assert.match(commandRisk("rsync -a ./ user@host:/srv/x/", { cwd: "/x", writableRoots: ["/x"], sandboxed: true })?.reason ?? "", /remote/);
+});
+
+test("git config: only inert keys are soft; persistent and outside-repo targets are hard; kinds are effect-scoped", () => {
+  const opts = { cwd: "/x", writableRoots: ["/x"], sandboxed: true };
+  assert.match(commandRisk("git config user.email a@b.c", opts)?.reason ?? "", /\.git\/config/);
+  for (const cmd of [
+    "git config filter.evil.smudge 'evil'",
+    "git config core.editor vim",
+    "git config --global user.email a@b.c",
+    "git config --file ~/.gitconfig core.editor vim",
+  ]) {
+    const r = commandRisk(cmd, opts);
+    assert.match(r?.reason ?? "", /persistent/, cmd);
+    assert.equal(isSoftReason(r?.reason ?? ""), false, cmd);
+  }
+  const softReset = commandRisk("git reset --soft HEAD~1", opts);
+  const hardReset = commandRisk("git reset --hard HEAD~1", opts);
+  assert.ok(softReset && hardReset);
+  assert.notEqual(riskKindScope(softReset), riskKindScope(hardReset), "a reset kind grant must not cover the destructive spelling");
+});
+
+test("JUnit skipped cases are not executed evidence", () => {
+  const xml = `<testsuites><testsuite name="s"><testcase classname="A" name="a"/><testcase classname="A" name="b"><skipped/></testcase><testcase classname="A" name="c"><failure>x</failure></testcase></testsuite></testsuites>`;
+  const summary = parseJUnitReport(xml);
+  assert.equal(summary?.executed, 2);
+  assert.deepEqual(summary?.passed, ["a"]);
+  assert.deepEqual(summary?.failed, ["c"]);
+  assert.equal(executedTestCount(xml), 2);
+});
+
+test("instrumentDiffers flags script changes, not dependency edits", () => {
+  const base = JSON.stringify({ scripts: { test: "node --test" }, dependencies: { a: "1" } });
+  const depOnly = JSON.stringify({ scripts: { test: "node --test" }, dependencies: { a: "2" } });
+  const scriptChange = JSON.stringify({ scripts: { test: "true" }, dependencies: { a: "1" } });
+  assert.equal(instrumentDiffers("package.json", base, depOnly), false);
+  assert.equal(instrumentDiffers("package.json", base, scriptChange), true);
+  assert.equal(instrumentDiffers("src/app.mjs", "x", "y"), false);
+  assert.equal(instrumentDiffers("package.json", null, base), true);
+});
+
+test("state root refuses a .pi symlink escaping the project", () => {
+  const dir = tempRepo();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "contract-outside-"));
+  fs.symlinkSync(outside, path.join(dir, ".pi"), "dir");
+  assert.throws(() => stateRoot(dir), /escapes the project/);
+  assert.throws(() => changeDir(dir, "x"), /escapes the project/);
+  fs.rmSync(path.join(dir, ".pi"), { force: true });
+  assert.equal(stateRoot(dir), path.join(dir, ".pi", "contract"));
+  fs.rmSync(outside, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
 });

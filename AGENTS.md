@@ -41,8 +41,10 @@ programmatic gate decide "done" (`ct_done`).
   both ways — paused↔done, and building→done only from the owning session —
   only for the exact record snapshot, narrating its effect (recorded /
   advisory-ephemeral / moved-during-gate) from one derivation).
-- `gate.ts` — per contract repository: format in the real tree (sandboxed,
-  credential-scrubbed env, skipped on ephemeral checks and refused copies),
+- `gate.ts` — per contract repository: format in the repo's gate mirror
+  (sandboxed, installs denied, read-confined, credential-scrubbed env;
+  formatted bytes applied back to the real tree and named; skipped on
+  ephemeral checks and refused copies),
   then build/test/lint in a private copy with linked installs; hygiene,
   weakened-test detection (one net ledger across changed test files over
   enabled, row-expanded case counts — `.only`/skip losers excluded, `.each`/

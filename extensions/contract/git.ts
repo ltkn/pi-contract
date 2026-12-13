@@ -163,17 +163,18 @@ export function runShell(
   });
 }
 
-/** One git invocation in `cwd`; rejects on a non-zero exit unless `allowFail`. */
+/** One git invocation in `cwd`; rejects on a non-zero exit unless `allowFail`. `env`/`input` support temp-index plumbing (commit) and stdin-fed object writes. */
 export function git(
   cwd: string,
   args: string[],
-  options: { allowFail?: boolean; timeoutSec?: number } = {},
+  options: { allowFail?: boolean; timeoutSec?: number; env?: NodeJS.ProcessEnv; input?: string | Buffer } = {},
 ): Promise<{ exitCode: number; stdout: string }> {
   return new Promise((resolve, reject) => {
     execFile(
       "git",
       args,
-      { cwd, timeout: (options.timeoutSec ?? 60) * 1_000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+      // `input` is absent from this @types/node ExecFileOptions; execFile forwards it to spawn.
+      { cwd, env: options.env, input: options.input, timeout: (options.timeoutSec ?? 60) * 1_000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" } as never,
       (error, stdout) => {
         const exitCode = error ? ((error as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? 124 : 1) : 0;
         if (error && !options.allowFail && exitCode !== 124) {

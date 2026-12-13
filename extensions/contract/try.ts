@@ -430,19 +430,15 @@ export function tryGuardFactory(
         const command = String(input.command ?? "");
         const sandboxed = workingSandbox() !== undefined;
         const risk = commandRisk(command, { cwd: home, writableRoots: roots, sandboxed });
-        // A self-sandboxing toolchain (SwiftPM) cannot run inside ours —
-        // the same distinction plan/build honour. In the disposable
-        // scratch it runs unwrapped (still with the private cache env);
-        // every other risk class stays refused. Note sandboxIncompatible
-        // alone is NOT the pass: sudo, system installs and mutating git
-        // carry it too, and those stay refused here. And the pass is
-        // all-segments: `swift build; sudo true` judges both now, and
-        // only a command whose every risk is the toolchain itself runs
-        // unwrapped — the headline reason alone used to wave the tail
-        // through with it.
-        const selfSandboxing =
-          risk !== undefined && (risk.reasons ?? [risk.reason]).every((r) => r.startsWith("runs a self-sandboxing toolchain"));
-        if (risk && !selfSandboxing) {
+        // No unwrapped execution in unattended contexts, full stop: a
+        // sandbox-incompatible class (sudo, system installs, mutating
+        // git, a self-sandboxing toolchain like SwiftPM whose build
+        // plugins are arbitrary code) is refused here by name. The gate
+        // may generate `swift --disable-sandbox` *inside* its own
+        // sandbox because Contract writes that command; agent-typed
+        // text cannot be flag-injected reliably, so the trier is told
+        // to say what it would run instead of running it on the host.
+        if (risk) {
           return {
             block: true,
             reason: `Refused in ct_try: ${risk.reason}. Do not route around it: say in your answer what you would run and why.`,
@@ -457,12 +453,12 @@ export function tryGuardFactory(
         // would lose them) and are a syntax error before compound commands
         // (`for…`, `(…)`, leading comments). Exports apply to the whole call.
         const prefix =
-          options.cacheEnv && (sandboxed || selfSandboxing)
+          options.cacheEnv && sandboxed
             ? `export ${Object.entries(options.cacheEnv)
                 .map(([k, v]) => `${k}=${shellQuote(v)}`)
                 .join(" ")}; `
             : "";
-        if (sandboxed && !selfSandboxing) {
+        if (sandboxed) {
           const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
           input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, {
             caches: false,
@@ -471,6 +467,7 @@ export function tryGuardFactory(
             denyCredentialReads: true,
             denyNetwork: true,
             scrubEnv: true,
+            restrictReads: true,
             ...(options.tmpRoot ? { tempRoot: options.tmpRoot } : {}),
           });
         } else if (prefix) {

@@ -17,8 +17,8 @@ import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { cacheRedirectPrefix, inSiblingCheckout, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
-import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
+import { cacheRedirectPrefix, commandNeedsNetwork, inSiblingCheckout, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
   forgetDecidedCommands(sessionKey(ctx));
@@ -86,9 +86,18 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       // below would greet the new builder tab with wrong advice.
       if (event.reason === "new" && consumePendingBuilderSpawn(predecessor)) return;
       if (event.reason === "fork") {
-        const current = readActive(ctx.cwd);
-        if (current && current.name === active.name && current.builderSession === predecessor) {
-          writeActive(ctx.cwd, { ...current, builderSession: key });
+        // Compare-and-swap under the state lock: an unlocked
+        // read-then-write here could overwrite a claim that landed
+        // between the read and the write.
+        let adopted = false;
+        withStateLockSync(ctx.cwd, () => {
+          const current = readActive(ctx.cwd);
+          if (current && current.name === active.name && current.builderSession === predecessor) {
+            writeActive(ctx.cwd, { ...current, builderSession: key });
+            adopted = true;
+          }
+        });
+        if (adopted) {
           try {
             ctx.ui.notify(`Contract: this fork adopted the builder session for "${active.name}" — its guards and ct_done apply here.`, "info");
           } catch {
@@ -223,10 +232,20 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       // the text judge covers readable spellings, the kernel deny covers
       // the rest (a variable or script spelling writing node_modules).
       const isInstall = (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("installs software"));
+      // Approved risk lifts the network deny only for classes whose work
+      // is remote by definition (installs, remote writes, git ops the
+      // human just approved); the credential-env scrub always applies —
+      // a builder script must never read the session's secrets by file
+      // indirection (`node probe.mjs` reading process.env) and post them.
+      const liftNetwork =
+        isInstall ||
+        (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("writes somewhere remote") || r.startsWith("modifies git state"));
       if (sandbox && !risk.sandboxIncompatible)
         ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
           caches: false,
           denyCredentialReads: true,
+          scrubEnv: true,
+          denyNetwork: !liftNetwork,
           denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
           denyInstalls: !isInstall,
         });
@@ -236,6 +255,8 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
         caches: false,
         denyCredentialReads: true,
+        scrubEnv: true,
+        denyNetwork: !commandNeedsNetwork(command),
         denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
         denyInstalls: true,
       });

@@ -65,14 +65,66 @@ export function shownRepoPath(rel: string, file: string): string {
   return rel === "." ? file : `${rel}/${file}`;
 }
 
+function localReal(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * `.pi/contract` must resolve inside the project. A shipped
+ * `.pi -> ../victim/.pi` symlink (or a dangling link whose target does
+ * not exist yet) would otherwise make this project read and write
+ * another project's active contract, lock and config — state follows
+ * resolution, so containment is asserted at the one derivation seam
+ * (`stateRoot`/`changeDir`) every state path flows through.
+ */
+function assertStateContained(cwd: string): void {
+  const realCwd = localReal(cwd);
+  const expected = path.join(realCwd, ".pi", "contract");
+  let current = realCwd;
+  const parts = [".pi", "contract"];
+  for (let i = 0; i < parts.length; i++) {
+    const next = path.join(current, parts[i]);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch {
+      current = path.join(next, ...parts.slice(i + 1));
+      break;
+    }
+    if (stat.isSymbolicLink()) {
+      let target = fs.readlinkSync(next);
+      current = path.resolve(path.dirname(next), target);
+      try {
+        current = fs.realpathSync(current);
+      } catch {
+        /* dangling: keep the lexical target for the containment check */
+      }
+    } else {
+      current = localReal(next);
+    }
+    if (i === parts.length - 1) break;
+  }
+  if (current !== expected && !current.startsWith(`${expected}${path.sep}`)) {
+    throw new Error(
+      `Contract state escapes the project: .pi/contract resolves to ${current}, outside ${realCwd} — refusing to read or write another project's Contract state (remove the symlink).`,
+    );
+  }
+}
+
 export function changeDir(cwd: string, name: string): string {
   if (!KEBAB_NAME.test(name) || name.length > MAX_CHANGE_NAME) {
     throw new Error(`"${name}" is not a valid change name (lowercase letters, digits, hyphens).`);
   }
+  assertStateContained(cwd);
   return path.join(cwd, STATE_DIR, "changes", name);
 }
 
 export function stateRoot(cwd: string): string {
+  assertStateContained(cwd);
   return path.join(cwd, STATE_DIR);
 }
 
@@ -118,6 +170,16 @@ function acquireStateLock(lockDir: string): () => void {
   const token = `${process.pid}.${Math.random().toString(36).slice(2)}`;
   const claim = `${JSON.stringify({ pid: process.pid, token, at: Date.now() })}\n`;
   const deadline = Date.now() + 5_000;
+  const waitBrief = (): void => {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    } catch {
+      const end = Date.now() + 10;
+      while (Date.now() < end) {
+        /* brief spin while another process holds the lock */
+      }
+    }
+  };
   for (;;) {
     const tmp = `${file}.${token}.tmp`;
     try {
@@ -142,18 +204,41 @@ function acquireStateLock(lockDir: string): () => void {
       }
       if (holder && typeof holder.pid === "number" && statePidAlive(holder.pid)) {
         if (Date.now() > deadline) throw new Error(`Contract state is locked by another Contract process (pid ${holder.pid}); if no other session is active, remove ${file}`);
-        try {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-        } catch {
-          const end = Date.now() + 10;
-          while (Date.now() < end) {
-            /* brief spin while another process holds the lock */
-          }
-        }
+        waitBrief();
         continue;
       }
-      // Dead or unreadable holder: stale claim, steal it.
-      fs.rmSync(file, { force: true });
+      // Dead or unreadable holder: stale claim. Steal by atomic rename —
+      // exactly one contender's rename lands on the claim that was
+      // there — then verify what was renamed. An unconditional delete
+      // (the old steal) could remove a *live* claim linked in the
+      // window between reading the dead holder and deleting, leaving
+      // two holders inside CAS sections. If the renamed claim turns
+      // out live, link it straight back (the link only lands if the
+      // path is still free) and wait like any other contender.
+      const stale = `${file}.stale.${token}`;
+      try {
+        fs.renameSync(file, stale);
+        let stolenPid: number | undefined;
+        try {
+          stolenPid = (JSON.parse(fs.readFileSync(stale, "utf8")) as { pid?: number }).pid;
+        } catch {
+          stolenPid = undefined;
+        }
+        if (typeof stolenPid === "number" && statePidAlive(stolenPid)) {
+          try {
+            fs.linkSync(stale, file);
+          } catch {
+            /* path retaken meanwhile: the new holder holds legitimately */
+          }
+          fs.rmSync(stale, { force: true });
+          if (Date.now() > deadline) throw new Error(`Contract state lock at ${file} could not be claimed`);
+          waitBrief();
+          continue;
+        }
+        fs.rmSync(stale, { force: true });
+      } catch {
+        /* another contender stole it first: retry the claim */
+      }
       if (Date.now() > deadline) throw new Error(`Contract state lock at ${file} could not be claimed`);
     }
   }
@@ -253,14 +338,16 @@ export function writePlanningOwner(cwd: string, owner: PlanningOwner): void {
   writeJson(planningOwnerPath(cwd), owner);
 }
 
-/** Clear the planning owner, but only if it is still this session's claim. */
+/** Clear the planning owner, but only if it is still this session's claim — compare and delete in one locked section, so a takeover landing in between is never deleted by the outgoing owner's stale read. */
 export function clearPlanningOwner(cwd: string, session: string): void {
-  if (readPlanningOwner(cwd)?.session !== session) return;
-  try {
-    fs.rmSync(planningOwnerPath(cwd), { force: true });
-  } catch {
-    /* already gone */
-  }
+  withStateLockSync(cwd, () => {
+    if (readPlanningOwner(cwd)?.session !== session) return;
+    try {
+      fs.rmSync(planningOwnerPath(cwd), { force: true });
+    } catch {
+      /* already gone */
+    }
+  });
 }
 
 /**

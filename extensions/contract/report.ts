@@ -13,6 +13,8 @@ export interface ReportTestCase {
   /** Source file when the report carries one (`file` attribute). */
   file?: string;
   failed: boolean;
+  /** The runner skipped it: reported, but never executed — not evidence. */
+  skipped?: boolean;
 }
 
 export interface ReportSummary {
@@ -71,12 +73,15 @@ export function parseJUnitReport(xml: string): ReportSummary | undefined {
       }
     } else if ((tag === "failure" || tag === "error") && current && !closing) {
       current.failed = true;
+    } else if (tag === "skipped" && current && !closing) {
+      current.skipped = true;
     }
   }
+  const executedCases = cases.filter((c) => !c.skipped);
   return {
-    executed: cases.length,
-    passed: cases.filter((c) => !c.failed).map((c) => c.name),
-    failed: cases.filter((c) => c.failed).map((c) => c.name),
+    executed: executedCases.length,
+    passed: executedCases.filter((c) => !c.failed).map((c) => c.name),
+    failed: executedCases.filter((c) => c.failed).map((c) => c.name),
     cases,
   };
 }
