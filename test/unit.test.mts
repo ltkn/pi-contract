@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, classifyHarnessRels, compileFailure, computeTreeHash, corpusAddsAssertion, corpusChanged, countAssertions, countTestCases, effectiveCaseCount, declaredSetParams, declaredTestNames, executedTestCount, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, instrumentDiffers, isConfigLike, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, parseTapReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, testsRanEvidence, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, approveCurrentInstruments, classifyHarnessRels, compileFailure, computeTreeHash, corpusAddsAssertion, corpusChanged, countAssertions, countTestCases, effectiveCaseCount, declaredSetParams, declaredTestNames, executedTestCount, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, parseTapReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, testsRanEvidence, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
-import { askRunCommand, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
+import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
-import { cacheRoots, inSiblingCheckout, sandboxCommand, siblingCheckoutRoots, tempRoots } from "../extensions/contract/sandbox.ts";
+import { cacheRoots, envNameAllowed, envScrubPrefix, inSiblingCheckout, sandboxCommand, siblingCheckoutRoots, tempRoots } from "../extensions/contract/sandbox.ts";
 import { tryGuardFactory } from "../extensions/contract/try.ts";
 import { commandRisk, envLeakReason, namesCredentialFile, riskKindScope } from "../extensions/contract/risk.ts";
 import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, linkInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
@@ -2425,6 +2425,13 @@ test("an oversize lockfile change does not deadlock the gate", async () => {
   writeContract(dir, "x", "# C\n\n## Done when\n- add still adds\n");
   // A normal dependency addition rewriting a >256KiB lockfile.
   fs.writeFileSync(path.join(dir, "package-lock.json"), `{"lockfileVersion": 3, "pad": "${"x".repeat(300_000)}"}\n`);
+  // A lockfile change is an instrument change: unapproved it fails the
+  // gate by name; approved (the human's /c:approve-instruments), the
+  // oversize lockfile must not deadlock verification.
+  const refused = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/legacy.test.mjs"] });
+  assert.equal(refused.ok, false);
+  assert.match(refused.failures.join("\n"), /measurement changed vs the contract base without approval: package-lock\.json/);
+  await approveCurrentInstruments(dir, "x");
   const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/legacy.test.mjs"] });
   assert.equal(gate.ok, true, gate.failures.join("\n"));
   fs.rmSync(dir, { recursive: true, force: true });
@@ -3030,16 +3037,19 @@ test("a compound is soft only when every judged segment is soft", async () => {
   } as never;
   const softReasons = ["modifies git state in the repository (git add)", "installs software (npm)"];
   const softJoined = softReasons.join("; ");
-  assert.equal(await askRunCommand(ctx, "sess-compound-soft", softJoined, "git add . && npm install", "While planning", softReasons), "approved");
-  assert.ok(lastChoices.includes("Always this kind this session"), "all-soft compound offers the kind grant");
-  assert.equal(await askRunCommand(ctx, "sess-compound-soft", softJoined, "git add src && npm ci", "While planning", softReasons), "approved");
-  assert.equal(selects, 1, "the all-soft combination is kind-remembered");
+  // Compounds are never kind-eligible (guards pass kindEligible=false
+  // for any compound): a script-file tail carries no judged reason, so
+  // no session grant may answer for it — every compound asks exactly.
+  assert.equal(await askRunCommand(ctx, "sess-compound-soft", softJoined, "git add . && npm install", "While planning", softReasons, "", false), "approved");
+  assert.ok(!lastChoices.includes("Always this kind this session"), "a compound never offers the kind grant");
+  assert.equal(await askRunCommand(ctx, "sess-compound-soft", softJoined, "git add src && npm ci", "While planning", softReasons, "", false), "approved");
+  assert.equal(selects, 2, "each compound variant asks anew");
   const hardReasons = ["modifies git state in the repository (git add)", "uses sudo"];
   const hardJoined = hardReasons.join("; ");
   assert.equal(await askRunCommand(ctx, "sess-compound-soft", hardJoined, "git add . && sudo true", "While planning", hardReasons), "approved");
   assert.ok(!lastChoices.includes("Always this kind this session"), "a hard tail behind a soft head is never kind-approvable");
   assert.equal(await askRunCommand(ctx, "sess-compound-soft", hardJoined, "git add src && sudo rm -rf /tmp/x", "While planning", hardReasons), "approved");
-  assert.equal(selects, 3, "the hard-tail variant asks anew instead of riding the earlier grant");
+  assert.equal(selects, 4, "the hard-tail variant asks anew instead of riding the earlier grant");
   forgetDecidedCommands("sess-compound-soft");
 });
 
@@ -4437,6 +4447,69 @@ test("instrumentDiffers flags script changes, not dependency edits", () => {
   assert.equal(instrumentDiffers("package.json", base, scriptChange), true);
   assert.equal(instrumentDiffers("src/app.mjs", "x", "y"), false);
   assert.equal(instrumentDiffers("package.json", null, base), true);
+});
+
+test("isInstrument covers runner configs the narrow manifest set missed", () => {
+  for (const rel of ["vitest.config.ts", "jest.config.js", "tsconfig.json", "angular.json", "package-lock.json"]) {
+    assert.equal(isInstrument(rel), true, rel);
+    assert.equal(instrumentDiffers(rel, "a", "b"), true, rel);
+  }
+  assert.equal(isInstrument("src/app.ts"), false);
+  assert.equal(isInstrument("test/app.test.ts"), false);
+});
+
+test("risk.simple marks single commands and rejects compounds, pipes and payloads", () => {
+  const opts = { cwd: "/tmp", writableRoots: ["/tmp"], sandboxed: true };
+  assert.equal(commandRisk("git add .", opts)?.simple, true);
+  assert.equal(commandRisk("git add . && bash scripts/deploy.sh", opts)?.simple, false);
+  assert.equal(commandRisk("git add . | tee log.txt", opts)?.simple, false);
+  assert.equal(commandRisk("bash -c 'git add .; npm test'", opts)?.simple, false);
+  assert.equal(commandRisk("echo $(git add .)", opts)?.simple, false);
+  assert.equal(commandRisk("sudo true", opts)?.simple, true);
+});
+
+test("bash timeouts are clamped to the ceiling, not only defaulted", () => {
+  const a: Record<string, unknown> = {};
+  defaultBashTimeout(a);
+  assert.equal(a.timeout, 600);
+  const b: Record<string, unknown> = { timeout: 30 };
+  defaultBashTimeout(b);
+  assert.equal(b.timeout, 30);
+  const c: Record<string, unknown> = { timeout: 86_400 };
+  defaultBashTimeout(c);
+  assert.equal(c.timeout, 600, "a model-supplied marathon timeout is clamped");
+});
+
+test("env scrub is an allowlist: connection URLs and unknown names unset, toolchain kept", () => {
+  process.env.REDIS_URL = "redis://u:p@h/db";
+  process.env.SOME_RANDOM_FLAG = "1";
+  try {
+    assert.equal(envNameAllowed("REDIS_URL"), false);
+    assert.equal(envNameAllowed("PATH"), true);
+    assert.equal(envNameAllowed("CARGO_HOME"), true);
+    const prefix = envScrubPrefix();
+    assert.match(prefix, /unset [^;]*'REDIS_URL'/);
+    assert.match(prefix, /'SOME_RANDOM_FLAG'/);
+    assert.doesNotMatch(prefix, /'PATH'/);
+    assert.match(envScrubPrefix(["REDIS_URL"]), /unset /, "extra-allowed names drop out");
+    assert.doesNotMatch(envScrubPrefix(["REDIS_URL"]), /'REDIS_URL'/);
+  } finally {
+    delete process.env.REDIS_URL;
+    delete process.env.SOME_RANDOM_FLAG;
+  }
+});
+
+test("bwrap restrictReads covers $HOME with a tmpfs and rebinds only allowlisted subpaths", () => {
+  const dir = tempRepo();
+  try {
+    const wrapped = sandboxCommand("true", dir, [dir], "bwrap", { caches: false, restrictReads: true });
+    assert.match(wrapped, /--tmpfs/, "home is covered");
+    assert.match(wrapped, /'--ro-bind'|'--ro-bind'/, "allowlisted home subpaths rebind read-only");
+    const plain = sandboxCommand("true", dir, [dir], "bwrap", { caches: false });
+    assert.doesNotMatch(plain, new RegExp(`--tmpfs' '${os.homedir().replace(/\//g, "\\/")}`), "no home cover without restrictReads");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("state root refuses a .pi symlink escaping the project", () => {

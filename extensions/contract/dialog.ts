@@ -10,10 +10,16 @@
  * `git add src/` doesn't re-prompt. Refusals and dismissals are remembered
  * per exact command either way, or the model retries and re-prompts in a
  * loop. A compound command is soft only when *every* judged segment is
- * soft: `git add . && sudo true` is a hard command with a soft headline,
- * and the kind memory must never resurrect its tail.
+ * soft (`git add . && sudo true` is hard behind a soft headline), and —
+ * since a compound's script-file tail carries no judged reason at all —
+ * compounds are never kind-eligible: every compound gets an exact
+ * decision, so no tail rides a session grant.
  */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { stateRoot } from "./state.ts";
 
 export type DialogOutcome = "approved" | "refused" | "dismissed";
 
@@ -41,7 +47,38 @@ export const DEFAULT_BASH_TIMEOUT_SEC = 600;
 
 export function defaultBashTimeout(input: Record<string, unknown>): void {
   const t = input.timeout;
-  if (typeof t !== "number" || !Number.isFinite(t) || t <= 0) input.timeout = DEFAULT_BASH_TIMEOUT_SEC;
+  // Clamped, not just defaulted: a model-supplied multi-hour timeout held
+  // the asking turn hostage on one hung command. 600s is the ceiling for
+  // every attended/trier shell (the gate has its own config budgets).
+  if (typeof t !== "number" || !Number.isFinite(t) || t <= 0 || t > DEFAULT_BASH_TIMEOUT_SEC) input.timeout = DEFAULT_BASH_TIMEOUT_SEC;
+}
+
+/**
+ * Append-only record of shell approvals (`.pi/contract/audit.jsonl`):
+ * what was asked, which risk classes it carried, and how the human
+ * decided. Kind grants previously lived only in memory — after the fact,
+ * nobody could reconstruct which commands ran unwrapped on a session's
+ * say-so. Best-effort: auditing must never break the guarded call.
+ */
+function auditDecision(ctx: ExtensionContext, session: string, reason: string, command: string, outcome: DialogOutcome, kind: boolean): void {
+  try {
+    const cwd = (ctx as { cwd?: unknown }).cwd;
+    if (typeof cwd !== "string" || !cwd) return;
+    const dir = stateRoot(cwd);
+    fs.mkdirSync(dir, { recursive: true });
+    const entry = {
+      at: Date.now(),
+      session,
+      reason,
+      command: command.slice(0, 1_000),
+      commandSha256: crypto.createHash("sha256").update(command).digest("hex").slice(0, 16),
+      outcome,
+      kind,
+    };
+    fs.appendFileSync(path.join(dir, "audit.jsonl"), `${JSON.stringify(entry)}\n`);
+  } catch {
+    /* diagnostics must never break the dialog */
+  }
 }
 
 /** Forget every remembered outcome for one session (session end). */
@@ -73,8 +110,16 @@ export async function askRunCommand(
    * local install auto-approved a global one unwrapped.
    */
   kindScope = "",
+  /**
+   * Whether a kind grant may answer this command. Only a *simple* (single,
+   * uncompound) command is eligible: a compound's unjudged tail (a script
+   * file is no segment's reason) used to ride a soft head's kind approval
+   * into auto-approved, unwrapped execution. Compounds always get an
+   * exact, per-command decision.
+   */
+  kindEligible = true,
 ): Promise<DialogOutcome> {
-  const soft = reasons && reasons.length > 0 ? reasons.every((r) => isSoftReason(r)) : isSoftReason(reason);
+  const soft = kindEligible && (reasons && reasons.length > 0 ? reasons.every((r) => isSoftReason(r)) : isSoftReason(reason));
   const kindKey = `${session}\0kind\0${reason}\0${kindScope}`;
   // Exact decisions outrank kind approvals: a command the human refused
   // outright must never be resurrected by a later "Always this kind" grant
@@ -82,15 +127,23 @@ export async function askRunCommand(
   const exactKey = `${session}\0${reason}\0${command}`;
   const decided = remembered.get(exactKey);
   if (decided) return decided;
-  if (soft && remembered.get(kindKey) === "approved") return "approved";
-  if (!ctx.hasUI) return "refused";
+  if (soft && remembered.get(kindKey) === "approved") {
+    auditDecision(ctx, session, reason, command, "approved", true);
+    return "approved";
+  }
+  if (!ctx.hasUI) {
+    auditDecision(ctx, session, reason, command, "refused", false);
+    return "refused";
+  }
   const choices = soft ? ["Run it", "Always this kind this session", "Refuse it"] : ["Run it", "Refuse it"];
   const choice = await ctx.ui.select(`${who} ${reason}:\n\n${JSON.stringify(command)}`, choices);
   if (choice === "Always this kind this session") {
     remembered.set(kindKey, "approved");
+    auditDecision(ctx, session, reason, command, "approved", true);
     return "approved";
   }
   const outcome: DialogOutcome = choice === "Run it" ? "approved" : choice === "Refuse it" ? "refused" : "dismissed";
   remembered.set(exactKey, outcome);
+  auditDecision(ctx, session, reason, command, outcome, false);
   return outcome;
 }

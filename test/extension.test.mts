@@ -212,7 +212,7 @@ test("ct_spec refuses a contract with no Done-when lines, then freezes a real on
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "session.jsonl") },
-    ui: { notify: () => {}, select: async () => "Refuse it" },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it") },
     model: undefined,
   };
   const planHandler = (commands.get("c:plan") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
@@ -254,7 +254,7 @@ test("a resumed session restores planning mode from its own entries", async () =
       getSessionFile: () => "/tmp/restored-session.jsonl",
       getEntries: () => [{ type: "custom", customType: "contract-planning", data: { on: true } }],
     },
-    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -310,7 +310,7 @@ test("/c:check with no active contract gates the tree instead of dead-ending", a
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "session.jsonl"), getEntries: () => [] },
-    ui: { notify: (text: string) => notes.push(text), select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: (text: string) => notes.push(text), select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
   };
   const handler = (commands.get("c:check") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler;
@@ -329,7 +329,7 @@ test("the footer status line carries the next step for the phase", async () => {
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "session.jsonl"), getEntries: () => [] },
-    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: (_k: string, v: string) => statuses.push(v) },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: (_k: string, v: string) => statuses.push(v) },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -369,7 +369,7 @@ function lifecycleCtx(dir: string, sessionFile: string, counters: { newSessions:
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => sessionFile, getEntries: () => [] },
-    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
     getContextUsage: () => undefined,
     newSession: async (opts: { withSession?: (next: unknown) => Promise<void> }) => {
@@ -627,7 +627,7 @@ function builderCtx(dir: string, sessionFile: string) {
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => sessionFile, getEntries: () => [] },
-    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -1162,7 +1162,7 @@ test("/c:plan refuses inside the live builder session", async () => {
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => builderFile, getEntries: () => [] },
-    ui: { notify: (t: string) => notes.push(t), select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: (t: string) => notes.push(t), select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -1214,7 +1214,8 @@ test("another session's freeze does not arm this session's pending build", async
   contract(pi);
   const ctxA = lifecycleCtx(dir, path.join(dir, "planA.jsonl"), { newSessions: 0, builderSent: [] });
   const ctxB = lifecycleCtx(dir, path.join(dir, "planB.jsonl"), { newSessions: 0, builderSent: [] });
-  (ctxB.ui as { select: unknown }).select = async () => "Take over planning here";
+  (ctxB.ui as { select: unknown }).select = async (_m: string, choices: string[]) =>
+    choices?.includes("Build it now") ? "Build it now" : choices?.includes("Take over planning here") ? "Take over planning here" : choices?.[0];
   const runSettled = async (aborted: boolean, ctx: unknown) => {
     for (const handler of handlers.get("agent_settled") ?? []) {
       await (handler as (e: unknown, c: unknown) => unknown)({ aborted }, ctx);
@@ -1282,7 +1283,7 @@ test("/c:check refreshes the footer to the verdict it just wrote", async () => {
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => builderFile, getEntries: () => [] },
-    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: (_k: string, v: string) => statuses.push(v) },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: (_k: string, v: string) => statuses.push(v) },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -1818,7 +1819,7 @@ test("/c:status reports the last gate and attempts, not just the phase", async (
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
-    ui: { notify: (t: string) => notes.push(t), select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: (t: string) => notes.push(t), select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
   };
   await (commands.get("c:status") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
@@ -1839,7 +1840,7 @@ test("the footer follows /c:plan toggles immediately", async () => {
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
-    ui: { notify: () => {}, select: async () => "Refuse it", setStatus: (_k: string, v: string) => statuses.push(v) },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: (_k: string, v: string) => statuses.push(v) },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -1862,7 +1863,7 @@ test("config problems are named once per session, not silently ignored", async (
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
-    ui: { notify: (t: string, level?: string) => { if (level === "warning") warnings.push(t); }, select: async () => "Refuse it", setStatus: () => {} },
+    ui: { notify: (t: string, level?: string) => { if (level === "warning") warnings.push(t); }, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it"), setStatus: () => {} },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -1954,7 +1955,7 @@ test("an in-window fork of the builder adopts the claim; a branched file only no
       getEntries: () => [],
       getHeader: () => ({ parentSession: builderFile }),
     },
-    ui: { notify: (t: string) => notes.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    ui: { notify: (t: string) => notes.push(t), setStatus: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it") },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -1981,7 +1982,7 @@ test("an in-window fork of the builder adopts the claim; a branched file only no
       getEntries: () => [],
       getHeader: () => ({ parentSession: repo2.builderFile }),
     },
-    ui: { notify: (t: string) => notes2.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    ui: { notify: (t: string) => notes2.push(t), setStatus: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it") },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -2027,7 +2028,7 @@ test("builder and planner guards refuse credential reads; approved installs stay
   const toolCalls = handlers.get("tool_call") ?? [];
   const ctx = {
     ...builderCtx(dir, builderFile),
-    ui: { notify: () => {}, setStatus: () => {}, select: async () => "Run it" },
+    ui: { notify: () => {}, setStatus: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Run it") },
   };
   // Builder handler is the second registered (plan first). Invoke all and
   // take any block verdict: exactly one handler owns this session.
@@ -2053,7 +2054,20 @@ test("builder and planner guards refuse credential reads; approved installs stay
   // same sandboxIncompatible path unambiguously.)
   const brew = { toolName: "bash", input: { command: "brew install wget" } };
   for (const h of toolCalls) await (h as (ev: unknown, c: unknown) => Promise<unknown>)(brew, ctx);
-  assert.equal(brew.input.command, "brew install wget", "sandbox-incompatible risks run unwrapped after approval");
+  // Sandbox-incompatible risks run unwrapped after approval — but now
+  // scrubbed: cache-redirected and env-allowlist-unset prefixes ride
+  // along, so unwrapped never means the host's secrets ride too.
+  assert.ok(brew.input.command.endsWith("brew install wget"), "sandbox-incompatible risks run unwrapped after approval");
+  assert.match(brew.input.command, /unset /, "the unwrapped command is env-scrubbed");
+  assert.match(brew.input.command, /^export [A-Z_]+=/, "tool caches are redirected even unwrapped");
+
+  // A compound whose risky segment needs unwrapped execution is refused
+  // outright (no dialog): the script tail was never judged and must not
+  // inherit the approval into an unwrapped run.
+  const compound = { toolName: "bash", input: { command: "brew install wget && bash scripts/release.sh" } };
+  const blockedCompound = await call(compound);
+  assert.equal(blockedCompound?.block, true, "compound with a sandbox-incompatible segment is refused, not unwrapped");
+  assert.match(blockedCompound?.reason ?? "", /compound/);
 
   // Planner side: same credential rule on its read surface.
   await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
@@ -2077,7 +2091,7 @@ test("planning measurement names writes into new untracked dirs and spacey filen
     cwd: dir,
     hasUI: true,
     sessionManager: { getSessionFile: () => path.join(dir, "plan.jsonl"), getEntries: () => [] },
-    ui: { notify: () => {}, setStatus: () => {}, select: async () => "Run it" },
+    ui: { notify: () => {}, setStatus: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Run it") },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -2170,7 +2184,7 @@ test("a Contract-spawned fresh builder is not greeted as a stray fork", async ()
       getEntries: () => [],
       getHeader: () => ({ parentSession: repo.builderFile }),
     },
-    ui: { notify: (t: string) => notes.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    ui: { notify: (t: string) => notes.push(t), setStatus: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it") },
     model: undefined,
     getContextUsage: () => undefined,
   };
@@ -2194,7 +2208,7 @@ test("a Contract-spawned fresh builder is not greeted as a stray fork", async ()
       getEntries: () => [],
       getHeader: () => ({ parentSession: repo2.builderFile }),
     },
-    ui: { notify: (t: string) => notes2.push(t), setStatus: () => {}, select: async () => "Refuse it" },
+    ui: { notify: (t: string) => notes2.push(t), setStatus: () => {}, select: async (_m: string, choices: string[]) => (choices?.includes("Build it now") ? "Build it now" : "Refuse it") },
     model: undefined,
     getContextUsage: () => undefined,
   };

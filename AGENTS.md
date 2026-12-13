@@ -45,7 +45,14 @@ programmatic gate decide "done" (`ct_done`).
   (sandboxed, installs denied, read-confined, credential-scrubbed env;
   formatted bytes applied back to the real tree and named; skipped on
   ephemeral checks and refused copies),
-  then build/test/lint in a private copy with linked installs; hygiene,
+  then build/test/lint in a private copy with linked installs (every judged
+  command runs with per-run private tool caches — `caches: false` + env
+  redirection under the run's temp root, Cargo targets likewise — so judged
+  code can never poison the developer's real caches); frozen instruments
+  (`isInstrument`: manifests, every `*config*`, lockfiles, runner rc files —
+  changed-vs-base instruments fail the gate unless pinned by hash via
+  `/c:approve-instruments`, approvals in `instruments.json` reset at freeze;
+  ephemeral checks only name them); hygiene,
   weakened-test detection (one net ledger across changed test files over
   enabled, row-expanded case counts — `.only`/skip losers excluded, `.each`/
   parametrize/`@RepeatedTest` rows counted; oversize test/harness files are
@@ -116,10 +123,18 @@ programmatic gate decide "done" (`ct_done`).
   degraded mode, and the lexer grows only for risks a sandbox cannot
   contain); `dialog.ts` — the one shell-dialog policy shared by plan/build
   (hard classes remembered per exact command, mutating git/installs per kind
-  when the human picks "Always this kind this session"); `sandbox.ts` —
+  when the human picks "Always this kind this session" — kind grants apply
+  to single simple commands only (`Risk.simple`), compounds always decide
+  exactly and are never kind-approved or unwrapped as a compound; every
+  decision is appended to `.pi/contract/audit.jsonl`; model bash timeouts
+  clamp to 600s); `sandbox.ts` —
   proven OS sandbox (seatbelt/bwrap
   probe; `.git`/`.pi` denied whether or not they exist yet, env-derived
-  cache roots incl. lock files, `unprotectTemp` for disposable copies);
+  cache roots incl. lock files, `unprotectTemp` for disposable copies;
+  `restrictReads` now enforced on bwrap too (tmpfs `$HOME` + allowlisted
+  rebinds) and on attended shells; env scrubbing is the one allowlist
+  (`envNameAllowed`, attended extras `ATTENDED_ENV_EXTRA`) — the
+  credential-name denylist is gone);
   `git.ts` — git listing/copying (`repoProblem` names missing/non-git roots
   for every entry point; submodule and
   symlinked-dir aware, links recreated, every entry containment-checked;

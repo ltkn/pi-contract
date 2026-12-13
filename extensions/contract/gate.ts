@@ -37,12 +37,12 @@ import {
   type ShellResult,
   worktreeBytes,
 } from "./git.ts";
-import { privateTempRoot, sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
+import { cacheRedirectPrefix, envNameAllowed, privateTempRoot, sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
 import { parseJUnitReport } from "./report.ts";
 export { parseJUnitReport };
 export { parseTapReport } from "./report.ts";
 import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
-import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync } from "./state.ts";
+import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -1858,29 +1858,18 @@ function restorePathState(target: string, saved: PathState): void {
  * "passes on base" (verified). Main copies are safe under sharing: copied
  * files always carry fresh mtimes.
  */
-function repoEnv(root: string, keySuffix = ""): NodeJS.ProcessEnv {
+function repoEnv(root: string, keySuffix = "", targetBase?: string): NodeJS.ProcessEnv {
   if (!fs.existsSync(path.join(root, "Cargo.toml"))) return process.env;
   const key = crypto.createHash("sha256").update(`${fs.realpathSync(root)}\0${keySuffix}`).digest("hex").slice(0, 16);
-  // Under the sandbox's private temp root: the blanket tmpdir grant is
-  // gone, so a shared target elsewhere in TMPDIR is EPERM to copy code.
-  const targetDir = path.join(privateTempRoot(), "contract-cargo-target", key);
+  // Under the caller's per-run cache root (gate/fail-before pass their
+  // disposable cache dir): cargo artifacts are build output from judged
+  // code and must not persist in a shared per-process target either.
+  const targetDir = path.join(targetBase ?? path.join(privateTempRoot(), "contract-cargo-target"), key);
   fs.mkdirSync(targetDir, { recursive: true });
   return { ...process.env, CARGO_TARGET_DIR: targetDir };
 }
 
-/** Environment names gate commands may inherit: toolchain/locale plumbing only. Everything else (DATABASE_URL included) stays out unless config gateEnv names it — a denylist of credential spellings lets the next secret-shaped name straight through. */
-const GATE_ENV_ALLOW = new Set([
-  "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LANGUAGE", "TERM", "SHELL", "USER", "LOGNAME",
-  "NODE_ENV", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC_WRAPPER",
-  "GOPATH", "GOROOT", "GOCACHE", "GOPROXY", "GOSUMDB", "GOFLAGS", "GOPRIVATE", "GONOSUMDB", "GONOSUMCHECK", "GONOPROXY",
-  "JAVA_HOME", "JDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DOTNET_ROOT",
-  "GRADLE_USER_HOME", "MAVEN_OPTS", "MAVEN_USER_HOME", "PNPM_HOME",
-  "PIP_CACHE_DIR", "UV_CACHE_DIR", "PRE_COMMIT_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-  "GEM_HOME", "BUNDLE_PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH",
-  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH",
-  "AWS_REGION", "AWS_DEFAULT_REGION", "DISPLAY",
-]);
-const GATE_ENV_PREFIXES = ["LC_", "NPM_CONFIG_", "CARGO_", "RUST_", "DOTNET_", "NUGET_", "MAVEN_"];
+/** The one env allowlist lives in sandbox.ts (`envNameAllowed`): gate commands inherit toolchain/locale plumbing only, plus config `gateEnv` names. */
 
 /**
  * The environment gate commands run with: an allowlist (above) plus any
@@ -1889,10 +1878,9 @@ const GATE_ENV_PREFIXES = ["LC_", "NPM_CONFIG_", "CARGO_", "RUST_", "DOTNET_", "
  * credential should carry a fixture, not inherit the human's.
  */
 export function gateCommandEnv(base: NodeJS.ProcessEnv = process.env, extraAllow: readonly string[] = []): NodeJS.ProcessEnv {
-  const extra = new Set(extraAllow);
   const env: NodeJS.ProcessEnv = {};
   for (const key of Object.keys(base)) {
-    if (GATE_ENV_ALLOW.has(key) || extra.has(key) || GATE_ENV_PREFIXES.some((p) => key.startsWith(p))) env[key] = base[key];
+    if (envNameAllowed(key, extraAllow)) env[key] = base[key];
   }
   // One-shot runners: gate commands are unattended and must terminate.
   // CI=true is the switch Vitest/Jest et al. honour to run once instead of
@@ -1977,9 +1965,24 @@ function instrumentSurfaceOf(rel: string, text: string): string {
  * a PASS earned under rewritten scripts must be named, never silent —
  * commit downgrades it to an explicit commit-anyway.
  */
-export function instrumentDiffers(rel: string, baseText: string | null, curText: string | undefined): boolean {
+const INSTRUMENT_EXTRA_NAMES = new Set(["angular.json", "deno.json", "deno.jsonc", "composer.json", "Gemfile", "flake.nix"]);
+
+/**
+ * Whether a changed file can decide which tests run or which dependency
+ * bytes execute — the gate's *instruments*. Deliberately the broad
+ * config-like set (every `*config*`, tsconfig included via that rule,
+ * manifests, lockfiles, runner rc files), not the narrow manifest list:
+ * a changed vitest/jest/tsconfig deciding the suite escaped naming
+ * entirely under the narrow set. Unapproved instrument changes fail
+ * the gate (see runGateInner); approved ones are pinned by hash.
+ */
+export function isInstrument(rel: string): boolean {
   const base = rel.split("/").pop() ?? rel;
-  if (!CONFIG_MANIFESTS.has(base) && !/\.csproj$/i.test(base)) return false;
+  return isConfigLike(rel) || INSTRUMENT_EXTRA_NAMES.has(base) || /\.csproj$/i.test(base) || /\.sln$/i.test(base);
+}
+
+export function instrumentDiffers(rel: string, baseText: string | null, curText: string | undefined): boolean {
+  if (!isInstrument(rel)) return false;
   if (curText === undefined) return baseText !== null;
   if (baseText === null) return true;
   return instrumentSurfaceOf(rel, baseText) !== instrumentSurfaceOf(rel, curText);
@@ -2011,6 +2014,49 @@ export function isConfigLike(rel: string): boolean {
 /** Generated dependency lockfiles: byte-hashed and byte-copied, never text-inspected or size-failed. */
 export function isLockfile(rel: string): boolean {
   return LOCKFILES.has(rel.split("/").pop() ?? "");
+}
+
+/* ====================== frozen instruments (approvals) ====================== */
+
+/** Where a contract's approved-instrument hashes live (change dir, beside gate.json). */
+export function instrumentsPath(cwd: string, name: string): string {
+  return path.join(changeDir(cwd, name), "instruments.json");
+}
+
+/** Approved instrument hashes (`shown path → content hash`) for a contract; {} when none approved yet. */
+export function readApprovedInstruments(cwd: string, name: string): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(instrumentsPath(cwd, name), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Content hashes of the contract's instrument files as they stand now (changed vs base only). */
+export async function currentInstrumentHashes(cwd: string, name: string): Promise<Record<string, string>> {
+  const change = readChange(cwd, name);
+  if (!change) return {};
+  const out: Record<string, string> = {};
+  for (const repo of resolveRepos(cwd, change.repos ?? [])) {
+    const recorded = change.baseShas?.[repo.rel] ?? (repo.rel === "." ? change.baseSha : null);
+    for (const rel of await changedFiles(repo.root, validSha(recorded))) {
+      if (isInstrument(rel)) out[shownRepoPath(repo.rel, rel)] = await hashFileContent(path.join(repo.root, rel));
+    }
+  }
+  return out;
+}
+
+/** Pin the current instrument bytes as human-approved (via /c:approve-instruments). Returns the approved paths. */
+export async function approveCurrentInstruments(cwd: string, name: string): Promise<string[]> {
+  const hashes = await currentInstrumentHashes(cwd, name);
+  writeJson(instrumentsPath(cwd, name), hashes);
+  return Object.keys(hashes).sort();
 }
 
 const TEST_SUPPORT_SEGMENTS = new Set([
@@ -2397,6 +2443,15 @@ async function runGateInner(
   // can run in a repo's mirror copy (never the real tree — see below)
   // and the mirror loop further down reuses it.
   const gateParent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
+  // Per-run private build-tool caches for every judged command in this
+  // gate: unattended repo code must never write the developer's real
+  // ~/.m2/.gradle/.npm caches (a poisoned artifact there outlives the
+  // copy and infects future real builds). ct_try/attended shells already
+  // redirected caches; the gate was the missed surface. Deleted with
+  // gateParent at the end of the run.
+  const gateCacheRoot = path.join(gateParent, ".contract-caches");
+  fs.mkdirSync(gateCacheRoot, { recursive: true });
+  const gateCachePrefix = cacheRedirectPrefix(gateCacheRoot);
   const mirrorDestByRoot = new Map<string, string>();
   const usedMirrorNames = new Set<string>();
   const mirrorDestFor = (root: string): string => {
@@ -2494,7 +2549,8 @@ async function runGateInner(
           let r: Awaited<ReturnType<typeof runShell>>;
           try {
             r = await runBudgeted(
-              sandboxCommand(cmd, mirrorRoot, [mirrorRoot], undefined, {
+              sandboxCommand(`${cacheRedirectPrefix(fmtTmp)}${cmd}`, mirrorRoot, [mirrorRoot], undefined, {
+                caches: false,
                 tempRoot: fmtTmp,
                 denyCredentialReads: true,
                 denyNetwork: !config.gateNetwork,
@@ -2633,17 +2689,31 @@ async function runGateInner(
     if (detected.truncated) {
       failures.push(`${label(repo.rel)}stack discovery hit its bounded-walk limit, so a subpackage may be undiscovered and its tests never ran — narrow the repository (ignore bulk/generated directories) or split the change, then rerun the gate`);
     }
-    const env = gateCommandEnv(repoEnv(repo.root), config.gateEnv);
+    const env = gateCommandEnv(repoEnv(repo.root, "", path.join(gateCacheRoot, "cargo-targets")), config.gateEnv);
     for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
     // Measurement-vs-base: manifests whose scripts/runner definitions
     // changed since the freeze (added, edited, deleted). Recorded on the
     // verdict and named at commit — never a silent instrument swap.
     if (baseSha) {
+      const instrumentPairs: { shown: string; hash: string }[] = [];
       for (const rel of changed) {
         const baseText = await readAt(repo.root, baseSha, rel);
         if (instrumentDiffers(rel, baseText, readTextFile(repo.root, rel))) {
-          instrumentChanged.push(shownRepoPath(repo.rel, rel));
+          instrumentPairs.push({ shown: shownRepoPath(repo.rel, rel), hash: await hashFileContent(path.join(repo.root, rel)) });
         }
+      }
+      // Frozen instruments: a recorded verdict never PASSes under
+      // measurement the human has not approved. Instrument changes are
+      // pinned by hash once approved (/c:approve-instruments); a later
+      // edit changes the hash and fails again. Ephemeral/ad-hoc checks
+      // only name them — no verdict is recorded from those runs.
+      const approved = options.ephemeral ? null : readApprovedInstruments(cwd, name);
+      const unapproved = approved ? instrumentPairs.filter((p) => approved[p.shown] !== p.hash) : instrumentPairs;
+      for (const p of unapproved) instrumentChanged.push(p.shown);
+      if (approved && unapproved.length > 0) {
+        failures.push(
+          `${label(repo.rel)}measurement changed vs the contract base without approval: ${unapproved.map((p) => p.shown).join(", ")} — the gate will not PASS under test/build instruments changed by the build. Review them, then run /c:approve-instruments to approve exactly these files (or revert them).`,
+        );
       }
     }
     for (const rel of changed) {
@@ -2818,7 +2888,9 @@ async function runGateInner(
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
         const r = await runBudgeted(
-          sandboxCommand(command, copyRoot, [copyRoot], undefined, {
+          sandboxCommand(`${gateCachePrefix}${command}`, copyRoot, [copyRoot], undefined, {
+            caches: false,
+            tempRoot: gateCacheRoot,
             denyInstalls: true,
             denyCredentialReads: true,
             denyNetwork: !config.gateNetwork,
@@ -3049,7 +3121,8 @@ async function runGateInner(
         const stackLabel = stack.label;
         const configRels = harnessRels;
         // Base proofs run against their own cargo target (see repoEnv).
-        const baseEnv = gateCommandEnv(repoEnv(repo.root, `base-${baseSha}`), config.gateEnv);
+        // baseEnv is derived inside the uncached-proof block below, next
+        // to the per-proof cache root it points Cargo at.
         // Proof keys hash bytes, not text: lockfiles routinely exceed the
         // text cap, and an oversize harness file contributing "" would let
         // a changed lockfile ride a proof earned under the old dependencies.
@@ -3101,6 +3174,12 @@ async function runGateInner(
           // (the same layout defect as the main copy: a base run's
           // `../sib` import failed or resolved to the real sibling).
           const baseParent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
+          // Private per-proof caches (see gateCacheRoot): judged code on
+          // the base tree gets the same no-real-caches treatment.
+          const baseCacheRoot = path.join(baseParent, ".contract-caches");
+          fs.mkdirSync(baseCacheRoot, { recursive: true });
+          const baseCachePrefix = cacheRedirectPrefix(baseCacheRoot);
+          const baseEnv = gateCommandEnv(repoEnv(repo.root, `base-${baseSha}`, path.join(baseCacheRoot, "cargo-targets")), config.gateEnv);
           const usedBaseNames = new Set<string>();
           const baseDestFor = (root: string): string => {
             const base = path.basename(realPathOrSelf(root)) || "proj";
@@ -3204,7 +3283,9 @@ async function runGateInner(
               const runBuild = async (): Promise<{ ok: boolean; output: string }> => {
                 if (!buildCommand) return { ok: true, output: "" };
                 const r = await runBudgeted(
-                  sandboxCommand(buildCommand, baseRoot, [baseRoot], undefined, {
+                  sandboxCommand(`${baseCachePrefix}${buildCommand}`, baseRoot, [baseRoot], undefined, {
+                    caches: false,
+                    tempRoot: baseCacheRoot,
                     denyInstalls: true,
                     denyCredentialReads: true,
                     denyNetwork: !config.gateNetwork,
@@ -3218,7 +3299,9 @@ async function runGateInner(
               };
               const runSuite = () =>
                 runBudgeted(
-                  sandboxCommand(testCommand, baseRoot, [baseRoot], undefined, {
+                  sandboxCommand(`${baseCachePrefix}${testCommand}`, baseRoot, [baseRoot], undefined, {
+                    caches: false,
+                    tempRoot: baseCacheRoot,
                     denyInstalls: true,
                     denyCredentialReads: true,
                     denyNetwork: !config.gateNetwork,

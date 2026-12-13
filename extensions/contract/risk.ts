@@ -57,6 +57,14 @@ export interface Risk {
   scope?: string;
   /** Every distinct scope across a compound command's segments (judgeList). */
   scopes?: string[];
+  /**
+   * The whole command line is one simple command: a single segment, no
+   * pipe, no heredoc, no command/process substitution, and no nested
+   * `bash -c` payload risks. Guards use this as the only shape eligible
+   * for kind-approval and for unwrapped (sandbox-incompatible) execution:
+   * a compound's unjudged tail (a script file) must never inherit either.
+   */
+  simple?: boolean;
 }
 
 /** The dialog kind key's scope part: every segment's scope plus the wrap dimension, so a kind grant can never resurrect a differently-scoped tail. */
@@ -2020,11 +2028,16 @@ function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): R
   // `bash -c 'swift build; sudo true'`.
   const reasons = [...new Set(all.flatMap((r) => r.reasons ?? [r.reason]))];
   const scopes = [...new Set(all.flatMap((r) => r.scopes ?? (r.scope ? [r.scope] : [])))];
+  const top = segments.length === 1 ? segments[0] : undefined;
+  const simple = Boolean(
+    top && !top.pipeToNext && !top.heredoc && top.subs.every((s) => s.length === 0) && all.every((r) => r.simple !== false),
+  );
   return {
     reason: reasons.join("; "),
     reasons,
     ...(scopes.length > 0 ? { scopes } : {}),
     ...(all.some((r) => r.sandboxIncompatible) ? { sandboxIncompatible: true } : {}),
+    simple,
   };
 }
 

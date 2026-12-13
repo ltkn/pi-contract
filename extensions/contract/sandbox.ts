@@ -7,11 +7,53 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CREDENTIAL_ENV_NAME, INSTALL_SEGMENTS, PROTECTED_SEGMENTS, landingPath, realPathOrSelf, shellQuote } from "./git.ts";
+import { INSTALL_SEGMENTS, PROTECTED_SEGMENTS, landingPath, realPathOrSelf, shellQuote } from "./git.ts";
 
 export { shellQuote };
 
 export type SandboxKind = "seatbelt" | "bwrap";
+
+/**
+ * The one environment allowlist for every shell Contract wraps (gate,
+ * ct_try, attended): toolchain/locale plumbing only. This replaces the
+ * credential-name *denylist* scrub (`CREDENTIAL_ENV_NAME`): a denylist
+ * misses every secret whose name nobody guessed (`REDIS_URL`,
+ * `MONGO_URI`, `SESSION_COOKIE`, … all sailed through both the scrub and
+ * the env-leak judge). An allowlist fails closed on the next name.
+ * Gate commands get exactly this plus config `gateEnv`
+ * (`gateCommandEnv`); attended shells add `ATTENDED_ENV_EXTRA`.
+ */
+export const ENV_ALLOW_NAMES = new Set([
+  "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LANGUAGE", "TERM", "SHELL", "USER", "LOGNAME",
+  "NODE_ENV", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC_WRAPPER",
+  "GOPATH", "GOROOT", "GOCACHE", "GOPROXY", "GOSUMDB", "GOFLAGS", "GOPRIVATE", "GONOSUMDB", "GONOSUMCHECK", "GONOPROXY",
+  "JAVA_HOME", "JDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DOTNET_ROOT",
+  "GRADLE_USER_HOME", "MAVEN_OPTS", "MAVEN_USER_HOME", "PNPM_HOME",
+  "PIP_CACHE_DIR", "UV_CACHE_DIR", "PRE_COMMIT_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+  "GEM_HOME", "BUNDLE_PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH",
+  "AWS_REGION", "AWS_DEFAULT_REGION", "DISPLAY",
+]);
+export const ENV_ALLOW_PREFIXES = ["LC_", "NPM_CONFIG_", "CARGO_", "RUST_", "DOTNET_", "NUGET_", "MAVEN_"];
+
+/** Names an attended (builder/planner) shell may additionally inherit: the ssh agent (git ops the human approved) and the human's editor/pager. Unattended surfaces (gate, ct_try) get none of these. */
+export const ATTENDED_ENV_EXTRA: readonly string[] = ["SSH_AUTH_SOCK", "EDITOR", "VISUAL", "PAGER", "LESS"];
+
+export function envNameAllowed(name: string, extra: readonly string[] = []): boolean {
+  return ENV_ALLOW_NAMES.has(name) || extra.includes(name) || ENV_ALLOW_PREFIXES.some((p) => name.startsWith(p));
+}
+
+/**
+ * `unset …; ` for every variable in this process's environment the
+ * allowlist does not name. Shared by `sandboxCommand` (scrubbed wrapped
+ * shells) and the attended guards' unwrapped approved path, so an
+ * approved command never runs with the host's secret-shaped variables
+ * merely because it runs outside the sandbox wrapper.
+ */
+export function envScrubPrefix(extra: readonly string[] = []): string {
+  const names = Object.keys(process.env).filter((k) => !envNameAllowed(k, extra));
+  return names.length > 0 ? `unset ${names.map(shellQuote).join(" ")}; ` : "";
+}
 
 let probed: SandboxKind | undefined | null = null;
 
@@ -92,7 +134,11 @@ export function workingSandbox(): SandboxKind | undefined {
 function credentialDenyPaths(): { path: string; dir: boolean }[] {
   const home = os.homedir();
   const dirs = [".ssh", ".aws", ".gnupg", ".kube", ".docker", path.join(".config", "gh"), path.join("Library", "Keychains")];
-  const files = [".netrc", ".pgpass"];
+  // gradle.properties / Maven settings.xml are the documented homes of
+  // repository credentials, and both sit inside toolchain roots builds
+  // legitimately read — deny those exact files in-kernel (re-emitted
+  // after the read allows) rather than the whole toolchain home.
+  const files = [".netrc", ".pgpass", path.join(".gradle", "gradle.properties"), path.join(".m2", "settings.xml")];
   return [
     ...dirs.map((d) => ({ path: realPathOrSelf(path.join(home, d)), dir: true })),
     ...files.map((f) => ({ path: realPathOrSelf(path.join(home, f)), dir: false })),
@@ -419,6 +465,12 @@ function seatbeltProfile(
       ...toolchainReadRoots(),
     ];
     const unique = [...new Set(rawReadRoots.map(realPathOrSelf))];
+    // Both spellings as subpaths: filters match resolved vnode paths
+    // (hence `unique` above), but firmlinked roots (/etc → private/etc
+    // on macOS) are reported under their spelled path — /etc/hosts read
+    // EPERM under resolved-only subpaths (verified). Emitting both
+    // spellings costs nothing: a subpath grant names the same subtree.
+    const subpathRoots = [...new Set([...unique, ...rawReadRoots])];
     // Git config files are exact-path reads: git treats EPERM on
     // ~/.gitconfig as fatal (missing is fine), so read confinement
     // must admit these two files by literal or every git invocation
@@ -426,6 +478,11 @@ function seatbeltProfile(
     const readFiles = [
       path.join(os.homedir(), ".gitconfig"),
       path.join(os.homedir(), ".config", "git", "config"),
+      // npm needs its user config to resolve registries/auth for installs;
+      // exact-path only, like the gitconfig files above (the credential
+      // deny does not list it — the attended text judge still refuses to
+      // *print* it, and the gate's env/read posture keeps tests off it).
+      path.join(os.homedir(), ".npmrc"),
       // xcode-select's fallback developer-dir link (the linker reads it
       // on every Rust/C compile; EPERM reads as "no developer tools").
       "/var/db/xcode_select_link",
@@ -450,7 +507,7 @@ function seatbeltProfile(
       }
     }
     parts.push(
-      `(allow file-read* ${[...literals].map((p) => `(literal ${JSON.stringify(p)})`).join(" ")} ${unique.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")} ${readFiles.map((p) => `(literal ${JSON.stringify(p)})`).join(" ")})`,
+      `(allow file-read* ${[...literals].map((p) => `(literal ${JSON.stringify(p)})`).join(" ")} ${subpathRoots.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")} ${readFiles.map((p) => `(literal ${JSON.stringify(p)})`).join(" ")})`,
     );
     const deny = credentialReadDeny();
     if (deny) parts.push(deny);
@@ -507,6 +564,8 @@ export function sandboxCommand(
     restrictReads?: boolean;
     /** Additional read roots under `restrictReads` (sibling mirrors beside the copy). */
     readableRoots?: readonly string[];
+    /** Extra env names the scrub keeps (attended shells only; see ATTENDED_ENV_EXTRA). */
+    envAllowExtra?: readonly string[];
   } = {},
 ): string {
   if (!kind) return command;
@@ -527,12 +586,9 @@ export function sandboxCommand(
   const installDenyRoots = options.denyInstalls
     ? writableRoots.flatMap((r) => INSTALL_SEGMENTS.map((seg) => path.join(realPathOrSelf(r), seg)))
     : [];
-  const scrubPrefix = options.scrubEnv
-    ? (() => {
-        const names = Object.keys(process.env).filter((k) => CREDENTIAL_ENV_NAME.test(k));
-        return names.length > 0 ? `unset ${names.map(shellQuote).join(" ")}; ` : "";
-      })()
-    : "";
+  // Allowlist scrub (deny-by-default): unset every host variable the
+  // allowlist does not name, not just credential-shaped ones.
+  const scrubPrefix = options.scrubEnv ? envScrubPrefix(options.envAllowExtra ?? []) : "";
   // Read-confined shells get empty global/system git config: git
   // follows include.path chains out of ~/.gitconfig into files the
   // read confinement denies, and git treats that EPERM as fatal
@@ -561,6 +617,45 @@ export function sandboxCommand(
       /* unwritable home: the bind below will fail and the command with it */
     }
   }
+  // Read confinement on bwrap: `--ro-bind / /` alone exposes the whole
+  // filesystem, which made `restrictReads` a seatbelt-only policy (the
+  // same gate/ct_try command was read-confined on macOS and read-all on
+  // Linux). Under restrictReads, cover $HOME with a tmpfs and bind back
+  // only the allowlisted subpaths (writable roots rw; readable/toolchain
+  // roots and the exact config files ro) — everything else in home reads
+  // as absent, the same missing-file semantics seatbelt gives. Later
+  // binds in `args` (writable roots, protected dirs) still overlay.
+  const homeMaskArgs: string[] = [];
+  if (options.restrictReads) {
+    const home = realPathOrSelf(os.homedir());
+    if (home !== "/") {
+      const seen = new Set<string>();
+      const bindUnderHome = (p: string, rw: boolean): void => {
+        const r = realPathOrSelf(p);
+        if (seen.has(r) || !(r === home || r.startsWith(`${home}${path.sep}`))) return;
+        seen.add(r);
+        try {
+          if (!fs.existsSync(r)) return;
+        } catch {
+          return;
+        }
+        homeMaskArgs.push(...(rw ? ["--bind", r, r] : ["--ro-bind", r, r]));
+      };
+      homeMaskArgs.push("--tmpfs", home);
+      for (const r of roots) bindUnderHome(r, true);
+      for (const r of options.readableRoots ?? []) bindUnderHome(r, false);
+      for (const r of toolchainReadRoots()) bindUnderHome(r, false);
+      for (const f of [path.join(home, ".gitconfig"), path.join(home, ".config", "git", "config"), path.join(home, ".npmrc")]) bindUnderHome(f, false);
+    }
+  }
+  const systemMaskArgs: string[] = [];
+  for (const p of ["/etc/shadow", "/etc/gshadow"]) {
+    try {
+      if (fs.existsSync(p)) systemMaskArgs.push("--ro-bind", "/dev/null", p);
+    } catch {
+      /* absent: nothing to mask */
+    }
+  }
   const args = [
     "bwrap",
     ...(options.denyNetwork ? ["--unshare-net"] : []),
@@ -568,6 +663,8 @@ export function sandboxCommand(
     "--dev", "/dev",
     "--proc", "/proc",
     "--tmpfs", "/tmp",
+    ...systemMaskArgs,
+    ...homeMaskArgs,
     ...roots.flatMap((root) => ["--bind", root, root]),
     // Existing protected dirs bind read-only; a missing one gets a tmpfs so
     // creating it inside the sandbox is denied rather than bindable.

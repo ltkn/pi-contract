@@ -26,6 +26,8 @@ export interface Config {
   gateTimeoutSec: number;
   /** Aggregate wall-clock budget for one whole gate run (0 = none). Per-command timeouts still apply within it. */
   gateDeadlineSec: number;
+  /** Wall-clock budget for one ct_try/ct_explore run (0 = none, step budget only). A hung model call or shell otherwise holds the asking turn until Esc. */
+  subagentTimeoutSec: number;
   /** Run unattended execution (ct_try, gate scripts) without a proven OS sandbox. Off: refused by name instead of text-judged. */
   allowUnsandboxed: boolean;
   /** Let gate commands reach the network (loopback always allowed). Off: outbound network is denied in the sandbox. */
@@ -44,6 +46,7 @@ export const DEFAULT_CONFIG: Config = {
   exploreSteps: 20,
   gateTimeoutSec: 1_800,
   gateDeadlineSec: 3_600,
+  subagentTimeoutSec: 600,
   allowUnsandboxed: false,
   gateNetwork: false,
   gateEnv: [],
@@ -157,7 +160,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       raw[key] = value;
     }
   }
-  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "allowUnsandboxed", "gateNetwork", "gateEnv", "workspace", "commands", "extra"]);
+  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "subagentTimeoutSec", "allowUnsandboxed", "gateNetwork", "gateEnv", "workspace", "commands", "extra"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);
   }
@@ -246,6 +249,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       exploreSteps: count("exploreSteps", 1, 100, DEFAULT_CONFIG.exploreSteps),
       gateTimeoutSec: count("gateTimeoutSec", 0, 86_400, DEFAULT_CONFIG.gateTimeoutSec),
       gateDeadlineSec: count("gateDeadlineSec", 0, 86_400, DEFAULT_CONFIG.gateDeadlineSec),
+      subagentTimeoutSec: count("subagentTimeoutSec", 0, 86_400, DEFAULT_CONFIG.subagentTimeoutSec),
       workspace,
       commands,
       extra,

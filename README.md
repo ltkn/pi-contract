@@ -25,9 +25,14 @@ parts that actually buy quality and drops the ceremony:
    the contract plus the files it names — no planning chatter, no dead ends.
    The builder writes a test per behaviour as it goes.
 4. **The gate decides "done", not the builder.** `ct_done` runs the gate:
-   format in the real tree, then build, the suite, lint, hygiene (secrets,
+   format, then build, the suite, lint, hygiene (secrets,
    conflict markers), weakened-test checks and the **fail-before proof** in
-   a private copy: each new
+   a private copy with per-run private tool caches (judged code never
+   writes your real `~/.m2`/`~/.gradle`/`~/.npm`). Measurement files the
+   build changed vs the contract base (scripts, runner config, lockfiles)
+   fail the gate until you approve their exact bytes with
+   `/c:approve-instruments` — a PASS is never earned under rewritten
+   instruments. Each new
    test file is overlaid alone on a built copy of the code as it was before
    the change and must fail there on its own account (a baseline run without
    it proves the failure is this test's, by identity — a baseline already red
@@ -60,6 +65,7 @@ Add `.pi/` to your `.gitignore`; Contract keeps its state in `.pi/contract/`.
 | `/c:plan [what]` | planning mode in this conversation (file edits refused, shell changes named); `/c:plan off` leaves it |
 | `/c:build [--here] [direction]` | freeze the contract and build it in a fresh session (`--here`: this session); on a paused build, one more pass with your direction |
 | `/c:check` | run the gate now on the active change (a pass marks it done) |
+| `/c:approve-instruments` | approve the measurement files changed vs the contract base (test/build scripts, runner config, lockfiles) by exact bytes — the gate refuses to PASS under unapproved instruments |
 | `/c:commit` | commit the contract's files: full list in an editor (remove lines to leave files out), last gate verdict shown and bound to the tree it judged |
 | `/c:abandon` | stop tracking the active contract; its files stay as they are |
 | `/c:status` | where the active contract stands |
@@ -85,6 +91,7 @@ the machine has `sandbox-exec`/`bwrap`.
 | `exploreSteps` | 20 | tool-call budget for one `ct_explore` run |
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
 | `gateDeadlineSec` | 3600 | aggregate wall-clock budget for one whole gate run (0 = none); per-command timeouts apply within it |
+| `subagentTimeoutSec` | 600 | wall-clock budget for one `ct_try`/`ct_explore` run (0 = none, step budget only) |
 | `allowUnsandboxed` | false | run `ct_try`/gate scripts without a proven OS sandbox (text-judged only) instead of refusing by name |
 | `gateNetwork` | false | let gate commands reach the network (loopback TCP is always allowed); outbound is sandbox-denied otherwise |
 | `gateEnv` | [] | extra environment variable names passed to gate commands beyond the toolchain allowlist (e.g. a test `DATABASE_URL`) |
@@ -123,7 +130,10 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
   copy, reads confined to the copy/siblings/system/toolchain homes
   (seatbelt), credential stores (`~/.ssh`, `~/.aws`, …) unreadable, network
   egress denied (loopback stays; `gateNetwork` lifts it for the gate), and
-  credential-shaped environment variables unset / allowlist-only. With no
+  credential-shaped environment variables unset / allowlist-only. Gate
+  commands run with per-run private build-tool caches redirected by env —
+  judged code never writes the developer's real `~/.m2`, `~/.gradle` or
+  `~/.npm` (ct_try and the attended shells already worked this way). With no
   working sandbox they refuse by name unless `allowUnsandboxed` is set, and
   sandbox-incompatible commands (sudo, system installs, SwiftPM) are
   refused in `ct_try` rather than run unwrapped — there is no unwrapped
@@ -131,13 +141,17 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
   and network-denied by default too (approved install/remote/git risks and
   plain fetch-class verbs lift the network deny); what still needs a
   credential in env is named via the user-level config, not inherited
-  silently.
+  silently. Compounds are never unwrapped or kind-approved as a unit —
+  a `git add . && ./scripts/x.sh` line is refused and split into separate
+  calls, each judged on its own; model-supplied bash timeouts are clamped
+  to 600s, and every shell approval is recorded in
+  `.pi/contract/audit.jsonl`.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
 - **Gate copies are fresh per run** (no warm copy, refused past 2GB): every
   attempt re-copies the tree and re-runs the suite. The two repeated costs are cached away —
   an unchanged test set reuses its fail-before proof instead of rebuilding
-  the base, and Rust builds share a per-repo `CARGO_TARGET_DIR` — but a cold
+  the base, and Rust builds share a per-run `CARGO_TARGET_DIR` — but a cold
   compile still happens on the first gate of a large Rust/Maven change.
 - **Cross-repo contracts are proven per repo, not live.** Each repository's
   tests run against its own copy; nothing runs both servers together. A

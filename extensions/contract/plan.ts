@@ -17,7 +17,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
-import { gateSummary, readGate, removeGate } from "./gate.ts";
+import { gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
 import { INSTALL_SEGMENTS, freezeBase, repoProblem, sweepBaseRefs } from "./git.ts";
 import {
   PLANNER_SECTION,
@@ -28,7 +28,7 @@ import {
   plannerSection,
 } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { cacheRedirectPrefix, commandNeedsNetwork, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, commandNeedsNetwork, envScrubPrefix, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
   type Active,
   changeDir,
@@ -736,7 +736,15 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons, riskKindScope(risk));
+      // Same compound rule as the builder guard: a sandbox-incompatible
+      // segment must not unwrap the whole line (script tails unjudged).
+      if (risk.sandboxIncompatible && risk.simple !== true) {
+        return {
+          block: true,
+          reason: `Contract does not run compound commands unwrapped while planning (${risk.reason}). The rest of this line was never judged — a script file or pipe tail carries no reason of its own. Split it into separate bash calls, or put the experiment in ct_try.`,
+        };
+      }
+      const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {
         return {
           block: true,
@@ -767,10 +775,18 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           caches: false,
           denyCredentialReads: true,
           scrubEnv: true,
+          envAllowExtra: ATTENDED_ENV_EXTRA,
           denyNetwork: !liftNetwork,
           denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
           denyInstalls: !isInstall,
+          restrictReads: true,
+          readableRoots: tempRoots(),
         });
+      else if (risk.sandboxIncompatible) {
+        // Approved-unwrapped single simple command: still env-scrubbed
+        // and cache-redirected (see build.ts guard).
+        ev.input.command = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
+      }
       return undefined;
     }
     if (sandbox)
@@ -778,9 +794,12 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         caches: false,
         denyCredentialReads: true,
         scrubEnv: true,
+        envAllowExtra: ATTENDED_ENV_EXTRA,
         denyNetwork: !commandNeedsNetwork(command),
         denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
         denyInstalls: true,
+        restrictReads: true,
+        readableRoots: tempRoots(),
       });
     return undefined;
   });
@@ -821,7 +840,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
   // pending build only when no such freeze landed: Esc on post-freeze
   // chatter still builds, because the freeze is already durable; Esc
   // before any freeze simply never advances the generation.
-  pi.on("agent_settled", (e, ctx) => {
+  pi.on("agent_settled", async (e, ctx) => {
     const key = sessionKey(ctx);
     const pending = pendingFreeze.get(key);
     if (!pending) {
@@ -859,6 +878,32 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     }
     if (!advanced) return;
     pendingFreeze.delete(key);
+    // The human's /c:build approved ending planning; the spec itself was
+    // written after that approval. Show the Done-when lines and confirm
+    // before dispatch, so a build never starts from terms nobody saw.
+    // (An aborted settle that still landed the freeze dispatches as
+    // before — Esc there stopped chatter, not the freeze.)
+    if (!e.aborted && ctx.hasUI && typeof ctx.ui?.select === "function") {
+      const items = doneWhenItems(readContract(ctx.cwd, active.name) ?? "");
+      const shown = items.slice(0, 12).map((d) => `- ${d}`).join("\n");
+      let choice: string | undefined;
+      try {
+        choice = await ctx.ui.select(
+          `Contract "${active.name}" is frozen. Done when:\n${shown}${items.length > 12 ? `\n… and ${items.length - 12} more` : ""}\n\nBuild it now?`,
+          ["Build it now", "Not yet — keep planning"],
+        );
+      } catch {
+        choice = undefined;
+      }
+      if (choice !== "Build it now") {
+        try {
+          ctx.ui.notify(`Contract "${active.name}" is frozen but not built. Type /c:build when you're ready to start it (the frozen spec builds from any session).`, "info");
+        } catch {
+          /* diagnostics must never break the settle path */
+        }
+        return;
+      }
+    }
     armedDispatch.set(key, { name: active.name, generation, direction: pending.direction, here: pending.here });
     try {
       ctx.ui.notify(`Contract: "${active.name}" frozen — starting the build${e.aborted ? " (the freeze landed before the stop)" : ""}.`, "info");
@@ -1064,6 +1109,13 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // A fresh freeze starts with no verdict: the previous incarnation's
       // gate.json (same name, earlier terms) must not be read as this one's.
       removeGate(ctx.cwd, name);
+      // Instrument approvals belong to the frozen terms too: a re-freeze
+      // resets them, so no earlier approval rides new terms.
+      try {
+        fs.rmSync(instrumentsPath(ctx.cwd, name), { force: true });
+      } catch {
+        /* already gone */
+      }
       });
       if (refusedInside) {
         return { content: [{ type: "text", text: refusedInside }], details: {} };

@@ -27,9 +27,6 @@ export interface ShellResult {
  */
 export const PYTHON_VENV_DIRS = [".venv", "venv", "env"] as const;
 
-/** Credential-shaped environment variable names: the one predicate for env scrubbing (gate allowlist is stricter; this guards attended/try shells). */
-export const CREDENTIAL_ENV_NAME = /(SECRET|TOKEN|PASSWD|PASSWORD|CREDENTIAL|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|DATABASE_URL|^DSN$)/i;
-
 /** Output cap for one command's captured text; the tail is kept, the middle cut. */
 const OUTPUT_CAP = 200_000;
 
@@ -962,8 +959,13 @@ export async function copyWorktree(
   fs.mkdirSync(dest, { recursive: true });
   const root = fs.realpathSync(src);
   const insideRoot = (p: string): boolean => p === root || p.startsWith(`${root}${path.sep}`);
+  let copied = 0;
   for (const rel of files) {
     throwIfAborted(options.signal);
+    // Yield periodically: the per-file copies are synchronous, so a long
+    // listing would otherwise block the event loop (and Esc) for the
+    // whole copy. APFS copyfile already clones where it can.
+    if (++copied % 200 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const from = path.join(src, rel);
     const to = path.join(dest, rel);
     try {

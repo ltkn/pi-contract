@@ -13,11 +13,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
-import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
+import { approveCurrentInstruments, currentInstrumentHashes, gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { cacheRedirectPrefix, commandNeedsNetwork, inSiblingCheckout, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, commandNeedsNetwork, envScrubPrefix, inSiblingCheckout, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
@@ -214,7 +214,17 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons, riskKindScope(risk));
+      // A sandbox-incompatible risk in a compound line unwrapped the
+      // *whole* line — script-file tails included, which no segment
+      // judges. Refuse the compound outright (no dialog): the model
+      // splits it into separate calls, each judged on its own.
+      if (risk.sandboxIncompatible && risk.simple !== true) {
+        return {
+          block: true,
+          reason: `Contract does not run compound commands unwrapped (${risk.reason}). The rest of this line was never judged — a script file or pipe tail carries no reason of its own. Split it into separate bash calls: the risky part as its own simple command, the rest sandboxed.`,
+        };
+      }
+      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {
         return {
           block: true,
@@ -245,10 +255,20 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           caches: false,
           denyCredentialReads: true,
           scrubEnv: true,
+          envAllowExtra: ATTENDED_ENV_EXTRA,
           denyNetwork: !liftNetwork,
           denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
           denyInstalls: !isInstall,
+          restrictReads: true,
+          readableRoots: tempRoots(),
         });
+      else if (risk.sandboxIncompatible) {
+        // Approved and unwrapped (a single simple command — compounds
+        // were refused above): unwrapped must not mean unscrubbed. The
+        // host env is allowlist-scrubbed and tool caches redirected,
+        // exactly as the sandbox wrapper would have done.
+        ev.input.command = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
+      }
       return undefined;
     }
     if (sandbox)
@@ -256,9 +276,12 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         caches: false,
         denyCredentialReads: true,
         scrubEnv: true,
+        envAllowExtra: ATTENDED_ENV_EXTRA,
         denyNetwork: !commandNeedsNetwork(command),
         denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
         denyInstalls: true,
+        restrictReads: true,
+        readableRoots: tempRoots(),
       });
     return undefined;
   });
@@ -610,6 +633,44 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
               : "recorded — no phase change";
       done();
       ctx.ui.notify(`Contract gate ${gate.ok ? "PASS" : "FAIL"} — ${effect}\n${gateSummary(gate)}`, gate.ok ? "info" : "error");
+    },
+  });
+
+  // The human's instrument approval: pin the exact current bytes of the
+  // measurement files changed vs the contract base. The gate fails on
+  // any unapproved instrument change, so a PASS is never earned under
+  // instruments the builder rewrote on its own say-so.
+  pi.registerCommand("c:approve-instruments", {
+    description: "Approve the test/build instrument files changed vs the contract base (by exact bytes), so the gate may PASS under them.",
+    handler: async (_args, ctx) => {
+      const active = readActive(ctx.cwd);
+      if (!active) {
+        ctx.ui.notify("Contract: no active contract — nothing to approve instruments for.", "warning");
+        return;
+      }
+      if (!ctx.hasUI) {
+        ctx.ui.notify("Contract: refusing to approve instruments without a human to confirm.", "error");
+        return;
+      }
+      let rels: string[];
+      try {
+        rels = Object.keys(await currentInstrumentHashes(ctx.cwd, active.name)).sort();
+      } catch (err) {
+        ctx.ui.notify(`Contract: could not list changed measurement files (${err instanceof Error ? err.message : String(err)}).`, "error");
+        return;
+      }
+      if (rels.length === 0) {
+        ctx.ui.notify("Contract: no measurement files differ from the contract base — nothing to approve.", "info");
+        return;
+      }
+      const choice = await ctx.ui.select(
+        `Approve these measurement files for "${active.name}"? The gate will run under exactly these bytes until they change again.\n\n${rels.slice(0, 30).join("\n")}${rels.length > 30 ? `\n… and ${rels.length - 30} more` : ""}`,
+        ["Approve them", "Not yet"],
+      );
+      if (choice !== "Approve them") return;
+      const approved = await approveCurrentInstruments(ctx.cwd, active.name);
+      ctx.ui.notify(`Contract: approved ${approved.length} measurement file(s) for "${active.name}".`, "info");
+      onPhaseChange?.(ctx);
     },
   });
 }
