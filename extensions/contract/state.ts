@@ -85,23 +85,147 @@ function readJson<T>(file: string): T | undefined {
   }
 }
 
-/** Write whole, then move into place, so no reader sees half a file. */
+/**
+ * The one cross-process state lock: an O_EXCL link claim in the state
+ * root (same mechanism as the gate lock). Every state write takes it
+ * per-call, and compare-and-swap sections (builder claim, conditional
+ * close, freeze) hold it across read+compare+write — previously a
+ * non-atomic read-compare-rename two Pi processes could interleave.
+ * Reentrant within one process (depth counter): locked sections' writes
+ * do not re-acquire.
+ */
+let stateLockDepth = 0;
+
+function statePidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: unknown }).code === "EPERM";
+  }
+}
+
+/** The `.pi/contract` dir a state file belongs to (its lock lives there). */
+function stateLockDirFor(file: string): string {
+  const marker = `${path.sep}.pi${path.sep}contract${path.sep}`;
+  const at = file.indexOf(marker);
+  return at >= 0 ? file.slice(0, at + marker.length - 1) : path.dirname(file);
+}
+
+function acquireStateLock(lockDir: string): () => void {
+  fs.mkdirSync(lockDir, { recursive: true });
+  const file = path.join(lockDir, "state.lock");
+  const token = `${process.pid}.${Math.random().toString(36).slice(2)}`;
+  const claim = `${JSON.stringify({ pid: process.pid, token, at: Date.now() })}\n`;
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const tmp = `${file}.${token}.tmp`;
+    try {
+      fs.writeFileSync(tmp, claim);
+      fs.linkSync(tmp, file);
+      fs.rmSync(tmp, { force: true });
+      return () => {
+        try {
+          const current = JSON.parse(fs.readFileSync(file, "utf8")) as { token?: string };
+          if (current.token === token) fs.rmSync(file, { force: true });
+        } catch {
+          /* already gone */
+        }
+      };
+    } catch {
+      fs.rmSync(tmp, { force: true });
+      let holder: { pid?: number } | undefined;
+      try {
+        holder = JSON.parse(fs.readFileSync(file, "utf8")) as { pid?: number };
+      } catch {
+        holder = undefined;
+      }
+      if (holder && typeof holder.pid === "number" && statePidAlive(holder.pid)) {
+        if (Date.now() > deadline) throw new Error(`Contract state is locked by another Contract process (pid ${holder.pid}); if no other session is active, remove ${file}`);
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        } catch {
+          const end = Date.now() + 10;
+          while (Date.now() < end) {
+            /* brief spin while another process holds the lock */
+          }
+        }
+        continue;
+      }
+      // Dead or unreadable holder: stale claim, steal it.
+      fs.rmSync(file, { force: true });
+      if (Date.now() > deadline) throw new Error(`Contract state lock at ${file} could not be claimed`);
+    }
+  }
+}
+
+/** Run `fn` holding the cross-process state lock (synchronous sections only). */
+export function withStateLockSync<T>(cwd: string, fn: () => T): T {
+  if (stateLockDepth > 0) return fn();
+  const release = acquireStateLock(stateRoot(cwd));
+  stateLockDepth++;
+  try {
+    return fn();
+  } finally {
+    stateLockDepth--;
+    release();
+  }
+}
+
+/** Write whole, then move into place, so no reader sees half a file. Serialised cross-process by the state lock. */
 export function writeJson(file: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
-  fs.renameSync(tmp, file);
+  const write = (): void => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  };
+  if (stateLockDepth > 0) {
+    write();
+    return;
+  }
+  const release = acquireStateLock(stateLockDirFor(file));
+  stateLockDepth++;
+  try {
+    write();
+  } finally {
+    stateLockDepth--;
+    release();
+  }
+}
+
+const PHASES: readonly string[] = ["planning", "building", "paused", "done"];
+
+function sanitizeBaseShas(value: unknown): Record<string, string | null> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string | null> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" && /^[0-9a-f]{7,40}$/.test(v)) out[k] = v;
+    else if (v === null) out[k] = null;
+  }
+  return out;
 }
 
 export function readActive(cwd: string): Active | undefined {
   const active = readJson<Active>(path.join(stateRoot(cwd), "active.json"));
-  if (!active || typeof active.name !== "string" || typeof active.phase !== "string") return undefined;
+  // Schema-validated, not cast: an unknown phase or malformed record is
+  // no contract (every routing branch then refuses by name) rather than
+  // falling through all of them silently.
+  if (!active || typeof active.name !== "string" || typeof active.phase !== "string" || !PHASES.includes(active.phase)) return undefined;
   try {
     changeDir(cwd, active.name);
   } catch {
     return undefined;
   }
-  return active;
+  return {
+    ...active,
+    phase: active.phase as Phase,
+    baseSha: typeof active.baseSha === "string" && /^[0-9a-f]{7,40}$/.test(active.baseSha) ? active.baseSha : null,
+    baseShas: sanitizeBaseShas(active.baseShas),
+    repos: Array.isArray(active.repos) ? active.repos.filter((r): r is string => typeof r === "string" && isSiblingRel(r)) : undefined,
+    builderSession: typeof active.builderSession === "string" ? active.builderSession : undefined,
+    createdAt: typeof active.createdAt === "number" && Number.isFinite(active.createdAt) ? active.createdAt : 0,
+  };
 }
 
 /**
@@ -139,6 +263,26 @@ export function clearPlanningOwner(cwd: string, session: string): void {
   }
 }
 
+/**
+ * Close the active pointer only if it is still the contract the caller
+ * set out to close (same name, same spec generation), re-read at the
+ * moment of removal. Close paths await subprocesses and dialogs while
+ * another session may legally freeze a successor; an unconditional
+ * remove after those awaits would delete the successor's pointer.
+ * Returns whether this call performed the close.
+ */
+export function clearActiveIf(cwd: string, name: string, generation: number): boolean {
+  // The compare and the removal are one locked section: two processes
+  // clearing/closing concurrently cannot both pass the comparison.
+  return withStateLockSync(cwd, () => {
+    const now = readActive(cwd);
+    if (!now || now.name !== name) return false;
+    if ((readChange(cwd, name)?.specGeneration ?? 0) !== generation) return false;
+    writeActive(cwd, undefined);
+    return true;
+  });
+}
+
 export function writeActive(cwd: string, active: Active | undefined): void {
   const file = path.join(stateRoot(cwd), "active.json");
   if (!active) {
@@ -152,10 +296,29 @@ export function writeActive(cwd: string, active: Active | undefined): void {
   writeJson(file, active);
 }
 
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
 export function readChange(cwd: string, name: string): ChangeState | undefined {
   const state = readJson<ChangeState>(path.join(changeDir(cwd, name), "state.json"));
   if (!state) return undefined;
-  return { ...state, repos: Array.isArray(state.repos) ? state.repos.filter(isSiblingRel) : [] };
+  return {
+    ...state,
+    title: typeof state.title === "string" ? state.title : name,
+    specReady: state.specReady === true,
+    specGeneration: typeof state.specGeneration === "number" && Number.isInteger(state.specGeneration) && state.specGeneration >= 0 ? state.specGeneration : undefined,
+    frozenBy: typeof state.frozenBy === "string" ? state.frozenBy : undefined,
+    baseSha: typeof state.baseSha === "string" && /^[0-9a-f]{7,40}$/.test(state.baseSha) ? state.baseSha : null,
+    baseShas: sanitizeBaseShas(state.baseShas),
+    repos: Array.isArray(state.repos) ? state.repos.filter((r): r is string => typeof r === "string" && isSiblingRel(r)) : [],
+    attempts: typeof state.attempts === "number" && Number.isInteger(state.attempts) && state.attempts >= 0 ? state.attempts : 0,
+    bestFailures: typeof state.bestFailures === "number" && Number.isFinite(state.bestFailures) ? state.bestFailures : null,
+    tests: stringList(state.tests),
+    assumptions: stringList(state.assumptions),
+    dirtyAtFreeze: stringList(state.dirtyAtFreeze),
+    createdAt: typeof state.createdAt === "number" && Number.isFinite(state.createdAt) ? state.createdAt : 0,
+  };
 }
 
 export function writeChange(cwd: string, state: ChangeState): void {

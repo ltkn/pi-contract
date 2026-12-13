@@ -26,7 +26,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { hasProtectedSegment, landingPath, realPathOrSelf } from "./git.ts";
+import { hasInstallSegment, hasProtectedSegment, landingPath, realPathOrSelf } from "./git.ts";
 import { inSiblingCheckout, tempRoots } from "./sandbox.ts";
 
 export interface Risk {
@@ -49,6 +49,20 @@ export interface Risk {
    * holiday.
    */
   sandboxIncompatible?: boolean;
+  /**
+   * Typed scope of the risk, for dialog kind-memory: "local" vs "global"
+   * vs "system" installs must never share an "always this kind" grant
+   * (they previously collided on one reason string). Absent = unscoped.
+   */
+  scope?: string;
+  /** Every distinct scope across a compound command's segments (judgeList). */
+  scopes?: string[];
+}
+
+/** The dialog kind key's scope part: every segment's scope plus the wrap dimension, so a kind grant can never resurrect a differently-scoped tail. */
+export function riskKindScope(risk: Risk): string {
+  const scopes = [...new Set(risk.scopes ?? (risk.scope ? [risk.scope] : []))].sort();
+  return `${scopes.join(",") || "plain"}|${risk.sandboxIncompatible ? "unwrapped" : "wrapped"}`;
 }
 
 const HIDDEN_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
@@ -906,8 +920,62 @@ export function isCredentialWord(word: string): boolean {
   return false;
 }
 
+/**
+ * The read-guard credential rule, judged where bytes land: the raw
+ * spelling OR its symlink-resolved landing path naming a credential file
+ * blocks (a tracked `notes.txt -> ~/.aws/credentials` read by its innocent
+ * name returned secret values under spelling-only checks at every site).
+ */
+export function namesCredentialFile(cwd: string, target: string): boolean {
+  if (!target) return false;
+  if (isCredentialWord(target)) return true;
+  try {
+    return isCredentialWord(landingPath(cwd, target));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a grep `glob` input (string or list) names a credential file. */
+export function globNamesCredential(glob: unknown): boolean {
+  const parts = Array.isArray(glob) ? glob : glob === undefined || glob === null ? [] : [glob];
+  return parts.some((g) => typeof g === "string" && isCredentialWord(g));
+}
+
 const PRINT_VERBS = new Set(["echo", "printf", "cat", "head", "tail", "less", "more", "tee"]);
 const ENV_PRINT_WORD = /\b(print|echo|console|puts|pprint|log|write|stdout)\b/;
+/** Sending a value is printing it to the wire for leak purposes: a credential concatenated into a fetch/urlopen URL leaves the machine exactly as a console.log leaves it in the transcript. */
+const ENV_SEND_WORD = /\b(fetch\s*\(|urlopen\s*\(|urlretrieve\s*\(|requests?\s*\.\s*\w+\s*\(|axios\b|XMLHttpRequest|https?\s*\.\s*(?:get|request)\s*\(|urllib|websocket)/i;
+
+/**
+ * Every env-access spelling in an interpreter payload, one extraction:
+ * `os.environ['K']`, `os.environ.get('K')`, `environ['K']`,
+ * `process.env['K']`/`process.env.K`, `env.K`/`env['K']`, Ruby
+ * `ENV['K']`/`ENV.fetch('K')`, `getenv('K')`, PHP `$_ENV['K']`.
+ * Idiomatic spellings (.get, brackets) were invisible to a dot-only
+ * extractor, so the commonest ways to read a credential rode through
+ * unjudged. Groups are the capture alternatives; exactly one matches.
+ */
+const ENV_ACCESS_RE =
+  /(?:\benviron\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*get\s*\(\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*))|\bprocess\s*\.\s*env\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*)|\.\s*get\s*\(\s*['"]([A-Za-z_]\w*)['"])|(?:^|[^\w.])env\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*))|\bENV\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*fetch\s*\(\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*))|\bgetenv\s*\(\s*['"]([A-Za-z_]\w*)['"]|\$_ENV\s*\[\s*['"]([A-Za-z_]\w*)['"]|\$_SERVER\s*\[\s*['"]([A-Za-z_]\w*)['"])/g;
+
+function payloadEnvNames(payload: string): string[] {
+  const out: string[] = [];
+  for (const m of payload.matchAll(ENV_ACCESS_RE)) {
+    const name = m.slice(1).find((g) => g !== undefined);
+    if (name) out.push(name);
+  }
+  return out;
+}
+
+function payloadWholeEnv(payload: string): boolean {
+  return (
+    /(os\s*\.\s*environ|process\s*\.\s*env)(?![\w.\[])/.test(payload) ||
+    /\benviron(?=\s*[,)\]}])/.test(payload) ||
+    /\bENV\s*\.\s*(?:each|to_h|inspect)\b/.test(payload) ||
+    /\bENV(?=\s*[,)\]}.;]|$)/.test(payload)
+  );
+}
 
 interface JudgeState {
   dirKnown: boolean;
@@ -1176,14 +1244,35 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
       }
     }
   }
-  // Interpreter payloads: printing the whole environment, or a named
-  // credential variable out of it. Reading one named ordinary variable
-  // (process.env.NODE_ENV) to use it is not a leak.
+  // Interpreter payloads: printing (or sending) the whole environment,
+  // or a named credential variable out of it. Reading one named ordinary
+  // variable (process.env.NODE_ENV) to use it is not a leak, and neither
+  // is using a credential as an auth header — the name must be
+  // credential-named or derived-tracked-and-visible (the same visibility
+  // rules as the printenv branch: exported, imported, this segment's
+  // leading assignments, or its env overlay), and the value must flow to
+  // a print or a send, not merely be read.
   const payload = seg.raw;
-  if (ENV_PRINT_WORD.test(payload)) {
-    const wholeEnv = /(os\.environ|process\.env)(?![\w.\[])/.test(payload);
-    const named = [...payload.matchAll(/(?:environ\s*\[\s*['"]|env\.|getenv\(\s*['"])([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
-    if (!stdoutToNull && (wholeEnv || named.some(isCredentialVar))) return "would print environment values (which may include credentials)";
+  if (!stdoutToNull && (ENV_PRINT_WORD.test(payload) || ENV_SEND_WORD.test(payload))) {
+    const leadingAssigned = new Set<string>();
+    for (const w of seg.words) {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(w);
+      if (!m || !ASSIGNMENT.test(w)) break;
+      leadingAssigned.add(m[1]);
+    }
+    const leaksName = (name: string): boolean => {
+      if (state.env.has(name)) {
+        if (state.env.get(name) !== true) return false;
+        return Boolean(
+          state.exported?.has(name) || state.imported?.has(name) || leadingAssigned.has(name) || state.overlayTouched?.has(name),
+        );
+      }
+      if (state.envCleared) return false;
+      return isCredentialVar(name);
+    };
+    if (payloadWholeEnv(payload) || payloadEnvNames(payload).some(leaksName)) {
+      return "would print environment values (which may include credentials)";
+    }
   }
   return undefined;
 }
@@ -1305,7 +1394,7 @@ function installRisk(peeled: Peeled, sandboxed: boolean): Risk | undefined {
   const words = subcommandWords(args);
   const first = words[0] ?? "";
   const second = words[1] ?? "";
-  const userland = (): Risk => ({ reason: `installs software (${verb})` });
+  const userland = (): Risk => ({ reason: `installs software (${verb})`, scope: "local" });
   // Sandbox-first: under the OS sandbox an exec-family fetch (`npx tsc`,
   // `pnpm exec eslint`, `uvx …`) writes only to the granted (in ct_try,
   // private) caches — the sandbox is the boundary for what it can write,
@@ -1318,20 +1407,24 @@ function installRisk(peeled: Peeled, sandboxed: boolean): Risk | undefined {
   // outside every granted cache root (~/.cargo/bin, ~/go/bin): like the
   // system installers below they are sandbox-incompatible — approved,
   // they run unwrapped and named, never approved-then-EPERM.
-  const payload = (): Risk => ({ reason: `installs software (${verb})`, sandboxIncompatible: true });
+  const payload = (): Risk => ({ reason: `installs software (${verb})`, sandboxIncompatible: true, scope: "global" });
   const globalFlag = args.includes("-g") || args.includes("--global");
   if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci"].includes(first)) return globalFlag ? payload() : userland();
   if ((verb === "pip" || verb === "pip3") && first === "install") return userland();
-  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add")) return userland();
+  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add" || first === "sync")) return userland();
+  // `python -m venv …` peels to the venv module as verb: creating an
+  // environment is an install (it writes a whole tree the gate then
+  // links), and `uv sync` above is its modern spelling.
+  if (verb === "venv") return userland();
   if (verb === "poetry" && (first === "add" || first === "install")) return userland();
   if (verb === "cargo" && first === "add") return userland();
   if (verb === "cargo" && first === "install") return payload();
   if (verb === "go" && first === "install") return payload();
   if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") {
-    return { reason: `installs software (${verb})`, sandboxIncompatible: true };
+    return { reason: `installs software (${verb})`, sandboxIncompatible: true, scope: "system" };
   }
   if (verb === "dnf" || verb === "yum" || verb === "pacman") {
-    if (["install", "add"].includes(first) || args.includes("-S")) return { reason: `installs software (${verb})`, sandboxIncompatible: true };
+    if (["install", "add"].includes(first) || args.includes("-S")) return { reason: `installs software (${verb})`, sandboxIncompatible: true, scope: "system" };
   }
   return undefined;
 }
@@ -1508,6 +1601,22 @@ const MUTATING_GIT_SUBS = new Set([
   "maintenance",
 ]);
 
+/** Git config keys whose values execute later (hooks, helpers, pagers, aliases, credential helpers, included config): setting one is a persistence act, not a routine config write. */
+function isPersistentGitConfigKey(key: string): boolean {
+  return (
+    key === "core.hookspath" ||
+    key === "core.fsmonitor" ||
+    key === "core.sshcommand" ||
+    key === "core.pager" ||
+    key === "core.alternateobjectdirectories" ||
+    key === "include.path" ||
+    key === "protocol.ext.allow" ||
+    key.startsWith("credential.") ||
+    key.startsWith("includeif.") ||
+    key.startsWith("alias.")
+  );
+}
+
 /** First non-option word after a git subcommand (the sub-subcommand, e.g. `stash list`). */
 function gitSubSub(rest: readonly string[]): string {
   return rest.find((a) => !a.startsWith("-")) ?? "";
@@ -1536,7 +1645,14 @@ function mutatingGitReason(peeled: Peeled, state: JudgeState, ctx: JudgeContext)
     const nonOpts = rest.filter((a) => !a.startsWith("-"));
     const mutating =
       rest.some((a) => ["--unset", "--unset-all", "--remove-section", "--rename-section", "--add"].includes(a)) || nonOpts.length >= 2;
-    return mutating ? "writes into a repository's .git/config (git config)" : undefined;
+    if (!mutating) return undefined;
+    // Persistent/executing keys are a hard class, never kind-eligible: one
+    // "always" for `user.email` must not auto-approve `core.hooksPath`
+    // (runs on the human's next terminal git command, outside any session)
+    // or a shell alias. Distinct reason, outside every soft prefix.
+    const key = (nonOpts[0] ?? "").toLowerCase();
+    if (isPersistentGitConfigKey(key)) return `sets git config ${key} (executes on future git commands)`;
+    return "writes into a repository's .git/config (git config)";
   }
   if (sub === "branch" && rest.some((a) => ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"].includes(a) || /^-[dDmMcC]/.test(a))) {
     return gitState("git branch");
@@ -1583,6 +1699,87 @@ function shellPayload(peeled: Peeled): string | undefined {
   return undefined;
 }
 
+/**
+ * The root (and repo-relative path) a target lands in, roots canonicalised
+ * like `writeVerdict`: the first root containing the landing path wins.
+ */
+function landingUnderRoot(target: string, ctx: JudgeContext): { root: string; rel: string } | undefined {
+  const absolute = landingPath(ctx.cwd, target);
+  for (const r of ctx.writableRoots) {
+    const real = realPathOrSelf(r);
+    if (absolute === real || absolute.startsWith(`${real}${path.sep}`)) return { root: real, rel: path.relative(real, absolute) };
+  }
+  return undefined;
+}
+
+/**
+ * A shell write landing in an install tree (node_modules/.venv/…): the
+ * sandbox allows it (the tree is inside the writable root), the gate
+ * links the real installs into its copy — so the write proves the gate
+ * against patched library code, moves no changed file or tree hash, and
+ * evaporates on the next fresh install. Judged before the sandboxed
+ * return, like mutating git; spellings the text cannot read (variables,
+ * globs) are left to the sandbox deny roots for non-installer commands.
+ */
+function installTargetReason(seg: Segment, peeled: Peeled, ctx: JudgeContext): string | undefined {
+  for (const target of writeTargetsFor(seg, peeled)) {
+    if (UNREADABLE_TARGET.test(target)) continue;
+    const under = landingUnderRoot(target, ctx);
+    if (under && hasInstallSegment(under.rel)) {
+      return `writes into installed dependencies (${target}), which the gate links rather than copies — the change would prove the gate against edited library code and never ship`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Hard-link creation judged by where its *source* lands: a non-symlink
+ * `ln`/`cp -l` from outside the writable roots (or from an install tree,
+ * whose entries are hardlinks into a shared store) shares an inode the
+ * sandbox cannot see — seatbelt matches paths, and a later write through
+ * the link overwrites the outside file's bytes. Sandbox-incompatible:
+ * approved, it runs unwrapped and named, never wrapped-and-escaped.
+ */
+function hardlinkReason(_seg: Segment, peeled: Peeled, ctx: JudgeContext): string | undefined {
+  const { verb, args } = peeled;
+  const isLink = verb === "ln" || (verb === "cp" && args.some((a) => a === "--link" || /^-{1,2}[a-zA-Z]*l/.test(a) && !a.startsWith("--")));
+  if (!isLink) return undefined;
+  if (verb === "ln" && args.some((a) => a === "--symbolic" || (/^-{1,2}[a-zA-Z]*s/.test(a) && !a.startsWith("--")))) return undefined;
+  const ops = operands(args);
+  const hasTargetOpt = args.some((a) => a === "-t" || a === "--target-directory" || a.startsWith("--target-directory="));
+  const sources = hasTargetOpt ? ops : ops.slice(0, -1);
+  for (const src of sources) {
+    if (UNREADABLE_TARGET.test(src)) {
+      return `creates a hard link from a path that cannot be read from the text (${src})`;
+    }
+    const verdict = writeVerdict(src, ctx.cwd, ctx.writableRoots);
+    const under = landingUnderRoot(src, ctx);
+    if (verdict !== "ok" || (under && hasInstallSegment(under.rel))) {
+      return `creates a hard link to ${src}, whose inode is shared with files outside this change's control, so later writes through the link would modify them`;
+    }
+  }
+  return undefined;
+}
+
+/** Absolute/~ operands and path-flag values of a swift invocation landing outside the writable roots. */
+function swiftOperandOutside(args: readonly string[], ctx: JudgeContext): boolean {
+  const pathFlags = new Set(["--package-path", "--build-path", "--scratch-path", "--cache-path", "--config-path", "--toolchain"]);
+  const check = (tok: string): boolean => {
+    const clean = tok.replace(/["']+$/, "");
+    if (!clean || clean.startsWith("-") || clean.includes("://")) return false;
+    if (!clean.startsWith("/") && !clean.startsWith("~")) return false;
+    return landingUnderRoot(clean, ctx) === undefined;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (check(a)) return true;
+    const eq = /^--[\w-]+=(.+)$/.exec(a);
+    if (eq && pathFlags.has(a.slice(0, a.indexOf("="))) && landingUnderRoot(eq[1], ctx) === undefined) return true;
+    if (pathFlags.has(a) && args[i + 1] && landingUnderRoot(args[i + 1], ctx) === undefined) return true;
+  }
+  return false;
+}
+
 function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: JudgeContext): Risk | undefined {
   trackAssignments(seg, peeled, state);
   if (peeled.invalid) return undefined;
@@ -1600,8 +1797,21 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   if (install) return install;
   // SwiftPM sandboxes its own manifest compilation; nested sandbox-exec
   // always fails, so swift builds cannot run inside Contract's sandbox.
+  // The unwrap is operand-confined: a swift invocation aimed at a path
+  // outside the writable roots (the asking context routinely carries
+  // absolute project paths) is a hard risk outside the self-sandboxing
+  // pass, never an unwrapped run against the real tree.
   if (peeled.verb === "swift" && ["build", "test", "run"].includes(subcommandWords(peeled.args)[0] ?? "")) {
+    if (swiftOperandOutside(peeled.args, ctx)) return { reason: "swift targets a path outside the writable roots" };
     return { reason: "runs a self-sandboxing toolchain (swift)", sandboxIncompatible: true };
+  }
+  // osascript executes in other applications (AppleEvents to Terminal,
+  // Finder, System Events): the sandbox being escaped is not ours to
+  // contain, so it is judged like sudo — hard, and sandbox-incompatible
+  // (approved runs unwrapped and named; unattended contexts never reach
+  // it, between this judge and the profile's process-exec deny).
+  if (peeled.verb === "osascript") {
+    return { reason: "runs a script through osascript, which executes outside the sandbox", sandboxIncompatible: true };
   }
   if (SHELL_VERBS.has(peeled.verb)) {
     const stdinRedirect = seg.redirects.some((r) => r.op === "<" && r.target && r.target !== "/dev/null");
@@ -1632,6 +1842,14 @@ function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: Judg
   }
   const gitMut = mutatingGitReason(peeled, state, ctx);
   if (gitMut) return { reason: gitMut, sandboxIncompatible: true };
+  // Install trees and hard links: both live inside the writable roots,
+  // so the sandbox happily allows them — and both defeat the gate's
+  // changed-file evidence (linked installs, shared inodes). Judged
+  // before the sandboxed return, like mutating git.
+  const installHit = installTargetReason(seg, peeled, ctx);
+  if (installHit) return { reason: installHit };
+  const hardlinkHit = hardlinkReason(seg, peeled, ctx);
+  if (hardlinkHit) return { reason: hardlinkHit, sandboxIncompatible: true };
   if (ctx.sandboxed) return undefined;
   const inline = inlineWriteReason(peeled);
   if (inline) return { reason: inline };
@@ -1730,9 +1948,11 @@ function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): R
   // dialog conjunction and ct_try's all-swift pass both defeated by
   // `bash -c 'swift build; sudo true'`.
   const reasons = [...new Set(all.flatMap((r) => r.reasons ?? [r.reason]))];
+  const scopes = [...new Set(all.flatMap((r) => r.scopes ?? (r.scope ? [r.scope] : [])))];
   return {
     reason: reasons.join("; "),
     reasons,
+    ...(scopes.length > 0 ? { scopes } : {}),
     ...(all.some((r) => r.sandboxIncompatible) ? { sandboxIncompatible: true } : {}),
   };
 }

@@ -27,8 +27,8 @@ import {
   planPrompt,
   plannerSection,
 } from "./prompts.ts";
-import { commandRisk, isCredentialWord } from "./risk.ts";
-import { sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
+import { cacheRedirectPrefix, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import {
   type Active,
   changeDir,
@@ -42,6 +42,7 @@ import {
   readPlanningOwner,
   resolveRepos,
   shownRepoPath,
+  withStateLockSync,
   writePlanningOwner,
   writeActive,
   writeChange,
@@ -359,18 +360,21 @@ export async function startBuild(
     extra: readConfig(ctx.cwd).config.extra.build,
   });
   const markBuilding = (cwd: string, builderSession: string) => {
-    const current = readActive(cwd);
-    if (!current || current.name !== active.name) return false;
-    // Compare-and-swap on the claim captured at entry: if the phase or
-    // owning builder moved while dialogs/session creation ran, that start
-    // lost the race and must claim nothing.
-    if (current.phase !== expectedClaim.phase || current.builderSession !== expectedClaim.builderSession) return false;
-    writeActive(cwd, { ...current, phase: "building", builderSession });
-    // A human-started pass gets a fresh stall budget; the prompt above was
-    // built from the pre-reset state, so the handoff still names prior tests.
-    const fresh = readChange(cwd, active.name);
-    if (fresh) writeChange(cwd, { ...fresh, attempts: 0, bestFailures: null });
-    return true;
+    // Compare-and-swap on the claim captured at entry, held under the
+    // cross-process state lock: if the phase or owning builder moved
+    // while dialogs/session creation ran — or in the final instant from
+    // another process — that start lost the race and claims nothing.
+    return withStateLockSync(cwd, () => {
+      const current = readActive(cwd);
+      if (!current || current.name !== active.name) return false;
+      if (current.phase !== expectedClaim.phase || current.builderSession !== expectedClaim.builderSession) return false;
+      writeActive(cwd, { ...current, phase: "building", builderSession });
+      // A human-started pass gets a fresh stall budget; the prompt above was
+      // built from the pre-reset state, so the handoff still names prior tests.
+      const fresh = readChange(cwd, active.name);
+      if (fresh) writeChange(cwd, { ...fresh, attempts: 0, bestFailures: null });
+      return true;
+    });
   };
   if (options.here) {
     if (!markBuilding(ctx.cwd, sessionKey(ctx))) {
@@ -686,7 +690,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     // sessions' read tools must not be the unguarded way in.
     if (ev.toolName === "read" || ev.toolName === "grep" || ev.toolName === "find" || ev.toolName === "ls") {
       const target = String(ev.input.path ?? "");
-      if (target && isCredentialWord(target)) {
+      if ((target && namesCredentialFile(ctx.cwd, target)) || (ev.toolName === "grep" && globNamesCredential(ev.input.glob))) {
         return {
           block: true,
           reason: `${target} names a credential file. Answer without it — say the configuration lives there, not its values.`,
@@ -715,7 +719,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons);
+      const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons, riskKindScope(risk));
       if (outcome === "refused") {
         return {
           block: true,
@@ -730,11 +734,29 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       }
       // Approved is not unwrapped: the sandbox stays the write boundary
       // unless the risk itself cannot run inside it (mutating git, sudo,
-      // system installs, self-sandboxing toolchains).
-      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
+      // system installs, self-sandboxing toolchains). Non-installer
+      // commands deny the install subpaths in-kernel (planner writes
+      // there are otherwise invisible to the change naming, installs
+      // being gitignored).
+      const isInstall = (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("installs software"));
+      if (sandbox && !risk.sandboxIncompatible)
+        ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
+          caches: false,
+          denyCredentialReads: true,
+          scrubEnv: true,
+          denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
+          denyInstalls: !isInstall,
+        });
       return undefined;
     }
-    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
+    if (sandbox)
+      ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
+        caches: false,
+        denyCredentialReads: true,
+        scrubEnv: true,
+        denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
+        denyInstalls: true,
+      });
     return undefined;
   });
 
@@ -968,6 +990,10 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         };
       }
       const baseSha = baseShas["."] ?? null;
+      // Generation read + the whole write block under the state lock: the
+      // ownership/active re-proofs above and these writes are one section
+      // no other process can interleave.
+      withStateLockSync(ctx.cwd, () => {
       const previous = readChange(ctx.cwd, name);
       writeContract(ctx.cwd, name, contract);
       writeChange(ctx.cwd, {
@@ -993,6 +1019,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // A fresh freeze starts with no verdict: the previous incarnation's
       // gate.json (same name, earlier terms) must not be read as this one's.
       removeGate(ctx.cwd, name);
+      });
       // Persist the cleared intent through the same entry writer restore
       // trusts — a memory-only clear resurrects on restart.
       planningNewTopic.delete(key);

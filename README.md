@@ -84,6 +84,10 @@ the machine has `sandbox-exec`/`bwrap`.
 | `trySteps` | 25 | tool-call budget for one `ct_try` run |
 | `exploreSteps` | 20 | tool-call budget for one `ct_explore` run |
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
+| `gateDeadlineSec` | 3600 | aggregate wall-clock budget for one whole gate run (0 = none); per-command timeouts apply within it |
+| `allowUnsandboxed` | false | run `ct_try`/gate scripts without a proven OS sandbox (text-judged only) instead of refusing by name |
+| `gateNetwork` | false | let gate commands reach the network (loopback TCP is always allowed); outbound is sandbox-denied otherwise |
+| `gateEnv` | [] | extra environment variable names passed to gate commands beyond the toolchain allowlist (e.g. a test `DATABASE_URL`) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
 Detection reads the project's own manifests, per stack — a hybrid repo
@@ -112,12 +116,15 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
 
 ## v0 known gaps (deliberate)
 
-- **`ct_try` shares the host process environment.** Its guard refuses
-  credential files and risky commands, and blocks *printing* the environment
-  or expanding credential variables into output — but a command may still
-  *use* a key from the environment (e.g. an API header), and unlike a spawned
-  process nothing scrubs `HOME`/credential variables. Treat `ct_try`
-  questions accordingly.
+- **Unattended execution is confined, not text-judged.** `ct_try` and gate
+  scripts run in the OS sandbox where one exists — writes confined to the
+  copy, credential stores (`~/.ssh`, `~/.aws`, …) unreadable, network egress
+  denied (loopback stays; `gateNetwork` lifts it for the gate), and
+  credential-shaped environment variables unset / allowlist-only. With no
+  working sandbox they refuse by name unless `allowUnsandboxed` is set.
+  The attended builder shell keeps its environment (dev commands
+  legitimately use tool credentials) behind its dialogs; the planner's is
+  scrubbed like `ct_try`'s.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
 - **Gate copies are fresh per run** (no warm copy, refused past 2GB): every

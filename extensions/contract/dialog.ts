@@ -66,20 +66,28 @@ export async function askRunCommand(
   command: string,
   who: string,
   reasons?: readonly string[],
+  /**
+   * Typed scope of the risk (riskKindScope): local/global/system installs
+   * and wrapped/unwrapped variants must never share a kind grant — they
+   * previously collided on the reason string alone, so "always" for a
+   * local install auto-approved a global one unwrapped.
+   */
+  kindScope = "",
 ): Promise<DialogOutcome> {
   const soft = reasons && reasons.length > 0 ? reasons.every((r) => isSoftReason(r)) : isSoftReason(reason);
+  const kindKey = `${session}\0kind\0${reason}\0${kindScope}`;
   // Exact decisions outrank kind approvals: a command the human refused
   // outright must never be resurrected by a later "Always this kind" grant
   // for a sibling variant (the kind check used to run first).
   const exactKey = `${session}\0${reason}\0${command}`;
   const decided = remembered.get(exactKey);
   if (decided) return decided;
-  if (soft && remembered.get(`${session}\0${reason}`) === "approved") return "approved";
+  if (soft && remembered.get(kindKey) === "approved") return "approved";
   if (!ctx.hasUI) return "refused";
   const choices = soft ? ["Run it", "Always this kind this session", "Refuse it"] : ["Run it", "Refuse it"];
   const choice = await ctx.ui.select(`${who} ${reason}:\n\n${JSON.stringify(command)}`, choices);
   if (choice === "Always this kind this session") {
-    remembered.set(`${session}\0${reason}`, "approved");
+    remembered.set(kindKey, "approved");
     return "approved";
   }
   const outcome: DialogOutcome = choice === "Run it" ? "approved" : choice === "Refuse it" ? "refused" : "dismissed";

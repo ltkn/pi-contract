@@ -27,6 +27,9 @@ export interface ShellResult {
  */
 export const PYTHON_VENV_DIRS = [".venv", "venv", "env"] as const;
 
+/** Credential-shaped environment variable names: the one predicate for env scrubbing (gate allowlist is stricter; this guards attended/try shells). */
+export const CREDENTIAL_ENV_NAME = /(SECRET|TOKEN|PASSWD|PASSWORD|CREDENTIAL|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|DATABASE_URL|^DSN$)/i;
+
 /** Output cap for one command's captured text; the tail is kept, the middle cut. */
 const OUTPUT_CAP = 200_000;
 
@@ -359,6 +362,23 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
   }
   for (const f of await gitListed(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])) dirty.add(f);
   const dirtyFiles = [...dirty].filter((f) => !f.startsWith(".pi/contract/"));
+  // A dirty submodule cannot be represented in a base: freeze snapshots
+  // gitlinks by commit, so uncommitted submodule content would be lost
+  // from the snapshot yet still surface as contract change (and could
+  // never be committed by gitlink). Fail closed, by name, where the
+  // content can still be committed or stashed inside the submodule.
+  for (const entry of await gitListed(cwd, ["ls-files", "--stage", "-z"])) {
+    const tab = entry.indexOf("\t");
+    if (tab <= 0 || !entry.slice(0, tab).startsWith("160000 ")) continue;
+    const rel = entry.slice(tab + 1);
+    const live = path.join(cwd, rel);
+    if (!fs.existsSync(path.join(live, ".git"))) continue;
+    if (await submoduleContentDirty(live)) {
+      throw new Error(
+        `submodule ${rel} has uncommitted changes — commit or stash inside ${rel} first, then freeze again. Contract snapshots a submodule by its gitlink commit, so dirty content cannot be represented in the base: freezing now would silently turn your submodule work into contract change that no commit can carry.`,
+      );
+    }
+  }
   // A zero-commit repository has no HEAD to base on, but needs a base
   // object all the same (an empty/all-listed snapshot): fall through to
   // the snapshot path instead of returning a null base the gate can
@@ -515,6 +535,58 @@ export function hasProtectedSegment(repoRelPath: string): boolean {
   // Case-insensitive: on a case-insensitive filesystem `.GIT/config` lands in
   // the real `.git`; on a case-sensitive one refusing it costs nothing.
   return repoRelPath.split(path.sep).some((segment) => PROTECTED_SEGMENTS.includes(segment.toLowerCase()));
+}
+
+/**
+ * Directory segments that hold installed dependencies, never contract
+ * source: the gate links (never copies) them, so an edit there proves the
+ * gate against edited library code and then never ships. The one list
+ * behind the file-tool guard (build.ts), the shell judge (risk.ts) and
+ * the sandbox deny roots (sandbox.ts) — three derivations of one fact
+ * drifted into three different answers before.
+ */
+export const INSTALL_SEGMENTS: readonly string[] = ["node_modules", ".venv", "venv", "env", "site-packages"];
+
+export function hasInstallSegment(repoRelPath: string): boolean {
+  return repoRelPath.split(path.sep).some((segment) => INSTALL_SEGMENTS.includes(segment.toLowerCase()));
+}
+
+/**
+ * Poetry's default out-of-project venv for the project at `dirAbs`, if one
+ * stands in its cache (env `POETRY_VIRTUALENVS_PATH`, then the platform
+ * cache roots). The canonical macOS Poetry user has no in-tree venv at
+ * all — detection and copy mirroring share this one derivation so the
+ * interpreter a copy carries is the one detection names. Evidence-only
+ * until mirroring carries it; `linkInstalls` mirrors it in as `.venv`.
+ */
+export function poetryVenvRootFor(dirAbs: string): string | undefined {
+  const project = path.basename(dirAbs).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const roots = [
+    ...(process.env.POETRY_VIRTUALENVS_PATH ? [process.env.POETRY_VIRTUALENVS_PATH] : []),
+    path.join(os.homedir(), ".cache", "pypoetry", "virtualenvs"),
+    path.join(os.homedir(), "Library", "Caches", "pypoetry", "virtualenvs"),
+  ];
+  for (const root of roots) {
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(root).sort();
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (project && !name.toLowerCase().startsWith(`${project}-`)) continue;
+      if (fs.existsSync(path.join(root, name, "bin", "python")) || fs.existsSync(path.join(root, name, "Scripts", "python.exe"))) {
+        return path.join(root, name);
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Whether a submodule worktree carries uncommitted content (its gitlink commit cannot represent it). */
+export async function submoduleContentDirty(dirAbs: string): Promise<boolean> {
+  const r = await git(dirAbs, ["status", "--porcelain"], { allowFail: true });
+  return r.exitCode === 0 && r.stdout.trim().length > 0;
 }
 
 /** Refuse copies past this size: a gate or scratch copy of gigabytes helps nobody. */
@@ -768,10 +840,39 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       /* absent or already linked */
     }
   };
+  // Berry/PnP projects carry no node_modules: the PnP loader files are
+  // gitignored, so the listed copy never has them and every `yarn run`
+  // in it dies. They are generated text, copied by bytes.
+  try {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const f of [".pnp.cjs", ".pnp.loader.mjs"]) {
+      const at = path.join(src, f);
+      if (fs.existsSync(at) && fs.statSync(at).isFile()) fs.copyFileSync(at, path.join(dest, f));
+    }
+  } catch {
+    /* unreadable loader: yarn in the copy fails named by its own error */
+  }
   const seen = new Set<string>();
   const rootReal = realPathOrSelf(src);
   const walk = (dir: string, depth: number): void => {
     if (depth > 4 || !claimWalkDir(seen, dir, rootReal)) return;
+    // A Poetry project whose venv lives in the user cache (the canonical
+    // macOS Poetry layout — no in-tree venv at all): mirror that venv in
+    // as this project's `.venv`, the exact name detection selects. The
+    // per-entry venv mirroring keeps prefix resolution in the copy.
+    try {
+      const pyproject = path.join(dir, "pyproject.toml");
+      if (
+        fs.existsSync(pyproject) &&
+        /\[tool\.poetry[\].]/.test(fs.readFileSync(pyproject, "utf8")) &&
+        !(PYTHON_VENV_DIRS as readonly string[]).some((d) => isVenvDir(path.join(dir, d)))
+      ) {
+        const poetryRoot = poetryVenvRootFor(dir);
+        if (poetryRoot) mirrorVenv(poetryRoot, path.join(dest, path.relative(src, dir), ".venv"));
+      }
+    } catch {
+      /* absent or raced: detection falls back as it did before */
+    }
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -796,6 +897,27 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
       if ((PYTHON_VENV_DIRS as readonly string[]).includes(entry.name) && isVenvDir(from)) {
         const logical = path.relative(src, from);
         mirrorVenv(from, path.join(dest, canonicalRel(rootReal, logical, from)));
+        continue;
+      }
+      // Yarn Berry's zero-install cache is gitignored and never listed:
+      // mirror `.yarn` per entry (cache zips symlinked, the rest as
+      // links), so `yarn run` in a copy resolves the same packages the
+      // real tree does instead of dying on an empty cache.
+      if (entry.name === ".yarn") {
+        const yarnTo = path.join(dest, path.relative(src, from));
+        try {
+          fs.mkdirSync(yarnTo, { recursive: true });
+          for (const n of fs.readdirSync(from)) {
+            const ef = path.join(from, n);
+            const et = path.join(yarnTo, n);
+            if (n === "cache" && fs.statSync(ef).isDirectory()) {
+              fs.mkdirSync(et, { recursive: true });
+              for (const f of fs.readdirSync(ef)) mirrorEntry(path.join(ef, f), path.join(et, f));
+            } else mirrorEntry(ef, et);
+          }
+        } catch {
+          /* raced */
+        }
         continue;
       }
       if (entry.name === "node_modules") {

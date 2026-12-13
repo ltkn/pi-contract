@@ -15,8 +15,8 @@ import path from "node:path";
 import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
 import { DEFAULT_BASH_TIMEOUT_SEC, defaultBashTimeout } from "./dialog.ts";
 import { trierSystem, tryBrief } from "./prompts.ts";
-import { commandRisk, isCredentialWord } from "./risk.ts";
-import { sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
+import { commandRisk, globNamesCredential, namesCredentialFile } from "./risk.ts";
+import { cacheEnvFor, sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
 
 export interface TryResult {
   answer: string;
@@ -464,7 +464,15 @@ export function tryGuardFactory(
             : "";
         if (sandboxed && !selfSandboxing) {
           const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
-          input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, { caches: false, unprotectTemp: true });
+          input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, {
+            caches: false,
+            unprotectTemp: true,
+            denyInstalls: true,
+            denyCredentialReads: true,
+            denyNetwork: true,
+            scrubEnv: true,
+            ...(options.tmpRoot ? { tempRoot: options.tmpRoot } : {}),
+          });
         } else if (prefix) {
           input.command = `${prefix}${command}`;
         }
@@ -472,7 +480,7 @@ export function tryGuardFactory(
       }
       if (tool === "write" || tool === "edit") {
         const target = String(input.path ?? "");
-        if (isCredentialWord(target)) {
+        if (namesCredentialFile(home, target)) {
           return { block: true, reason: `Refused in ct_try: ${target} names a credential file. Answer without it.` };
         }
         if (!insideAllowed(landingPath(home, target))) {
@@ -482,7 +490,7 @@ export function tryGuardFactory(
       }
       if (tool === "read" || tool === "grep" || tool === "find" || tool === "ls") {
         const target = String(input.path ?? ".");
-        if (isCredentialWord(target)) {
+        if (namesCredentialFile(home, target) || (tool === "grep" && globNamesCredential(input.glob))) {
           return { block: true, reason: `Refused in ct_try: ${target} names a credential file. Answer without it — say the configuration lives there, not its values.` };
         }
         if (!insideAllowed(landingPath(home, target))) {
@@ -505,6 +513,8 @@ export interface RunTryOptions {
   registrations?: readonly ProviderRegistration[];
   siblings?: { rel: string; root: string }[];
   maxCopyBytes?: number;
+  /** Run without a proven OS sandbox (text-judged only). Default off: refused by name. */
+  allowUnsandboxed?: boolean;
   onActivity?: (text: string) => void;
   /** Injectable SDK for tests; production always loads Pi's own. */
   sdk?: TrySdk;
@@ -517,30 +527,8 @@ export interface RunTryOptions {
  * MAVEN_OPTS' local-repo property (its settings.xml mirrors still apply),
  * NuGet/Bundler/Gem via their package-dir env vars.
  */
-export function tryCacheEnv(cacheRoot: string): Record<string, string> {
-  return {
-    CARGO_HOME: path.join(cacheRoot, "cargo"),
-    GOPATH: path.join(cacheRoot, "go"),
-    GOCACHE: path.join(cacheRoot, "go-build"),
-    GRADLE_USER_HOME: path.join(cacheRoot, "gradle"),
-    MAVEN_USER_HOME: path.join(cacheRoot, "maven"),
-    MAVEN_OPTS: `-Dmaven.repo.local=${path.join(cacheRoot, "maven", "repository")}`,
-    NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
-    // pnpm's store follows XDG_DATA_HOME on every platform (verified
-    // against `pnpm store path` on macOS, whose native default —
-    // ~/Library/pnpm/store — the sandbox never grants a trier).
-    XDG_DATA_HOME: path.join(cacheRoot, "xdg-data"),
-    YARN_CACHE_FOLDER: path.join(cacheRoot, "yarn-cache"),
-    BUN_INSTALL_CACHE_DIR: path.join(cacheRoot, "bun-cache"),
-    PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
-    UV_CACHE_DIR: path.join(cacheRoot, "uv"),
-    PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
-    XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
-    NUGET_PACKAGES: path.join(cacheRoot, "nuget"),
-    GEM_HOME: path.join(cacheRoot, "gem"),
-    BUNDLE_PATH: path.join(cacheRoot, "bundler"),
-  };
-}
+/** The private-cache env list (one construction in sandbox.ts, shared with the attended shells). */
+export const tryCacheEnv = cacheEnvFor;
 
 // At most two scratch copies at once: parallel ct_try calls are invited by
 // the tool description, and each copy is synchronous work up to gigabytes.
@@ -615,6 +603,15 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     cost: 0,
   };
+  // Fail closed without a proven sandbox: lexical judging cannot see code
+  // in files the trier writes, so unsandboxed ct_try was host execution by
+  // an unattended sub-agent. Explicit config is the named escape hatch.
+  if (!options.allowUnsandboxed && workingSandbox() === undefined) {
+    result.answer =
+      "ct_try refused: no working OS sandbox on this machine (the sandbox-exec/bwrap probe failed), so a scratch experiment cannot be confined — code in files would run on the host. Install bwrap (Linux) or set allowUnsandboxed: true in .pi/contract/config.json to accept text-judged execution.";
+    result.ms = Date.now() - started;
+    return result;
+  }
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
   // Mirror the real layout (project and siblings keep their basenames
   // under one parent) so relative cross-repo references — `../core` path

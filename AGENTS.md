@@ -69,7 +69,10 @@ programmatic gate decide "done" (`ct_done`).
   death signal: cargo's failure trailer is one);
   proofs cached per file
   by hash of base + build/test commands + test and harness contents in
-  `gate.json`). One gate at a
+  `gate.json`; judged-bytes hashes are taken immediately before each repo's
+  copy). One aggregate gate deadline (`gateDeadlineSec`) bounds the whole
+  run across per-command timeouts, and without a proven OS sandbox the gate
+  refuses by name unless `allowUnsandboxed`. One gate at a
   time (`gate.lock` claim). Every verdict carries `treeHash`, the hash of
   the changed files it judged — mode and link target included
   (`computeTreeHash` re-derives it; commit compares).
@@ -98,6 +101,9 @@ programmatic gate decide "done" (`ct_done`).
   recorded with `pi.appendUsage` for both).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
+- `report.ts` — structured runner reports (JUnit XML + TAP parsers): executed
+  identities/counts from the runner verbatim; gate execution evidence reads
+  JUnit testcases first when present.
 - `risk.ts` — the one command-risk rule, a shell lexer (quote removal and
   concatenation, `${IFS}`, wrapper peeling with elevation recorded, fd
   redirects, heredoc bodies as data unless fed to a shell, substitutions
@@ -140,7 +146,14 @@ programmatic gate decide "done" (`ct_done`).
   prefix resolution stays in the copy.
 - `state.ts` — `.pi/contract/` state (incl. the planning owner); change
   names validated before paths; Done-when caps are refused at freeze
-  (`doneWhenOverflow`), never silently truncated.
+  (`doneWhenOverflow`), never silently truncated. Persisted JSON is
+  schema-validated on read (unknown phase/malformed verdict reads as
+  absent), and every write plus the CAS sections (builder claim,
+  conditional close, freeze block) runs under one cross-process
+  O_EXCL state lock (`withStateLockSync`). Sandbox containment now also
+  denies credential-store reads and (gate/ct_try) network egress with
+  loopback kept, scrubs/allow-lists gate environments, and the sandbox
+  probe is empirical (write-deny verified, fail-closed otherwise).
 - `prompts.ts` — every prompt Contract sends.
 
 Tests: `npm run check` (strict typecheck + `node --test`). `test/fake-sdk.mjs`

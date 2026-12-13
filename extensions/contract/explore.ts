@@ -9,7 +9,7 @@
 import path from "node:path";
 import { landingPath, realPathOrSelf } from "./git.ts";
 import { EXPLORER_SYSTEM, exploreBrief } from "./prompts.ts";
-import { isCredentialWord } from "./risk.ts";
+import { globNamesCredential, namesCredentialFile } from "./risk.ts";
 import { runFreshSession, type ProviderRegistration, type TrySdk } from "./try.ts";
 
 export interface ExploreResult {
@@ -45,7 +45,8 @@ export function exploreGuardFactory(roots: readonly string[], maxSteps?: number)
       if (!target) return undefined;
       // The same credential rule the shell path enforces: a real-tree read
       // must not quote secret values into the asking session's transcript.
-      if (isCredentialWord(target)) {
+      // Judged on the resolved landing path too (symlink aliases).
+      if (namesCredentialFile(home, target) || (String(e.toolName ?? "") === "grep" && globNamesCredential((e.input as Record<string, unknown> | undefined)?.glob))) {
         return { block: true, reason: `Refused in ct_explore: ${target} names a credential file. Answer without it — say the configuration lives there, not its values.` };
       }
       const absolute = landingPath(home, target);

@@ -30,14 +30,18 @@ import {
   listedFiles,
   materialiseSubmodulesAt,
   readAt,
+  realPathOrSelf,
   repoProblem,
   runShell,
   type ShellResult,
   worktreeBytes,
 } from "./git.ts";
-import { sandboxCommand, shellQuote } from "./sandbox.ts";
-import { detectStacks, type DetectedStack, type StackCommands } from "./stack.ts";
-import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot } from "./state.ts";
+import { privateTempRoot, sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
+import { parseJUnitReport } from "./report.ts";
+export { parseJUnitReport };
+export { parseTapReport } from "./report.ts";
+import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
+import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -73,7 +77,22 @@ export function gatePath(cwd: string, name: string): string {
 export function readGate(cwd: string, name: string): GateResult | undefined {
   try {
     const parsed = JSON.parse(fs.readFileSync(gatePath(cwd, name), "utf8")) as GateResult;
-    return parsed && typeof parsed.ok === "boolean" ? parsed : undefined;
+    // Schema-validated, not cast: a malformed verdict is no verdict
+    // (commit then requires its commit-anyway dialog instead of trusting
+    // a forged or corrupt PASS).
+    if (!parsed || typeof parsed !== "object" || typeof parsed.ok !== "boolean" || typeof parsed.at !== "number") return undefined;
+    if (!Array.isArray(parsed.checks) || !Array.isArray(parsed.failures) || !Array.isArray(parsed.changedFiles)) return undefined;
+    if (parsed.treeHash !== undefined && typeof parsed.treeHash !== "string") return undefined;
+    if (parsed.failBeforeProofKeys !== undefined) {
+      if (!parsed.failBeforeProofKeys || typeof parsed.failBeforeProofKeys !== "object" || Array.isArray(parsed.failBeforeProofKeys)) return undefined;
+      if (!Object.values(parsed.failBeforeProofKeys).every((v) => typeof v === "string")) return undefined;
+    }
+    return {
+      ...parsed,
+      hygiene: Array.isArray(parsed.hygiene) ? parsed.hygiene : [],
+      weakening: Array.isArray(parsed.weakening) ? parsed.weakening : [],
+      failBefore: Array.isArray(parsed.failBefore) ? parsed.failBefore : [],
+    };
   } catch {
     return undefined;
   }
@@ -109,10 +128,12 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
 }
 
 export function writeGate(cwd: string, name: string, gate: GateResult): void {
-  fs.mkdirSync(path.dirname(gatePath(cwd, name)), { recursive: true });
-  const tmp = `${gatePath(cwd, name)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(gate, null, 2)}\n`);
-  fs.renameSync(tmp, gatePath(cwd, name));
+  withStateLockSync(cwd, () => {
+    fs.mkdirSync(path.dirname(gatePath(cwd, name)), { recursive: true });
+    const tmp = `${gatePath(cwd, name)}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(gate, null, 2)}\n`);
+    fs.renameSync(tmp, gatePath(cwd, name));
+  });
 }
 
 /** Forget a change's last verdict (a re-freeze starts with none, never a stale PASS). */
@@ -1204,6 +1225,283 @@ export function declaredSetParams(text: string): Set<string> {
 }
 
 /**
+ * Execution evidence from runner output — the participation half of the
+ * verdict the static case count cannot supply. A test command that exits
+ * 0 having executed nothing (`"test": "true"`, `--passWithNoTests`,
+ * `Ran 0 tests`, make's "Nothing to be done") once counted as "tests ran"
+ * and PASSed on deliberately broken code. Zero-exec outputs veto; known
+ * runner summaries yield an executed count; anything else with output
+ * counts as ran (a custom runner's output is its evidence).
+ */
+export function zeroExecOutput(output: string): boolean {
+  if (/\bRan 0 tests\b/.test(output)) return true;
+  if (/NO TESTS RAN/.test(output)) return true;
+  if (/Nothing to be done/.test(output)) return true;
+  if (/No test files? found/i.test(output)) return true;
+  if (/\bno tests? (?:ran|executed|were executed|found)\b/i.test(output)) return true;
+  if (/\[no test files\]/.test(output) && !/^ok\s/m.test(output)) return true;
+  // Mocha: "0 passing" (its zero case) — with tests failing, "0 passing,
+  // 2 failing" still executed, so only the no-failing shape is zero-exec.
+  if (/^\s*0 passing\b/.test(output) && !/\b\d+ failing\b/.test(output)) return true;
+  // AVA's zero case prints no "tests passed" line at all, but a literal
+  // "0 tests passed" (custom reporters) executed nothing.
+  if (/^0 tests? passed\b/m.test(output)) return true;
+  return false;
+}
+
+/** Executed-test count parsed from a known runner's summary, or undefined when the output carries no recognisable count. */
+export function executedTestCount(output: string): number | undefined {
+  let m: RegExpExecArray | null;
+  // Structured reports first: a JUnit XML document's testcase elements are
+  // the executed set verbatim, whatever its human-readable text contains.
+  const junit = parseJUnitReport(output);
+  if (junit) return junit.executed;
+  if ((m = /Ran (\d+) tests?/.exec(output))) return Number(m[1]);
+  if ((m = /# tests (\d+)/.exec(output))) return Number(m[1]);
+  if ((m = /ℹ tests (\d+)/.exec(output))) return Number(m[1]);
+  // Mocha: "N passing" plus an optional "N failing" line.
+  if ((m = /(\d+) passing\b/.exec(output))) return Number(m[1]) + Number(/(\d+) failing\b/.exec(output)?.[1] ?? 0);
+  // AVA: "N tests passed" / "N tests failed" (also "N test passed").
+  const avaPassed = /(\d+) tests? passed\b/.exec(output)?.[1];
+  const avaFailed = /(\d+) tests? failed\b/.exec(output)?.[1];
+  if (avaPassed !== undefined || avaFailed !== undefined) return Number(avaPassed ?? 0) + Number(avaFailed ?? 0);
+  // Jest/Vitest summary lines: "Tests: 3 passed, 1 total" / "Tests  3 passed | 1 skipped (4)".
+  const summaryLine = /(?:^|\n)\s*Tests?:?\s+([^\n]*(?:passed|failed)[^\n]*)/.exec(output);
+  if (summaryLine) {
+    const passed = Number(/(\d+) passed/.exec(summaryLine[1])?.[1] ?? 0);
+    const failed = Number(/(\d+) failed/.exec(summaryLine[1])?.[1] ?? 0);
+    return passed + failed;
+  }
+  // pytest's closing line carries per-outcome counts.
+  let pytest = 0;
+  let pytestSeen = false;
+  for (const mm of output.matchAll(/(\d+) (passed|failed|errors?|xfailed)\b/g)) {
+    pytest += Number(mm[1]);
+    pytestSeen = true;
+  }
+  if (pytestSeen) return pytest;
+  // Cargo prints one "test result:" line per crate; executed sums them.
+  let cargo = 0;
+  let cargoSeen = false;
+  for (const mm of output.matchAll(/test result:.*?= (\d+) passed; (\d+) failed/g)) {
+    cargo += Number(mm[1]) + Number(mm[2]);
+    cargoSeen = true;
+  }
+  if (cargoSeen) return cargo;
+  // Swift prints per-suite counts and a final total: the last is the run's.
+  const swift = [...output.matchAll(/Executed (\d+) tests/g)];
+  if (swift.length > 0) return Number(swift[swift.length - 1][1]);
+  // VSTest summary: "Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3".
+  if ((m = /Failed:\s+(\d+),\s+Passed:\s+(\d+)/.exec(output))) return Number(m[1]) + Number(m[2]);
+  // `go test -v` names every test it runs.
+  const goRuns = output.match(/^=== RUN\s+/gm);
+  if (goRuns) return goRuns.length;
+  return undefined;
+}
+
+export function testsRanEvidence(output: string): boolean {
+  if (zeroExecOutput(output)) return false;
+  const count = executedTestCount(output);
+  if (count !== undefined) return count > 0;
+  // Unrecognised runner: its own output is the evidence — but npm's
+  // banner (the `> pkg test` / `> true` echo lines and notices) is not
+  // output, it is npm announcing a silent script. Strip it before
+  // judging emptiness, or `"test": "true"` reads as a suite that ran.
+  const own = output
+    .split("\n")
+    .filter((line) => line.trim() !== "" && !/^npm (?:notice|warn|error)/.test(line) && !/^> /.test(line))
+    .join("\n");
+  return own.trim().length > 0;
+}
+
+/**
+ * A test file's normalised assertion corpus: every assertion call
+ * (balanced-paren slice, whitespace collapsed, quotes unified) plus
+ * Python bare `assert` statements, sorted. A formatter's rewrapping or
+ * quote flip leaves the corpus identical (exempt, as a refactor must
+ * be); rewriting `assert.equal(x, 3)` to `assert.ok(x > 0)` changes it —
+ * same case/assert counts, so the weakening ledger saw no delta and the
+ * file owed no fail-before proof. Corpus-changed files owe proof now.
+ */
+export function assertionCorpus(text: string): string[] {
+  const unified = stripComments(text).replace(/'([^'\n]*)'/g, '"$1"');
+  // Whitespace-presence-insensitive outside string literals: a
+  // formatter inserting the space after a comma (`add(1,2)` →
+  // `add(1, 2)`) must not read as an assertion change, while spacing
+  // inside a string literal is content and stays.
+  const squash = (s: string): string => {
+    let out = "";
+    let quote: string | undefined;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        out += ch;
+        if (ch === "\\") out += s[++i] ?? "";
+        else if (ch === quote) quote = undefined;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+      else if (/\s/.test(ch)) continue;
+      out += ch;
+    }
+    return out;
+  };
+  // Simple literal bindings (`const expected = 2`) substituted into
+  // assertion slices (outside string literals): tampering the expected
+  // constant to match buggy output then changes the corpus — the classic
+  // weaken-in-place the call text alone cannot see — while renaming the
+  // constant (same literal) leaves the corpus identical.
+  const literals = new Map<string, string>();
+  for (const lm of unified.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(-?(?:0x[\da-fA-F]+|\d+(?:\.\d+)?)|"(?:[^"\\]|\\.)*"|true|false)\s*(?:;|\n)/gm)) {
+    literals.set(lm[1], lm[2]);
+  }
+  const substituteLiterals = (slice: string): string => {
+    if (literals.size === 0) return slice;
+    let outText = "";
+    let quote: string | undefined;
+    for (let i = 0; i < slice.length; i++) {
+      const ch = slice[i];
+      if (quote) {
+        outText += ch;
+        if (ch === "\\") outText += slice[++i] ?? "";
+        else if (ch === quote) quote = undefined;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        quote = ch;
+        outText += ch;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < slice.length && /[\w$]/.test(slice[j])) j++;
+        const word = slice.slice(i, j);
+        outText += literals.get(word) ?? word;
+        i = j - 1;
+        continue;
+      }
+      outText += ch;
+    }
+    return outText;
+  };
+  const out: string[] = [];
+  const re = /(?:\bassert(?:\.\w+|\w)*|\bexpect|#expect\b|\bAssert\.\w+|\brequire\.\w+|\bverify)\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(unified))) {
+    const open = unified.indexOf("(", m.index);
+    const end = balancedEnd(unified, open);
+    if (end < 0) continue;
+    out.push(squash(substituteLiterals(unified.slice(m.index, end))));
+  }
+  for (const line of unified.split("\n")) {
+    const mm = /^\s*assert\s+(.+)$/.exec(line);
+    if (mm && !/^\s*assert\s*\(/.test(line)) out.push(`assert${squash(mm[1])}`);
+  }
+  return out.sort();
+}
+
+/** Whether the assertion corpus differs in either direction (multiset): additions, removals, or rewrites at equal counts. */
+export function corpusChanged(curText: string, baseText: string): boolean {
+  const a = assertionCorpus(curText);
+  const b = assertionCorpus(baseText);
+  if (a.length !== b.length) return true;
+  return a.some((c, i) => c !== b[i]);
+}
+
+/** Whether today's corpus adds an assertion expression the base corpus lacks (multiset difference). Pure removals/moves are the ledger's business, not new proof obligations. */
+export function corpusAddsAssertion(curText: string, baseText: string): boolean {
+  const counts = new Map<string, number>();
+  for (const c of assertionCorpus(baseText)) counts.set(c, (counts.get(c) ?? 0) + 1);
+  for (const c of assertionCorpus(curText)) {
+    const n = counts.get(c) ?? 0;
+    if (n === 0) return true;
+    counts.set(c, n - 1);
+  }
+  return false;
+}
+
+/**
+ * Harness classification beyond name patterns: a changed file that
+ * existed at the base, carries a support name (a test/mock/fake/stub
+ * token — `src/testClient.mjs`, `src/mockServer.mjs`), and whose
+ * importers today are only tests (or already-classified harness) is
+ * harness: such stubs defeated both the base overlay (today's harness
+ * is overlaid so the proof runs under it) and the proof cache (a stub
+ * turned canned between gates rode a cached proof earned under the
+ * delegating helper). The support-name requirement is load-bearing:
+ * importers-only-tests alone would classify the module under test
+ * itself, whose only importers are usually its tests. Textual import
+ * scan over the listed tree, resolved the way the importers spell it
+ * (relative specs against the importer, Python dotted modules). Pure
+ * given `readText`.
+ */
+export function classifyHarnessRels(args: {
+  changed: readonly string[];
+  baseFiles: ReadonlySet<string>;
+  listed: readonly string[];
+  readText: (rel: string) => string | undefined;
+}): Set<string> {
+  const harness = new Set(args.changed.filter((rel) => isHarnessLike(rel)));
+  const relOf = (rel: string): string => rel.replace(/\.[^./]+$/, "");
+  const moduleOf = (rel: string): string => relOf(rel).replace(/\//g, ".");
+  const importersOf = new Map<string, Set<string>>();
+  const link = (cand: string, importer: string): void => {
+    if (!importersOf.has(cand)) importersOf.set(cand, new Set());
+    importersOf.get(cand)?.add(importer);
+  };
+  for (const imp of args.listed) {
+    const text = args.readText(imp);
+    if (text === undefined) continue;
+    const targets = new Set<string>();
+    for (const m of text.matchAll(/(?:from\s+|import\s+|require\s*\(|import\s*\(|export\s+(?:\*|\w+\s*,\s*\w+|\w+)\s+from\s+)['"]([^'"]+)['"]/g)) {
+      const spec = m[1];
+      targets.add(
+        spec.startsWith(".") ? path.posix.normalize(path.posix.join(path.posix.dirname(imp), spec)) : spec,
+      );
+    }
+    for (const m of text.matchAll(/^\s*(?:from|import)\s+([\w.]+)/gm)) targets.add(m[1]);
+    for (const cand of args.changed) {
+      if (cand === imp) continue;
+      if (targets.has(cand) || targets.has(relOf(cand)) || targets.has(moduleOf(cand))) link(cand, imp);
+    }
+  }
+  // Importers-only-tests alone would classify the implementation under
+  // test itself: a leaf module's only importers are its tests, and
+  // overlaying today's implementation onto the base destroys the proof.
+  // Classification additionally requires a support *name* — a
+  // test/mock/fake/stub/… token in the basename or a path segment
+  // (`src/testClient.mjs`, `src/mockServer.mjs`) — the shape of the
+  // stubbing helpers this exists to catch, and never a module-under-
+  // test name.
+  const SUPPORT_TOKENS = new Set([
+    "test", "tests", "mock", "mocks", "fake", "fakes", "stub", "stubs", "spy", "dummy", "fixture", "fixtures", "double", "doubles", "helper", "helpers", "support",
+  ]);
+  const supportNamed = (rel: string): boolean => {
+    const tokens = rel
+      .split("/")
+      .flatMap((seg) => seg.replace(/\.[^./]+$/, "").split(/[^A-Za-z]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
+      .map((t) => t.toLowerCase())
+      .filter(Boolean);
+    return tokens.some((t) => SUPPORT_TOKENS.has(t));
+  };
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const cand of args.changed) {
+      if (harness.has(cand) || isTestPath(cand) || !args.baseFiles.has(cand)) continue;
+      if (!supportNamed(cand)) continue;
+      const imps = importersOf.get(cand);
+      if (!imps || imps.size === 0) continue;
+      if ([...imps].every((i) => isTestPath(i) || harness.has(i))) {
+        harness.add(cand);
+        grew = true;
+      }
+    }
+  }
+  return harness;
+}
+
+/**
  * The parsed failures belonging to one test file: named by the output itself
  * (path or basename), by a test name the file declares, or by the class its
  * filename names (JUnit). When the output *does* attribute a failure to a
@@ -1439,23 +1737,38 @@ function restorePathState(target: string, saved: PathState): void {
 function repoEnv(root: string, keySuffix = ""): NodeJS.ProcessEnv {
   if (!fs.existsSync(path.join(root, "Cargo.toml"))) return process.env;
   const key = crypto.createHash("sha256").update(`${fs.realpathSync(root)}\0${keySuffix}`).digest("hex").slice(0, 16);
-  const targetDir = path.join(os.tmpdir(), "contract-cargo-target", key);
+  // Under the sandbox's private temp root: the blanket tmpdir grant is
+  // gone, so a shared target elsewhere in TMPDIR is EPERM to copy code.
+  const targetDir = path.join(privateTempRoot(), "contract-cargo-target", key);
   fs.mkdirSync(targetDir, { recursive: true });
   return { ...process.env, CARGO_TARGET_DIR: targetDir };
 }
 
-const CREDENTIAL_ENV = /(SECRET|TOKEN|PASSWD|PASSWORD|CREDENTIAL|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)/i;
+/** Environment names gate commands may inherit: toolchain/locale plumbing only. Everything else (DATABASE_URL included) stays out unless config gateEnv names it — a denylist of credential spellings lets the next secret-shaped name straight through. */
+const GATE_ENV_ALLOW = new Set([
+  "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LANGUAGE", "TERM", "SHELL", "USER", "LOGNAME",
+  "NODE_ENV", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC_WRAPPER",
+  "GOPATH", "GOROOT", "GOCACHE", "GOPROXY", "GOSUMDB", "GOFLAGS", "GOPRIVATE", "GONOSUMDB", "GONOSUMCHECK", "GONOPROXY",
+  "JAVA_HOME", "JDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DOTNET_ROOT",
+  "GRADLE_USER_HOME", "MAVEN_OPTS", "MAVEN_USER_HOME", "PNPM_HOME",
+  "PIP_CACHE_DIR", "UV_CACHE_DIR", "PRE_COMMIT_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+  "GEM_HOME", "BUNDLE_PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH",
+  "AWS_REGION", "AWS_DEFAULT_REGION", "DISPLAY",
+]);
+const GATE_ENV_PREFIXES = ["LC_", "NPM_CONFIG_", "CARGO_", "RUST_", "DOTNET_", "NUGET_", "MAVEN_"];
 
 /**
- * The environment gate commands run with: the host's, minus credential-shaped
- * variables. Gate commands are project (and builder-edited) scripts running
- * unattended; a suite that needs a credential should carry a fixture, not
- * inherit the human's. Everything else passes through untouched.
+ * The environment gate commands run with: an allowlist (above) plus any
+ * names config `gateEnv` passes through. Gate commands are project (and
+ * builder-edited) scripts running unattended; a suite that needs a
+ * credential should carry a fixture, not inherit the human's.
  */
-export function gateCommandEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env = { ...base };
-  for (const key of Object.keys(env)) {
-    if (CREDENTIAL_ENV.test(key)) delete env[key];
+export function gateCommandEnv(base: NodeJS.ProcessEnv = process.env, extraAllow: readonly string[] = []): NodeJS.ProcessEnv {
+  const extra = new Set(extraAllow);
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(base)) {
+    if (GATE_ENV_ALLOW.has(key) || extra.has(key) || GATE_ENV_PREFIXES.some((p) => key.startsWith(p))) env[key] = base[key];
   }
   // One-shot runners: gate commands are unattended and must terminate.
   // CI=true is the switch Vitest/Jest et al. honour to run once instead of
@@ -1778,12 +2091,41 @@ async function runGateInner(
   if (!options.ephemeral && contractText === undefined) {
     failures.push("contract file is missing or unreadable; there is no spec to prove this build against");
   }
+  // Fail closed without a proven OS sandbox: gate scripts are unattended
+  // project text, and text-judging cannot see code in files. The escape
+  // hatch is explicit config, so the degradation is the human's named choice.
+  if (!config.allowUnsandboxed && workingSandbox() === undefined) {
+    failures.push(
+      "no working OS sandbox on this machine (the sandbox-exec/bwrap probe failed), so gate/build/test scripts cannot run confined — refusing to execute them unconfined. Install bwrap (Linux) or set allowUnsandboxed: true in .pi/contract/config.json to accept text-judged execution",
+    );
+    return {
+      at: Date.now(),
+      ok: false,
+      checks: [{ check: "build", repo: ".", status: "skipped", detail: "no OS sandbox" }],
+      failures,
+      changedFiles: [],
+      hygiene,
+      weakening,
+      failBefore,
+      failBeforeProofKeys: proofKeys,
+      treeHash: hashTreeParts([]),
+    };
+  }
   let totalTestCases = 0;
   // Execution evidence: at least one repo's test command actually ran —
   // pass OR fail (a failed suite ran; reporting it as never-executed
   // double-reports one cause and misdirects the builder to detection).
   // Static case counts alone prove nothing about the tree judged.
   let anyTestsRan = false;
+  // Parsed execution evidence, summed over every stack/repo whose runner
+  // summary carries a count: behaviours must be at least covered by
+  // tests that demonstrably executed, not merely by files that exist.
+  let executedKnown = false;
+  let totalExecuted = 0;
+  // The judged-bytes record for the end-of-gate re-hash (P1-9): hashing
+  // the real tree before the copy and never rechecking let a save landing
+  // mid-gate leave a PASS bound to bytes it never judged.
+  const treeCheck: { root: string; rel: string; shown: string; hash: string }[] = [];
   // Tests were skipped for a cause the verdict already names (the build
   // failed, the copy was refused): the never-executed line must not
   // also blame detection/config for those.
@@ -1793,6 +2135,31 @@ async function runGateInner(
   // coverage floor must not report its own skipped counting as missing
   // tests.
   let countingComplete = true;
+
+  // Aggregate deadline: per-command timeouts alone let fail-before burn
+  // one full timeout per proved file (a test deadlocking on the base code
+  // is the canonical fail-before shape). The whole gate gets one budget;
+  // every budgeted run takes min(per-command, remaining), and past the
+  // deadline runs are refused synthetically (timed out, named once).
+  const deadlineAt = config.gateDeadlineSec > 0 ? Date.now() + config.gateDeadlineSec * 1000 : undefined;
+  let deadlineNoted = false;
+  const effectiveTimeout = (perCommand?: number): number | undefined => {
+    if (!deadlineAt) return perCommand;
+    const remain = Math.ceil((deadlineAt - Date.now()) / 1000);
+    if (remain <= 0) {
+      if (!deadlineNoted) {
+        deadlineNoted = true;
+        failures.push(`gate deadline exceeded (${config.gateDeadlineSec}s for the whole gate) — raise gateDeadlineSec in .pi/contract/config.json if this project legitimately needs longer`);
+      }
+      return 0;
+    }
+    return perCommand ? Math.min(perCommand, remain) : remain;
+  };
+  const runBudgeted = (command: string, cwd: string, opts: Parameters<typeof runShell>[2] = {}): Promise<Awaited<ReturnType<typeof runShell>>> => {
+    const t = effectiveTimeout(opts.timeoutSec);
+    if (t === 0) return Promise.resolve({ exitCode: 130, output: "gate deadline exceeded", timedOut: true });
+    return runShell(command, cwd, { ...opts, timeoutSec: t });
+  };
 
   // Measure every copy before anything runs: a refused copy settles here, so
   // format never mutates a tree whose copy is refused (and the listing below
@@ -1867,11 +2234,23 @@ async function runGateInner(
         if (seenFormat.has(cmd)) continue;
         seenFormat.add(cmd);
         progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
-        const r = await runShell(sandboxCommand(cmd, repo.root, [repo.root]), repo.root, {
-          timeoutSec,
-          signal,
-          env: gateCommandEnv(),
-        });
+        // A formatter is builder-authored text running in the real tree:
+        // its temp grant is a private per-run dir, never the shared
+        // scratch beside other runs' copies.
+        const fmtTmp = fs.mkdtempSync(path.join(os.tmpdir(), "contract-fmt-"));
+        let r: Awaited<ReturnType<typeof runShell>>;
+        try {
+          r = await runBudgeted(
+            sandboxCommand(cmd, repo.root, [repo.root], undefined, { tempRoot: fmtTmp, denyCredentialReads: true, denyNetwork: !config.gateNetwork }),
+            repo.root,
+            {
+            timeoutSec,
+            signal,
+            env: gateCommandEnv(process.env, config.gateEnv),
+          });
+        } finally {
+          fs.rmSync(fmtTmp, { recursive: true, force: true });
+        }
         const ok = r.exitCode === 0;
         const detail = tail(r.output) + timedOutNote(r.timedOut);
         // An aborted command is not a failed format: record the abort,
@@ -1904,6 +2283,73 @@ async function runGateInner(
     }
   }
 
+  // Sibling mirrors: every repo is copied under one temp parent (the
+  // ct_try layout) so `../sib` path deps and relative cross-repo imports
+  // resolve inside the gate exactly as they do at home — a lone mkdtemp
+  // per repo made them fail (or, when temp depth coincided, silently
+  // resolve to the real sibling and judge the wrong tree). Declared
+  // repos and config.workspace siblings mirror; the remap spans all
+  // roots so absolute install links repoint at the mirrors. Mirrors are
+  // read-only to the judged commands (only the primary copy root is a
+  // writable root below).
+  const gateParent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
+  const mirrorDestByRoot = new Map<string, string>();
+  const usedMirrorNames = new Set<string>();
+  const mirrorDestFor = (root: string): string => {
+    const real = realPathOrSelf(root);
+    const hit = mirrorDestByRoot.get(real);
+    if (hit) return hit;
+    const base = path.basename(real) || "proj";
+    let name = base;
+    for (let n = 2; usedMirrorNames.has(name); n++) name = `${base}-${n}`;
+    usedMirrorNames.add(name);
+    const dest = path.join(gateParent, name);
+    mirrorDestByRoot.set(real, dest);
+    return dest;
+  };
+  const mirrorSpecs: { root: string; rel: string }[] = [];
+  const declaredRealRoots = new Set(repos.map((r) => realPathOrSelf(r.root)));
+  for (const repo of repos) if (!badRepos.has(repo.rel)) mirrorSpecs.push({ root: repo.root, rel: repo.rel });
+  for (const rel of config.workspace ?? []) {
+    const root = path.resolve(cwd, rel);
+    if (!declaredRealRoots.has(realPathOrSelf(root))) mirrorSpecs.push({ root, rel });
+  }
+  const gateRemap = new Map<string, string>();
+  for (const m of mirrorSpecs) gateRemap.set(realPathOrSelf(m.root), mirrorDestFor(m.root));
+  // Judged-bytes hashes taken immediately before each declared repo's copy
+  // (the copy→hash window spanning every other repo's mirror let a save
+  // landing mid-copy be hashed as judged while the suite ran older bytes).
+  const preCopyHashes = new Map<string, string>();
+  for (const m of mirrorSpecs) {
+    if (signal?.aborted) break;
+    try {
+      let files: string[];
+      let bytes: number;
+      const measured = declaredRealRoots.has(realPathOrSelf(m.root)) ? listedByRepo.get(m.rel) : undefined;
+      if (measured) {
+        files = measured.listed;
+        bytes = measured.bytes;
+      } else {
+        if (await repoProblem(m.root)) continue;
+        files = await listedFiles(m.root);
+        bytes = await worktreeBytes(m.root, files, copyCap);
+      }
+      if (bytes > copyCap) continue;
+      const dest = mirrorDestFor(m.root);
+      if (measured) {
+        for (const rel of await changedFiles(m.root, validSha(baseFor(m.rel)))) {
+          preCopyHashes.set(`${m.root}\0${rel}`, await hashFileContent(path.join(m.root, rel)));
+        }
+      }
+      await copyWorktree(m.root, dest, files, 0, { signal, remap: gateRemap });
+      await initSnapshotRepo(dest, signal);
+    } catch (err) {
+      if ((err as { name?: string }).name === "AbortError") break;
+      /* mirror failed: a primary repo falls back to its own copy below;
+         sibling imports then fail named by the runner, never silently */
+    }
+  }
+  try {
   for (const repo of repos) {
     if (signal?.aborted) break;
     if (badRepos.has(repo.rel)) {
@@ -1921,11 +2367,20 @@ async function runGateInner(
       failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
     }
     const changed = await changedFiles(repo.root, baseSha);
-    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...reportedFor(repo.rel)]);
-    const env = gateCommandEnv(repoEnv(repo.root));
+    const detected = detectStacksEx(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...reportedFor(repo.rel)]);
+    const stacks = detected.stacks;
+    // A bounded discovery walk that hit its cap may have missed the very
+    // subpackage this change touches: its tests then never run while its
+    // files still count — name it as a failure instead of passing silently.
+    if (detected.truncated) {
+      failures.push(`${label(repo.rel)}stack discovery hit its bounded-walk limit, so a subpackage may be undiscovered and its tests never ran — narrow the repository (ignore bulk/generated directories) or split the change, then rerun the gate`);
+    }
+    const env = gateCommandEnv(repoEnv(repo.root), config.gateEnv);
     for (const file of changed) changedShown.push(shownRepoPath(repo.rel, file));
     for (const rel of changed) {
-      treeParts.push(`${shownRepoPath(repo.rel, rel)}\0${await hashFileContent(path.join(repo.root, rel))}`);
+      const hash = preCopyHashes.get(`${repo.root}\0${rel}`) ?? (await hashFileContent(path.join(repo.root, rel)));
+      treeParts.push(`${shownRepoPath(repo.rel, rel)}\0${hash}`);
+      treeCheck.push({ root: repo.root, rel, shown: shownRepoPath(repo.rel, rel), hash });
     }
 
     const contents: { rel: string; content: string }[] = [];
@@ -2037,20 +2492,26 @@ async function runGateInner(
     }
 
     progress?.(`gate: copying ${repo.rel === "." ? "the project" : repo.rel} and running checks…`);
-    const copyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
+    // The upfront mirror is this repo's copy when it landed; only a
+    // mirror that never copied falls back to a lone per-repo copy.
+    const mirroredRoot = gateRemap.get(realPathOrSelf(repo.root));
+    const copyRoot = mirroredRoot ?? fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
+    const ownCopy = mirroredRoot === undefined;
     try {
-      try {
-        await copyWorktree(repo.root, copyRoot, listed, 0, { signal, remap: new Map([[repo.root, copyRoot]]) });
-      } catch (err) {
-        if ((err as { name?: string }).name !== "AbortError") throw err;
-        failures.push(`${label(repo.rel)}gate aborted during copy`);
-        checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "aborted" });
-        checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "aborted" });
-        checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "aborted" });
-        checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail: "aborted" });
-        continue;
+      if (ownCopy) {
+        try {
+          await copyWorktree(repo.root, copyRoot, listed, 0, { signal, remap: gateRemap });
+        } catch (err) {
+          if ((err as { name?: string }).name !== "AbortError") throw err;
+          failures.push(`${label(repo.rel)}gate aborted during copy`);
+          checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "aborted" });
+          checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "aborted" });
+          checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail: "aborted" });
+          checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail: "aborted" });
+          continue;
+        }
+        await initSnapshotRepo(copyRoot, signal);
       }
-      await initSnapshotRepo(copyRoot, signal);
       // Facts, derived once: ok (skip logic), ran (evidenced or not),
       // timedOut (narrated, with the knob). Conflating them made a
       // ran-and-failed suite also claim it never executed.
@@ -2058,10 +2519,14 @@ async function runGateInner(
         const stackBit = stacks.length > 1 ? { stack: stackLabel } : {};
         if (!command) {
           checks.push({ check, repo: repo.rel, ...stackBit, status: "not configured" });
-          return { ok: true, ran: false, timedOut: false, aborted: false };
+          return { ok: true, ran: false, timedOut: false, aborted: false, executed: undefined as number | undefined };
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
-        const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
+        const r = await runBudgeted(
+          sandboxCommand(command, copyRoot, [copyRoot], undefined, { denyInstalls: true, denyCredentialReads: true, denyNetwork: !config.gateNetwork }),
+          copyRoot,
+          { timeoutSec, signal, env },
+        );
         const ok = r.exitCode === 0;
         const detail = tail(r.output) + timedOutNote(r.timedOut);
         checks.push({
@@ -2074,7 +2539,12 @@ async function runGateInner(
           ...(r.aborted ? { detail: "aborted" } : {}),
         });
         if (!ok && !r.aborted) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
-        return { ok, ran: true, timedOut: r.timedOut ?? false, aborted: r.aborted ?? false };
+        // "Ran" is execution evidence, not exit status: a zero-exec
+        // summary (or silent `true`) ran nothing whatever its exit code.
+        // A timed-out/aborted run did execute — it was killed, not absent.
+        const executed = check === "tests" ? executedTestCount(r.output) : undefined;
+        const ran = check === "tests" ? testsRanEvidence(r.output) || r.timedOut === true || r.aborted === true : true;
+        return { ok, ran, timedOut: r.timedOut ?? false, aborted: r.aborted ?? false, executed };
       };
       // Every detected stack builds/tests/lints on its own account; a repo
       // with no detected stack at all keeps the single not-configured pass.
@@ -2085,6 +2555,10 @@ async function runGateInner(
           if (stack.commands.test) {
             const tested = await runInCopy("tests", stack.label, stack.commands.test);
             if (tested.ran) anyTestsRan = true;
+            if (tested.executed !== undefined) {
+              executedKnown = true;
+              totalExecuted += tested.executed;
+            }
           }
           await runInCopy("lint", stack.label, stack.commands.lint);
         } else {
@@ -2111,8 +2585,24 @@ async function runGateInner(
       // proof, and the weakening ledger above judges the delta). Deleted
       // files are not provable (absent).
       const baseFiles = baseSha ? await filesAt(repo.root, baseSha) : new Set<string>();
+      // Participation: counted/proved ⊆ the copy's listed set. A
+      // gitignored reported test was counted (it exists on disk) and
+      // even fail-before-proved (the overlay writes it straight into the
+      // base copy) while the main run — built from the listed set —
+      // never executed it: coverage rested on a file the judged tree
+      // did not contain. Listed membership also sees through a
+      // submodule gitlink entry to the files its copy carries.
+      const inListedSet = (rel: string): boolean =>
+        listed.includes(rel) || listed.some((f) => rel.startsWith(`${f}/`));
+      for (const rel of reportedHere) {
+        if (fs.existsSync(path.join(repo.root, rel)) && !inListedSet(rel)) {
+          failures.push(
+            `${label(repo.rel)}reported test ${shownRepoPath(repo.rel, rel)} is not in the gate copy (gitignored or otherwise unlisted), so the suite never executes it — coverage and fail-before proof must rest on tests the copy actually runs`,
+          );
+        }
+      }
       const counted = [...new Set([...testBearingRels, ...reportedHere])]
-        .filter((rel) => fs.existsSync(path.join(repo.root, rel)))
+        .filter((rel) => fs.existsSync(path.join(repo.root, rel)) && inListedSet(rel))
         .sort();
       for (const rel of counted) totalTestCases += effectiveCaseCount(readTextFile(repo.root, rel) ?? "");
       const deletedBaseTexts = new Set<string>();
@@ -2140,7 +2630,19 @@ async function runGateInner(
           continue;
         }
         const baseText = await readAt(repo.root, baseSha, rel);
-        if (effectiveCaseCount(readTextFile(repo.root, rel) ?? "") > effectiveCaseCount(baseText ?? "")) toProve.push(rel);
+        const curText = readTextFile(repo.root, rel) ?? "";
+        // Case growth owes proof (the delta rule). So does weaken-in-place
+        // at equal counts via an *added* assertion expression:
+        // assert.equal→assert.ok, or a tampered expected constant — corpus
+        // literals are substituted, so `expected = 2 → 3` makes the
+        // substituted expression an addition the base corpus lacks.
+        // Pure corpus subtractions stay ledger-judged: assertions folded
+        // into a proving sibling file are consolidation, and obligating
+        // the source file made every consolidation unprovable (its
+        // remaining cases pass on the base by construction).
+        if (effectiveCaseCount(curText) > effectiveCaseCount(baseText ?? "") || corpusAddsAssertion(curText, baseText ?? "")) {
+          toProve.push(rel);
+        }
       }
       // Fail-before proof, grouped by the stack that owns each file. Every
       // group proves on its own base copy: today's harness (config, setup,
@@ -2152,12 +2654,22 @@ async function runGateInner(
       // base run that never builds would die loading build output. Keys are
       // per file: base + build/test commands + this file's and every
       // harness file's contents today.
-      const harnessRels = changed.filter((rel) => isHarnessLike(rel) && !toProve.includes(rel)).sort();
+      // Harness = name patterns ∪ base-existing changed files only
+      // tests import (classifyHarnessRels): an unclassified stub helper
+      // (`src/testClient.mjs`) otherwise escapes both overlay and proof
+      // key, and a stubbing turn between gates rides a cached proof.
+      const harnessSet = classifyHarnessRels({
+        changed,
+        baseFiles,
+        listed,
+        readText: (rel) => readTextFile(repo.root, rel),
+      });
+      const harnessRels = changed.filter((rel) => harnessSet.has(rel) && !toProve.includes(rel)).sort();
       // Missing-surface credit excludes harness files: today's harness is
       // overlaid on the base below, so a base run dying on a missing
       // *remaining* file dies on real provided surface — crediting the
       // harness file itself let a stubbing helper prove by load death.
-      const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel) && !isHarnessLike(rel));
+      const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
       if (toProve.length === 0) {
         const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
         checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
@@ -2182,7 +2694,7 @@ async function runGateInner(
         const stackLabel = stack.label;
         const configRels = harnessRels;
         // Base proofs run against their own cargo target (see repoEnv).
-        const baseEnv = gateCommandEnv(repoEnv(repo.root, `base-${baseSha}`));
+        const baseEnv = gateCommandEnv(repoEnv(repo.root, `base-${baseSha}`), config.gateEnv);
         // Proof keys hash bytes, not text: lockfiles routinely exceed the
         // text cap, and an oversize harness file contributing "" would let
         // a changed lockfile ride a proof earned under the old dependencies.
@@ -2194,8 +2706,10 @@ async function runGateInner(
           // v3 keys predate the harness predicate and are never reused under it;
           // v5 keys hash oversize files by bytes instead of as empty text;
           // v6 keys exclude other proved files (isolated runs) and are never
-          // reused under the scoped-attribution rule.
-          hash.update("fail-before-per-file-v6\n");
+          // reused under the scoped-attribution rule; v7 keys cover the
+          // classified harness set (test-only importers overlay and key
+          // beside name-pattern harness) and are never reused under it.
+          hash.update("fail-before-per-file-v7\n");
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
           hash.update(testCommand);
@@ -2219,8 +2733,22 @@ async function runGateInner(
         }
         if (uncached.length === 0 && groupFiles.length > 0) progress?.(`gate: fail-before proof cached for ${groupFiles.length} file(s)…`);
         if (uncached.length > 0) {
-          const baseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
+          // One temp parent for the base tree and its sibling mirrors
+          // (the same layout defect as the main copy: a base run's
+          // `../sib` import failed or resolved to the real sibling).
+          const baseParent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-base-"));
+          const usedBaseNames = new Set<string>();
+          const baseDestFor = (root: string): string => {
+            const base = path.basename(realPathOrSelf(root)) || "proj";
+            let name = base;
+            for (let n = 2; usedBaseNames.has(name); n++) name = `${base}-${n}`;
+            usedBaseNames.add(name);
+            return path.join(baseParent, name);
+          };
+          const baseRoot = baseDestFor(repo.root);
+          const baseRemap = new Map<string, string>([[realPathOrSelf(repo.root), baseRoot]]);
           try {
+            fs.mkdirSync(baseRoot, { recursive: true });
             const extract = await runShell(
               `set -o pipefail; git archive ${shellQuote(baseSha)} | tar -x -C ${shellQuote(baseRoot)}`,
               repo.root,
@@ -2241,6 +2769,32 @@ async function runGateInner(
                 for (const rel of uncached) results.set(rel, { proved: false, detail: `could not materialise the base tree: ${baseBroken}` });
               }
               if (!baseBroken) {
+              // Sibling base mirrors under the same parent, at their
+              // recorded base commits (workspace siblings with no
+              // recorded base copy current): `../sib` resolves in base
+              // runs exactly as in the main copy.
+              for (const m of mirrorSpecs) {
+                if (realPathOrSelf(m.root) === realPathOrSelf(repo.root)) continue;
+                const dest = baseDestFor(m.root);
+                baseRemap.set(realPathOrSelf(m.root), dest);
+                try {
+                  const sibSha = validSha(baseFor(m.rel));
+                  if (sibSha) {
+                    fs.mkdirSync(dest, { recursive: true });
+                    const sibExtract = await runShell(
+                      `set -o pipefail; git archive ${shellQuote(sibSha)} | tar -x -C ${shellQuote(dest)}`,
+                      m.root,
+                      { timeoutSec: 120, signal },
+                    );
+                    if (sibExtract.exitCode === 0) await materialiseSubmodulesAt(m.root, dest, sibSha, 0, { signal });
+                  } else if (!(await repoProblem(m.root))) {
+                    await copyWorktree(m.root, dest, await listedFiles(m.root), 0, { signal, remap: baseRemap });
+                  }
+                } catch {
+                  /* sibling mirror failed: the primary proof runs and
+                     any sibling import fails named by its runner */
+                }
+              }
               // The base runs use today's harness (runner config, setup,
               // mocks, fixtures, helpers — never a proved test file), not
               // the base's: the harness decides which tests run and against
@@ -2260,7 +2814,7 @@ async function runGateInner(
                 fs.mkdirSync(path.dirname(target), { recursive: true });
                 fs.copyFileSync(path.join(repo.root, rel), target);
               }
-              linkInstalls(repo.root, baseRoot, new Map([[repo.root, baseRoot]]));
+              linkInstalls(repo.root, baseRoot, baseRemap);
               await initSnapshotRepo(baseRoot, signal);
               // Files this change adds (not present at the base, and not
               // themselves overlaid as proved tests): a base run that dies
@@ -2285,10 +2839,27 @@ async function runGateInner(
               ]);
               const runBuild = async (): Promise<{ ok: boolean; output: string }> => {
                 if (!buildCommand) return { ok: true, output: "" };
-                const r = await runShell(sandboxCommand(buildCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env: baseEnv });
+                const r = await runBudgeted(
+                  sandboxCommand(buildCommand, baseRoot, [baseRoot], undefined, {
+                    denyInstalls: true,
+                    denyCredentialReads: true,
+                    denyNetwork: !config.gateNetwork,
+                  }),
+                  baseRoot,
+                  { timeoutSec, signal, env: baseEnv },
+                );
                 return { ok: r.exitCode === 0 && !r.timedOut && !r.aborted, output: r.output };
               };
-              const runSuite = () => runShell(sandboxCommand(testCommand, baseRoot, [baseRoot]), baseRoot, { timeoutSec, signal, env: baseEnv });
+              const runSuite = () =>
+                runBudgeted(
+                  sandboxCommand(testCommand, baseRoot, [baseRoot], undefined, {
+                    denyInstalls: true,
+                    denyCredentialReads: true,
+                    denyNetwork: !config.gateNetwork,
+                  }),
+                  baseRoot,
+                  { timeoutSec, signal, env: baseEnv },
+                );
               const built = await runBuild();
               if (!built.ok) {
                 for (const rel of uncached) {
@@ -2404,7 +2975,7 @@ async function runGateInner(
               } // if (!baseBroken)
             }
           } finally {
-            fs.rmSync(baseRoot, { recursive: true, force: true });
+            fs.rmSync(baseParent, { recursive: true, force: true });
           }
         }
         let allProved = true;
@@ -2428,8 +2999,11 @@ async function runGateInner(
       } // groups loop
       } // toProve.length > 0
     } finally {
-      fs.rmSync(copyRoot, { recursive: true, force: true });
+      if (ownCopy) fs.rmSync(copyRoot, { recursive: true, force: true });
     }
+  }
+  } finally {
+    fs.rmSync(gateParent, { recursive: true, force: true });
   }
 
   if (behaviourCount === 0) {
@@ -2449,6 +3023,36 @@ async function runGateInner(
   }
 
   for (const f of failBefore) if (!f.proved && !signal?.aborted) failures.push(`fail-before: ${f.detail ?? f.test}`);
+
+  // Participation floors: the three evidence sets — coverage counts,
+  // fail-before obligation, executed tests — must intersect. An empty
+  // changed set proves nothing however green the legacy suite is, and
+  // a recognisable executed count below the behaviour count means the
+  // counted cases never ran.
+  if (behaviours > 0 && changedShown.length === 0 && !signal?.aborted) {
+    failures.push(
+      "no changes against the contract base: nothing was built, so no Done-when behaviour is proved (a PASS here would rest entirely on pre-existing tests encoding the old behaviour)",
+    );
+  }
+  if (behaviours > 0 && anyTestsRan && executedKnown && !signal?.aborted && totalExecuted < behaviours) {
+    failures.push(
+      `coverage: contract has ${behaviours} Done-when behaviour(s) but only ${totalExecuted} test(s) executed in the judged copies`,
+    );
+  }
+  // The verdict binds the bytes it judged: re-hash the real tree now
+  // and fail as "tree moved during gate" on any drift since the
+  // pre-copy hash (a save landing mid-gate otherwise leaves a PASS
+  // describing a tree the copy never held).
+  if (!signal?.aborted) {
+    for (const tracked of treeCheck) {
+      if ((await hashFileContent(path.join(tracked.root, tracked.rel))) !== tracked.hash) {
+        failures.push(
+          `tree moved during gate: ${tracked.shown} changed after Contract hashed it, so this verdict does not describe the current tree — rerun the gate`,
+        );
+        break;
+      }
+    }
+  }
 
   if (signal?.aborted && !failures.some((f) => f.includes("aborted"))) failures.push("gate aborted");
   const result: GateResult = {

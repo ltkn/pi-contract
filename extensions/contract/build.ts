@@ -6,17 +6,18 @@
  * build that stops making progress (no lower gate score) spends an attempt —
  * after `maxAttempts` such stalls it pauses for the human.
  */
+import fs from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
-import { hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
+import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
-import { commandRisk, isCredentialWord } from "./risk.ts";
-import { inSiblingCheckout, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
+import { cacheRedirectPrefix, inSiblingCheckout, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
@@ -63,9 +64,6 @@ function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; 
   }
   return { tests, dropped };
 }
-
-/** Directory segments that hold installed dependencies, never contract source. */
-const INSTALL_SEGMENTS = new Set(["node_modules", ".venv", "venv", "env", "site-packages"]);
 
 export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
   // Fork reconciliation for the builder role (the planner's lives in
@@ -122,7 +120,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     // builder reads widely while implementing; secrets must not ride along.
     if (ev.toolName === "read" || ev.toolName === "grep" || ev.toolName === "find" || ev.toolName === "ls") {
       const target = String(ev.input.path ?? "");
-      if (target && isCredentialWord(target)) {
+      if ((target && namesCredentialFile(ctx.cwd, target)) || (ev.toolName === "grep" && globNamesCredential(ev.input.glob))) {
         return {
           block: true,
           reason: `${target} names a credential file. Work without it — report the configuration fact, not its values, in ct_done's assumptions.`,
@@ -142,6 +140,24 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       // `.pi` holds Contract's state and loadable extensions) — the same
       // segment rule `commandRisk` applies to the shell.
       const absolute = landingPath(ctx.cwd, target);
+      // A hardlinked existing target shares its inode with every other
+      // link (pnpm's store, a file linked from outside the roots): the
+      // file tools would overwrite all of them through one edit. Path
+      // checks cannot see it; the link count can.
+      const hardlinkBlock = (): { block: true; reason: string } | undefined => {
+        try {
+          const st = fs.lstatSync(absolute);
+          if (st.isFile() && st.nlink > 1) {
+            return {
+              block: true,
+              reason: `${target} is hardlinked to other files (link count ${st.nlink}), so editing it would modify those files too — replace it with a fresh file (remove and recreate) or edit through a mechanism that breaks the link first.`,
+            };
+          }
+        } catch {
+          /* absent: a new file shares nothing */
+        }
+        return undefined;
+      };
       const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
       const repoRoot = writableRoots.map(realPathOrSelf).find(under);
       if (repoRoot) {
@@ -155,12 +171,14 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         // so an edit there would prove the gate against edited library code
         // and then never ship — installs are gitignored. Source only.
         const relSegments = path.relative(repoRoot, absolute).split(path.sep).map((s) => s.toLowerCase());
-        if (relSegments.some((s) => INSTALL_SEGMENTS.has(s))) {
+        if (relSegments.some((s) => INSTALL_SEGMENTS.includes(s))) {
           return {
             block: true,
             reason: `${target} lands inside installed dependencies, which are never the builder's to edit: the gate links the real installs into its copy, so an edit there would hide from the verdict and never ship. Fix the contract's source instead; report library problems in ct_done.`,
           };
         }
+        const linked = hardlinkBlock();
+        if (linked) return linked;
         return undefined;
       }
       // A sibling checkout beside the project under a temp root is not
@@ -173,6 +191,8 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       if (!inTemp) {
         return { block: true, reason: `${target} is outside this contract's repositories. Build inside them; put experiments in ct_try.` };
       }
+      const linkedTemp = hardlinkBlock();
+      if (linkedTemp) return linkedTemp;
       return undefined;
     }
     if (ev.toolName !== "bash") return undefined;
@@ -185,7 +205,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       sandboxed: sandbox !== undefined,
     });
     if (risk) {
-      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons);
+      const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons, riskKindScope(risk));
       if (outcome === "refused") {
         return {
           block: true,
@@ -199,10 +219,26 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         };
       }
       // Approved stays sandboxed unless the risk cannot run inside it.
-      if (sandbox && !risk.sandboxIncompatible) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
+      // Non-installer commands additionally deny the install subpaths:
+      // the text judge covers readable spellings, the kernel deny covers
+      // the rest (a variable or script spelling writing node_modules).
+      const isInstall = (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("installs software"));
+      if (sandbox && !risk.sandboxIncompatible)
+        ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
+          caches: false,
+          denyCredentialReads: true,
+          denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
+          denyInstalls: !isInstall,
+        });
       return undefined;
     }
-    if (sandbox) ev.input.command = sandboxCommand(command, ctx.cwd, writableRoots, sandbox, { denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots) });
+    if (sandbox)
+      ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
+        caches: false,
+        denyCredentialReads: true,
+        denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
+        denyInstalls: true,
+      });
     return undefined;
   });
 

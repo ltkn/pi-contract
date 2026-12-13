@@ -9,9 +9,8 @@
  * not evidence its favourite runner is installed.
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { PYTHON_VENV_DIRS, venvRootRels } from "./git.ts";
+import { PYTHON_VENV_DIRS, poetryVenvRootFor, shellQuote, venvRootRels } from "./git.ts";
 
 export interface StackCommands {
   format?: string;
@@ -49,7 +48,7 @@ function scriptOf(dir: string, name: string): string | undefined {
   return usableScript(scripts, name) ? String(scripts[name]) : undefined;
 }
 
-function scriptCommand(cwd: string, names: string[]): string | undefined {
+function scriptCommand(cwd: string, names: string[], pm: PmInfo): string | undefined {
   for (const name of names) {
     const body = scriptOf(cwd, name);
     if (!body) continue;
@@ -62,9 +61,154 @@ function scriptCommand(cwd: string, names: string[]): string | undefined {
     else if (/\bng\s+test\b/.test(body) && !/--watch=false/.test(body)) suffix = " -- --watch=false";
     else if (/\bkarma\s+start\b/.test(body) && !/--single-run/.test(body)) suffix = " -- --single-run";
     else if (/--watch(All)?\b(?!false)/.test(body) && !/--watch=false|--watchAll=false/.test(body)) suffix = " -- --watch=false";
-    return `npm run ${name}${suffix}`;
+    return `${pm.pm} run ${name}${suffix}`;
   }
   return undefined;
+}
+
+/* ============================ package manager ============================ */
+
+export type PmKind = "npm" | "pnpm" | "yarn" | "bun";
+export interface PmInfo {
+  pm: PmKind;
+  /** Yarn Berry dialect (lockfile `__metadata:` / pin ≥2), never guessed from yarn.lock alone. */
+  berry: boolean;
+}
+
+/** The `packageManager` pin, when the project declares one — it outranks every lockfile (a stale pnpm-lock must not outvote a Bun pin). */
+function pmFromPin(dir: string): PmInfo | undefined {
+  const v = readJson(path.join(dir, "package.json"))?.packageManager;
+  const m = typeof v === "string" ? /^([a-z]+)@(\d+)/.exec(v) : null;
+  if (!m) return undefined;
+  if (m[1] === "yarn") return { pm: "yarn", berry: Number(m[2]) >= 2 };
+  if (m[1] === "npm" || m[1] === "pnpm" || m[1] === "bun") return { pm: m[1], berry: false };
+  return undefined;
+}
+
+/** Lockfile dialect in one directory (Berry from the lockfile header, a `.yarnrc.yml`, never presence alone). */
+function pmFromLockfile(dir: string): PmInfo | undefined {
+  const has = (f: string) => fs.existsSync(path.join(dir, f));
+  // A pnpm-workspace.yaml is pnpm evidence even before any lockfile lands
+  // (a pure-pnpm repo may declare its workspaces nowhere else).
+  if (has("pnpm-workspace.yaml") || has("pnpm-lock.yaml")) return { pm: "pnpm", berry: false };
+  if (has("yarn.lock")) {
+    let berry = has(".yarnrc.yml");
+    if (!berry) {
+      try {
+        berry = fs.readFileSync(path.join(dir, "yarn.lock"), "utf8").slice(0, 1024).includes("__metadata:");
+      } catch {
+        /* unreadable lockfile: Classic spelling */
+      }
+    }
+    return { pm: "yarn", berry };
+  }
+  if (has("bun.lockb") || has("bun.lock")) return { pm: "bun", berry: false };
+  if (has("package-lock.json")) return { pm: "npm", berry: false };
+  return undefined;
+}
+
+/** The one PM derivation for a project directory: its own pin, its own lockfile, then the root's (a workspace member inherits the workspace PM), else npm. */
+export function resolvePm(dirAbs: string, rootAbs: string): PmInfo {
+  const own = pmFromPin(dirAbs) ?? pmFromLockfile(dirAbs);
+  if (own) return own;
+  if (dirAbs !== rootAbs) {
+    const root = pmFromPin(rootAbs) ?? pmFromLockfile(rootAbs);
+    if (root) return root;
+  }
+  return { pm: "npm", berry: false };
+}
+
+/** Run a script in a subpackage directory with its own PM's prefix spelling. */
+function pmPrefixRun(pm: PmInfo, rel: string, script: string): string {
+  switch (pm.pm) {
+    case "pnpm":
+      return `pnpm --dir ${rel} run ${script}`;
+    case "yarn":
+      return `yarn --cwd ${rel} run ${script}`;
+    case "bun":
+      return `bun --cwd ${rel} run ${script}`;
+    default:
+      return `npm --prefix ${rel} run ${script}`;
+  }
+}
+
+/**
+ * A committed wrapper (gradlew/mvnw) named only when it can execute:
+ * regular file + exec bit gets `./name`; a Windows-committed 644 clone
+ * is invoked through bash (both wrappers are shell scripts) instead of
+ * dying permission-denied on every gate run.
+ */
+function wrapperFor(dirAbs: string, name: string, fallback: string): string {
+  try {
+    const st = fs.statSync(path.join(dirAbs, name));
+    if (!st.isFile()) return fallback;
+    return (st.mode & 0o111) !== 0 ? `./${name}` : `bash ./${name}`;
+  } catch {
+    return fallback;
+  }
+}
+
+/* ============================ project-root walk ============================ */
+
+/** Bounded walk (depth ≤ 4) enumerating every project-root marker in the tree — the one discovery Go's nested modules already had, generalised: Tauri's `src-tauri/Cargo.toml`, `services/api/package.json`, nested `pom.xml`/`*.sln`/`Package.swift` are projects wherever they sit, not only at the repo root. */
+const PROJECT_MARKERS = ["package.json", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift", "go.mod", "manage.py", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "pytest.ini", "tox.ini", "conftest.py"];
+
+function dirHasProjectMarker(absDir: string): boolean {
+  try {
+    return fs
+      .readdirSync(absDir)
+      .some((n) => PROJECT_MARKERS.includes(n) || n.endsWith(".sln") || n.endsWith(".csproj") || /^requirements.*\.txt$/i.test(n));
+  } catch {
+    return false;
+  }
+}
+
+/** Set when a bounded discovery walk stopped at its cap: the gate names it rather than silently judging a partial stack set. Detection is synchronous, so one module flag per detectStacksEx call is safe. */
+let discoveryTruncatedFlag = false;
+
+function projectDirs(cwd: string): string[] {
+  const skip = new Set(["node_modules", ".git", "vendor", "target", "__pycache__", ".tox", "build", "dist", ".build", "Pods", ...PYTHON_VENV_DIRS]);
+  const out: string[] = [];
+  let visited = 0;
+  const walk = (dir: string, rel: string, depth: number): void => {
+    if (visited > 1200) {
+      discoveryTruncatedFlag = true;
+      return;
+    }
+    if (depth > 4) return;
+    visited++;
+    if (dirHasProjectMarker(dir)) out.push(rel);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith(".") || skip.has(e.name)) continue;
+      let isDir = false;
+      try {
+        isDir = fs.statSync(path.join(dir, e.name)).isDirectory();
+      } catch {
+        continue;
+      }
+      if (isDir) walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
+    }
+  };
+  walk(cwd, "", 0);
+  return out.sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.split("/").length - b.split("/").length || a.localeCompare(b)));
+}
+
+/**
+ * Project candidates for a change: the roots the change touches, else
+ * all of them (a change at no project root — shared config — runs every
+ * stack). The repo root (`""`) is always kept: root stacks are
+ * workspace-shaped and cover their members.
+ */
+function selectProjectDirs(cands: readonly string[], changedPaths: readonly string[]): string[] {
+  const hit = cands.filter((rel) => rel !== "" && changedPaths.some((p) => p === rel || p.startsWith(`${rel}/`)));
+  if (hit.length === 0) return [...cands];
+  return cands.filter((rel) => rel === "" || hit.includes(rel));
 }
 
 /** Workspace glob patterns declared at the root: package.json `workspaces` (array or `{packages}`) plus pnpm-workspace.yaml `packages:`. */
@@ -92,79 +236,23 @@ export function workspacePatterns(cwd: string): string[] {
   return out;
 }
 
-function subpackageRels(cwd: string): string[] {
-  const out = new Set<string>();
-  const add = (rel: string): void => {
-    if (fs.existsSync(path.join(cwd, rel, "package.json"))) out.add(rel);
-  };
-  for (const base of ["apps", "packages"]) {
-    let entries: string[] = [];
-    try {
-      entries = fs.readdirSync(path.join(cwd, base)).sort();
-    } catch {
-      continue;
-    }
-    for (const name of entries) {
-      if (name !== "node_modules") add(`${base}/${name}`);
-    }
+/**
+ * The workspace-wide run for one script, in the resolved PM's dialect.
+ * Berry scopes `foreach` to exactly the workspaces declaring the script
+ * (`--include` per package name): an unscoped foreach run fails on the
+ * first workspace lacking it. Yarn Classic has no skip-missing form at
+ * all — callers fall back to per-package stacks for it instead of
+ * naming this string.
+ */
+function workspaceCommand(cwd: string, script: string, pm: PmInfo, berryIncludes: readonly string[] = []): string {
+  void cwd;
+  if (pm.pm === "pnpm") return `pnpm -r run ${script}`;
+  if (pm.pm === "yarn") {
+    if (!pm.berry) return `yarn workspaces run ${script}`;
+    const inc = berryIncludes.map((n) => ` --include ${shellQuote(n)}`).join("");
+    return `yarn workspaces foreach${inc} run ${script}`;
   }
-  // Declared workspace globs ("libs/*", explicit paths) are subpackages
-  // too — declared in package.json `workspaces` or, for pnpm, in
-  // `pnpm-workspace.yaml`'s `packages:` (a pure-pnpm repo may declare
-  // its workspaces nowhere else): one pattern list either way.
-  for (const pat of workspacePatterns(cwd)) {
-    if (pat.endsWith("/*") || pat.endsWith("/**")) {
-      const base = pat.endsWith("/**") ? pat.slice(0, -3) : pat.slice(0, -2);
-      try {
-        for (const name of fs.readdirSync(path.join(cwd, base)).sort()) {
-          if (name !== "node_modules") add(`${base}/${name}`);
-        }
-      } catch {
-        /* declared but absent */
-      }
-    } else if (!pat.includes("*")) add(pat);
-  }
-  // Undisdeclared top-level subpackages (`web/`, `api/`) — one level only;
-  // today's `apps/*+"/packages/*"` lists missed the most common monorepo
-  // shape there is.
-  try {
-    for (const name of fs.readdirSync(cwd).sort()) {
-      if (name === "node_modules" || name.startsWith(".")) continue;
-      try {
-        if (fs.statSync(path.join(cwd, name)).isDirectory()) add(name);
-      } catch {
-        /* raced */
-      }
-    }
-  } catch {
-    /* unreadable root */
-  }
-  return [...out].sort();
-}
-
-function workspaceCommand(cwd: string, script: string): string {
-  const has = (file: string) => fs.existsSync(path.join(cwd, file));
-  if (has("pnpm-lock.yaml")) return `pnpm -r run ${script}`;
-  if (has("yarn.lock")) {
-    // Yarn ≥2 (Berry) removed `yarn workspaces run`; the dialect is in
-    // the lockfile header (`__metadata:`), a `.yarnrc.yml`, or the
-    // `packageManager` pin — never guessed from the lockfile's presence.
-    let berry = has(".yarnrc.yml");
-    if (!berry) {
-      try {
-        berry = fs.readFileSync(path.join(cwd, "yarn.lock"), "utf8").slice(0, 1024).includes("__metadata:");
-      } catch {
-        /* unreadable lockfile: Classic spelling */
-      }
-    }
-    if (!berry) {
-      const pm = readJson(path.join(cwd, "package.json"))?.packageManager;
-      const major = typeof pm === "string" ? /^yarn@(\d+)/.exec(pm)?.[1] : undefined;
-      berry = major !== undefined && Number(major) >= 2;
-    }
-    return berry ? `yarn workspaces foreach run ${script}` : `yarn workspaces run ${script}`;
-  }
-  if (has("bun.lockb") || has("bun.lock")) return `bun run --filter '*' ${script}`;
+  if (pm.pm === "bun") return `bun run --filter '*' ${script}`;
   return `npm run ${script} --workspaces --if-present`;
 }
 
@@ -180,7 +268,11 @@ const PY_SKIP_DIRS = new Set<string>([...PYTHON_VENV_DIRS, "node_modules", ".git
 function treeFindRel(cwd: string, visit: (rel: string, name: string) => boolean): string | undefined {
   let visited = 0;
   const walk = (dir: string, rel: string, depth: number): string | null => {
-    if (depth > 4 || visited > 1500) return null;
+    if (visited > 1500) {
+      discoveryTruncatedFlag = true;
+      return null;
+    }
+    if (depth > 4) return null;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -207,9 +299,9 @@ function treeHasFile(cwd: string, visit: (rel: string, name: string) => boolean)
   return treeFindRel(cwd, visit) !== undefined;
 }
 
-/** Bounded discovery: any `test_*.py`/`*_test.py` within a few levels (fixed-dir lists missed nested layouts). */
+/** Bounded discovery: any `test_*.py`/`*_test.py`/`tests.py` (Django's canonical module) within a few levels (fixed-dir lists missed nested layouts). */
 function findPythonTests(cwd: string): boolean {
-  return treeHasFile(cwd, (_rel, name) => /^test_.*\.py$/.test(name) || /_test\.py$/.test(name));
+  return treeHasFile(cwd, (_rel, name) => /^test_.*\.py$/.test(name) || /_test\.py$/.test(name) || /^tests?\.py$/.test(name));
 }
 
 function textMentions(file: string, needle: RegExp): boolean {
@@ -223,11 +315,10 @@ function textMentions(file: string, needle: RegExp): boolean {
 /**
  * The interpreter inside the project's own venv when one stands in the
  * tree — relative, from the one venv inventory gate copies mirror per
- * entry. An out-of-tree Poetry-cache interpreter is never selected as
- * the gate command: copies cannot mirror it, and its editable finders
- * would keep pointing at the real tree (judging the wrong code). It
- * survives only as pytest *evidence* (below), where it decides nothing
- * about execution.
+ * entry. An out-of-tree Poetry-cache interpreter is named only as the
+ * logical `.venv` (below): copies mirror it in under that name per
+ * entry, so prefix resolution stays in the copy; the cache path itself
+ * is never a gate command.
  */
 function pythonInterpreterAt(cwd: string, dirRel: string): string | undefined {
   for (const dir of PYTHON_VENV_DIRS) {
@@ -255,60 +346,38 @@ function pythonInterpreterAt(cwd: string, dirRel: string): string | undefined {
 }
 
 /**
- * The shallowest nested venv interpreter in the tree, from the shared
- * enumeration (git.ts `venvRootRels`) that copy mirroring also uses:
- * every root named here is a venv the gate/ct_try copies actually carry.
+ * The interpreter for the Python project at `dirRel`: its own venv, its
+ * Poetry cache venv under the logical `.venv` name copies mirror it in
+ * as, the nearest venv at or above it, else the shallowest nested venv
+ * at/under it. Resolution and evidence stay inside the project — a
+ * nested backend/ project previously inherited a root unittest command
+ * (or a system python3 with neither pytest nor project deps).
  */
-function nestedPythonInterpreter(cwd: string): string | undefined {
-  const rels = venvRootRels(cwd).sort((a, b) => a.split("/").length - b.split("/").length);
-  for (const rel of rels) {
+function pythonInterpreterFor(cwd: string, dirRel: string): string | undefined {
+  const at = pythonInterpreterAt(cwd, dirRel);
+  if (at) return at;
+  const dirAbs = dirRel ? path.join(cwd, dirRel) : cwd;
+  try {
+    const pyproject = path.join(dirAbs, "pyproject.toml");
+    if (fs.existsSync(pyproject) && /\[tool\.poetry[\].]/.test(fs.readFileSync(pyproject, "utf8")) && poetryVenvRootFor(dirAbs)) {
+      return dirRel ? `${dirRel}/.venv/bin/python` : ".venv/bin/python";
+    }
+  } catch {
+    /* unreadable manifest: fall through */
+  }
+  let dir = dirRel;
+  while (dir) {
+    const parent = path.posix.dirname(dir);
+    const hit = pythonInterpreterAt(cwd, parent === "." ? "" : parent);
+    if (hit) return hit;
+    dir = parent === "." ? "" : parent;
+  }
+  const nested = venvRootRels(cwd)
+    .filter((r) => !dirRel || r === dirRel || r.startsWith(`${dirRel}/`))
+    .sort((a, b) => a.split("/").length - b.split("/").length);
+  for (const rel of nested) {
     for (const cand of [`${rel}/bin/python`, `${rel}/Scripts/python.exe`]) {
       if (fs.existsSync(path.join(cwd, cand))) return cand;
-    }
-  }
-  return undefined;
-}
-
-function pythonInterpreter(cwd: string): string | undefined {
-  const atRoot = pythonInterpreterAt(cwd, "");
-  if (atRoot) return atRoot;
-  // Runner evidence is searched tree-wide (a nested backend/ carries
-  // the conftest), so the interpreter must come from that same tree:
-  // nearest venv at or above the evidenced tests, else the shallowest
-  // nested venv, else the system python3 fallback in the caller.
-  const conftest = treeFindRel(cwd, (_rel, name) => name === "conftest.py");
-  if (conftest !== undefined) {
-    let dir = path.posix.dirname(conftest);
-    for (;;) {
-      const hit = pythonInterpreterAt(cwd, dir === "." ? "" : dir);
-      if (hit) return hit;
-      if (dir === "." || dir === "") break;
-      dir = path.posix.dirname(dir);
-    }
-  }
-  return nestedPythonInterpreter(cwd);
-}
-
-/** Poetry's default out-of-project venv root for this project, if one stands in its cache. Evidence only — never a gate command. */
-function poetryVenvRoot(cwd: string): string | undefined {
-  const project = path.basename(cwd).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  const roots = [
-    ...(process.env.POETRY_VIRTUALENVS_PATH ? [process.env.POETRY_VIRTUALENVS_PATH] : []),
-    path.join(os.homedir(), ".cache", "pypoetry", "virtualenvs"),
-    path.join(os.homedir(), "Library", "Caches", "pypoetry", "virtualenvs"),
-  ];
-  for (const root of roots) {
-    let entries: string[] = [];
-    try {
-      entries = fs.readdirSync(root).sort();
-    } catch {
-      continue;
-    }
-    for (const name of entries) {
-      if (project && !name.toLowerCase().startsWith(`${project}-`)) continue;
-      if (fs.existsSync(path.join(root, name, "bin", "python")) || fs.existsSync(path.join(root, name, "Scripts", "python.exe"))) {
-        return path.join(root, name);
-      }
     }
   }
   return undefined;
@@ -326,45 +395,55 @@ function venvHasPytest(venvRoot: string): boolean {
   return false;
 }
 
-/** pytest is the runner only when something evidences it; `pyproject.toml` alone evidences nothing (unittest projects carry one too). Evidence is searched over the bounded tree walk — a `conftest.py` under `tests/` is the common shape a root-only check missed. */
-function pytestEvidenced(cwd: string, interpreter: string | undefined): boolean {
-  const has = (file: string) => fs.existsSync(path.join(cwd, file));
+/** pytest is the runner only when something evidences it *in this project*; `pyproject.toml` alone evidences nothing (unittest projects carry one too). Evidence is searched over the project's bounded subtree — a `conftest.py` under `tests/` is the common shape a root-only check missed. */
+function pytestEvidencedAt(cwd: string, dirRel: string, interpreter: string | undefined): boolean {
+  const dirAbs = dirRel ? path.join(cwd, dirRel) : cwd;
+  const has = (file: string) => fs.existsSync(path.join(dirAbs, file));
   if (has("pytest.ini") || has("conftest.py")) return true;
-  if (treeHasFile(cwd, (_rel, name) => name === "conftest.py")) return true;
+  if (treeHasFile(dirAbs, (_rel, name) => name === "conftest.py")) return true;
   for (const file of ["pyproject.toml", "setup.cfg", "setup.py", "tox.ini", "Pipfile"]) {
-    if (textMentions(path.join(cwd, file), /pytest/i)) return true;
+    if (textMentions(path.join(dirAbs, file), /pytest/i)) return true;
   }
-  let rootEntries: string[] = [];
+  let entries: string[] = [];
   try {
-    rootEntries = fs.readdirSync(cwd);
+    entries = fs.readdirSync(dirAbs);
   } catch {
     /* unreadable */
   }
-  for (const name of rootEntries) {
-    if (/^requirements.*\.txt$/i.test(name) && textMentions(path.join(cwd, name), /pytest/i)) return true;
+  for (const name of entries) {
+    if (/^requirements.*\.txt$/i.test(name) && textMentions(path.join(dirAbs, name), /pytest/i)) return true;
   }
-  const venvRoot = interpreter ? path.dirname(path.dirname(path.resolve(cwd, interpreter))) : poetryVenvRoot(cwd);
+  const venvRoot = interpreter ? path.dirname(path.dirname(path.resolve(cwd, interpreter))) : poetryVenvRootFor(dirAbs);
   if (venvRoot && venvHasPytest(venvRoot)) return true;
   return false;
 }
 
-function pythonTestCommand(cwd: string): string | undefined {
-  const has = (file: string) => fs.existsSync(path.join(cwd, file));
-  let rootEntries: string[] = [];
+/**
+ * The test command for the Python project at `dirRel`, run with cwd =
+ * the project dir (the `cd <rel> &&` prefix, Go's precedent): its own
+ * interpreter relative to that dir, its own evidence. Django's runner
+ * is `manage.py test` from the project dir; unittest discovery runs
+ * there too instead of from a repo root that finds no Django tests.
+ */
+function pythonTestCommandAt(cwd: string, dirRel: string): string | undefined {
+  const dirAbs = dirRel ? path.join(cwd, dirRel) : cwd;
+  const has = (file: string) => fs.existsSync(path.join(dirAbs, file));
+  let entries: string[] = [];
   try {
-    rootEntries = fs.readdirSync(cwd);
+    entries = fs.readdirSync(dirAbs);
   } catch {
     /* unreadable */
   }
-  const manifests = ["pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.ini", "Pipfile", "manage.py"].some(has) || rootEntries.some((n) => /^requirements.*\.txt$/i.test(n));
-  const interpreter = pythonInterpreter(cwd);
-  const py = interpreter ?? "python3";
-  if (pytestEvidenced(cwd, interpreter)) return `${py} -m pytest -q`;
-  // Django's canonical runner is its own test command; unittest
-  // discovery from the repo root finds no Django tests (settings are
-  // never configured that way) — `manage.py` at the root is the evidence.
-  if (has("manage.py")) return `${py} manage.py test`;
-  if (manifests || findPythonTests(cwd)) return `${py} -m unittest discover`;
+  const manifests =
+    ["pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.ini", "Pipfile", "manage.py", "conftest.py"].some(has) ||
+    entries.some((n) => /^requirements.*\.txt$/i.test(n));
+  const interpreter = pythonInterpreterFor(cwd, dirRel);
+  const pyFull = interpreter ?? "python3";
+  const py = dirRel && interpreter ? path.posix.relative(dirRel, interpreter) || pyFull : pyFull;
+  const prefix = dirRel ? `cd ${dirRel} && ` : "";
+  if (pytestEvidencedAt(cwd, dirRel, interpreter)) return `${prefix}${py} -m pytest -q`;
+  if (has("manage.py")) return `${prefix}${py} manage.py test`;
+  if (manifests || findPythonTests(dirAbs)) return `${prefix}${py} -m unittest discover`;
   return undefined;
 }
 
@@ -403,7 +482,11 @@ function nestedGoModules(cwd: string): string[] {
   const out: string[] = [];
   let visited = 0;
   const walk = (dir: string, rel: string, depth: number): void => {
-    if (depth > 3 || visited > 800) return;
+    if (visited > 800) {
+      discoveryTruncatedFlag = true;
+      return;
+    }
+    if (depth > 3) return;
     if (fs.existsSync(path.join(dir, "go.mod"))) out.push(rel === "" ? "." : rel);
     let entries: fs.Dirent[];
     try {
@@ -432,6 +515,13 @@ function nestedGoModules(cwd: string): string[] {
  * Overrides: `null` removes a key everywhere; a string replaces it on the
  * first stack that defines it (or the first stack).
  */
+/** detectStacks plus whether any bounded discovery walk hit its cap (an undiscovered subpackage's tests then never run — the gate must name it, not pass silently). */
+export function detectStacksEx(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = []): { stacks: DetectedStack[]; truncated: boolean } {
+  discoveryTruncatedFlag = false;
+  const stacks = detectStacks(cwd, overrides, changedPaths);
+  return { stacks, truncated: discoveryTruncatedFlag };
+}
+
 export function detectStacks(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = []): DetectedStack[] {
   const stacks: DetectedStack[] = [];
   const has = (file: string) => fs.existsSync(path.join(cwd, file));
@@ -439,55 +529,133 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     if (Object.values(commands).some(Boolean)) stacks.push({ kind, label, commands });
   };
 
-  const subs = subpackageRels(cwd);
   const rootPkg = readJson(path.join(cwd, "package.json"));
   const rootDeclaresWorkspaces = rootPkg?.workspaces !== undefined || workspacePatterns(cwd).length > 0;
+  const allDirs = projectDirs(cwd);
+  const at = (rel: string, file: string): boolean => fs.existsSync(path.join(cwd, rel, file));
+  const nodeDirs = allDirs.filter((rel) => at(rel, "package.json"));
+  const pmRoot = resolvePm(cwd, cwd);
+  const yarnClassicWorkspace = pmRoot.pm === "yarn" && !pmRoot.berry;
+  // A workspace-wide command covers every subpackage — except Yarn
+  // Classic, whose `workspaces run` fails on the first package lacking
+  // the script (no skip-missing form): those fall back to per-package
+  // stacks below.
+  const workspaceCoversSubs = rootDeclaresWorkspaces && !yarnClassicWorkspace;
+  const berryIncludesFor = (script: string): string[] =>
+    nodeDirs
+      .filter((rel) => rel !== "" && scriptOf(path.join(cwd, rel), script))
+      .map((rel) => readJson(path.join(cwd, rel, "package.json"))?.name)
+      .filter((n): n is string => typeof n === "string" && n.length > 0);
+  const fillFromWorkspace = (commands: StackCommands): void => {
+    for (const key of ["format", "build", "test", "lint"] as const) {
+      if (commands[key]) continue;
+      const anySub = nodeDirs.some((rel) => rel !== "" && scriptOf(path.join(cwd, rel), key));
+      // Only when some subpackage actually declares the script: a
+      // workspace-wide command matching nothing exits 0 having run no tests.
+      if (anySub) commands[key] = workspaceCommand(cwd, key, pmRoot, berryIncludesFor(key));
+    }
+  };
 
   if (has("package.json")) {
     const commands: StackCommands = {
-      format: scriptCommand(cwd, ["format"]),
-      build: scriptCommand(cwd, ["build"]),
-      test: scriptCommand(cwd, ["test"]),
-      lint: scriptCommand(cwd, ["lint"]),
+      format: scriptCommand(cwd, ["format"], pmRoot),
+      build: scriptCommand(cwd, ["build"], pmRoot),
+      test: scriptCommand(cwd, ["test"], pmRoot),
+      lint: scriptCommand(cwd, ["lint"], pmRoot),
     };
-    if (rootDeclaresWorkspaces) {
-      for (const key of ["format", "build", "test", "lint"] as const) {
-        if (commands[key]) continue;
-        const anySub = subs.some((rel) => scriptOf(path.join(cwd, rel), key));
-        // Only when some scanned subpackage actually declares the script: a
-        // workspace-wide command matching nothing exits 0 having run no tests.
-        if (anySub) commands[key] = workspaceCommand(cwd, key);
-      }
-    }
+    if (workspaceCoversSubs) fillFromWorkspace(commands);
+    push("node", "node", commands);
+  } else if (workspaceCoversSubs) {
+    // A pure workspace root with no package.json of its own (pnpm's
+    // canonical shape): the workspace-wide command is the root stack.
+    const commands: StackCommands = {};
+    fillFromWorkspace(commands);
     push("node", "node", commands);
   }
 
-  if (!rootDeclaresWorkspaces) {
-    const selected = subs.filter((rel) => changedPaths.some((p) => p === rel || p.startsWith(`${rel}/`)));
-    const candidates = selected.length > 0 ? selected : subs;
-    for (const rel of candidates) {
+  if (!workspaceCoversSubs) {
+    const subs = selectProjectDirs(
+      nodeDirs.filter((rel) => rel !== ""),
+      changedPaths,
+    );
+    for (const rel of subs) {
+      const pm = resolvePm(path.join(cwd, rel), cwd);
       const commands: StackCommands = {};
       for (const key of ["format", "build", "test", "lint"] as const) {
-        if (scriptOf(path.join(cwd, rel), key)) commands[key] = `npm --prefix ${rel} run ${key}`;
+        if (scriptOf(path.join(cwd, rel), key)) commands[key] = pmPrefixRun(pm, rel, key);
       }
       push("node", rel, commands);
     }
   }
 
-  if (has("Cargo.toml")) {
-    push("cargo", "cargo", { build: "cargo build", test: "cargo test" });
+  const cdPrefix = (rel: string): string => (rel ? `cd ${rel} && ` : "");
+  for (const rel of selectProjectDirs(allDirs.filter((r) => at(r, "Cargo.toml")), changedPaths)) {
+    push("cargo", rel || "cargo", { build: `${cdPrefix(rel)}cargo build`, test: `${cdPrefix(rel)}cargo test` });
   }
-  if (has("pom.xml")) {
+  for (const rel of selectProjectDirs(allDirs.filter((r) => at(r, "pom.xml")), changedPaths)) {
     // Wrapper-aware, like Gradle: a committed ./mvnw is the project's Maven.
-    const mvn = has("mvnw") ? "./mvnw" : "mvn";
-    push("maven", "maven", { build: `${mvn} -q -DskipTests compile`, test: `${mvn} test` });
+    const mvn = wrapperFor(path.join(cwd, rel), "mvnw", "mvn");
+    push("maven", rel || "maven", { build: `${cdPrefix(rel)}${mvn} -q -DskipTests compile`, test: `${cdPrefix(rel)}${mvn} test` });
   }
-  if (has("build.gradle") || has("build.gradle.kts")) {
-    const gradle = has("gradlew") ? "./gradlew" : "gradle";
-    push("gradle", "gradle", { build: `${gradle} build -x test`, test: `${gradle} test` });
+  for (const rel of selectProjectDirs(allDirs.filter((r) => at(r, "build.gradle") || at(r, "build.gradle.kts")), changedPaths)) {
+    const gradle = wrapperFor(path.join(cwd, rel), "gradlew", "gradle");
+    push("gradle", rel || "gradle", { build: `${cdPrefix(rel)}${gradle} build -x test`, test: `${cdPrefix(rel)}${gradle} test` });
   }
-  const pyTest = pythonTestCommand(cwd);
-  if (pyTest) push("python", "python", { test: pyTest });
+  {
+    // Python projects per directory, run from their own dir. The root
+    // is a candidate when it carries its own Python manifest, or when
+    // no nested project exists to cover the tree (the legacy bare-tests
+    // repo) — a manifest-less root must not shadow a nested backend/
+    // project with a root-level unittest discover.
+    const pyManifestAt = (rel: string): boolean => {
+      const a = path.join(cwd, rel);
+      return (
+        ["manage.py", "pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "pytest.ini", "tox.ini", "conftest.py"].some((f) => fs.existsSync(path.join(a, f))) ||
+        (() => {
+          try {
+            return fs.readdirSync(a).some((n) => /^requirements.*\.txt$/i.test(n));
+          } catch {
+            return false;
+          }
+        })()
+      );
+    };
+    const strongPyManifestAt = (rel: string): boolean => {
+      const a = path.join(cwd, rel);
+      if (["manage.py", "pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "pytest.ini", "tox.ini"].some((f) => fs.existsSync(path.join(a, f)))) return true;
+      try {
+        return fs.readdirSync(a).some((n) => /^requirements.*\.txt$/i.test(n));
+      } catch {
+        return false;
+      }
+    };
+    // A conftest-only dir (`backend/tests/`) is evidence *for* the
+    // project above it, not a project itself: hoist weak candidates to
+    // the nearest ancestor carrying a strong manifest or a venv, so
+    // pytest runs from the project root its imports resolve against.
+    const hoistedPy = new Set<string>();
+    for (const rel of allDirs.filter((r) => r !== "" && pyManifestAt(r))) {
+      let chosen = rel;
+      if (!strongPyManifestAt(rel)) {
+        let dir = rel;
+        while (dir !== "") {
+          const parent = path.posix.dirname(dir);
+          dir = parent === "." ? "" : parent;
+          if (strongPyManifestAt(dir) || PYTHON_VENV_DIRS.some((d) => fs.existsSync(path.join(cwd, dir, d, "pyvenv.cfg")))) {
+            chosen = dir;
+            break;
+          }
+        }
+      }
+      hoistedPy.add(chosen);
+    }
+    const nestedPy = [...hoistedPy];
+    const pyCands = [...nestedPy, ...(pyManifestAt("") || nestedPy.length === 0 ? [""] : [])];
+    for (const rel of selectProjectDirs(pyCands, changedPaths)) {
+      const cmd = pythonTestCommandAt(cwd, rel);
+      if (cmd) push("python", rel || "python", { test: cmd });
+    }
+  }
   {
     // go.work-declared modules when declared; otherwise bounded
     // discovery of nested go.mod files (usually no go.work is committed).
@@ -498,20 +666,21 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
       push("go", rel === "." ? "go" : rel, { build: `${prefix}go build ./...`, test: `${prefix}go test ./...` });
     }
   }
-  let rootEntries: string[] = [];
-  try {
-    rootEntries = fs.readdirSync(cwd);
-  } catch {
-    /* unreadable */
+  const dotnetDirs = allDirs.filter((r) => {
+    try {
+      return fs.readdirSync(path.join(cwd, r)).some((n) => n.endsWith(".csproj") || n.endsWith(".sln"));
+    } catch {
+      return false;
+    }
+  });
+  for (const rel of selectProjectDirs(dotnetDirs, changedPaths)) {
+    push("dotnet", rel || "dotnet", { build: `${cdPrefix(rel)}dotnet build`, test: `${cdPrefix(rel)}dotnet test` });
   }
-  if (rootEntries.some((n) => n.endsWith(".csproj") || n.endsWith(".sln"))) {
-    push("dotnet", "dotnet", { build: "dotnet build", test: "dotnet test" });
-  }
-  if (has("Package.swift")) {
+  for (const rel of selectProjectDirs(allDirs.filter((r) => at(r, "Package.swift")), changedPaths)) {
     // SwiftPM sandboxes manifest compilation itself; --disable-sandbox
     // keeps our outer sandbox the only nest (swift build/test inside a
     // sandbox otherwise dies on the nested sandbox-exec).
-    push("swift", "swift", { build: "swift build --disable-sandbox", test: "swift test --disable-sandbox" });
+    push("swift", rel || "swift", { build: `${cdPrefix(rel)}swift build --disable-sandbox`, test: `${cdPrefix(rel)}swift test --disable-sandbox` });
   }
   if (has("Makefile")) {
     // Make stays the filler it always was: targets for keys no detected

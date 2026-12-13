@@ -13,6 +13,14 @@ export interface Config {
   trySteps: number;
   exploreSteps: number;
   gateTimeoutSec: number;
+  /** Aggregate wall-clock budget for one whole gate run (0 = none). Per-command timeouts still apply within it. */
+  gateDeadlineSec: number;
+  /** Run unattended execution (ct_try, gate scripts) without a proven OS sandbox. Off: refused by name instead of text-judged. */
+  allowUnsandboxed: boolean;
+  /** Let gate commands reach the network (loopback always allowed). Off: outbound network is denied in the sandbox. */
+  gateNetwork: boolean;
+  /** Extra environment variable names passed through to gate commands beyond the allowlist (e.g. a test database URL). */
+  gateEnv: string[];
   /** Sibling repositories Contract may include (ct_try copies, planning measures). */
   workspace: string[];
   commands: CommandOverrides;
@@ -24,6 +32,10 @@ export const DEFAULT_CONFIG: Config = {
   trySteps: 25,
   exploreSteps: 20,
   gateTimeoutSec: 1_800,
+  gateDeadlineSec: 3_600,
+  allowUnsandboxed: false,
+  gateNetwork: false,
+  gateEnv: [],
   workspace: [],
   commands: {},
   extra: {},
@@ -57,7 +69,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
     return { config: { ...DEFAULT_CONFIG }, notes };
   }
   const raw = parsed as Record<string, unknown>;
-  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "workspace", "commands", "extra"]);
+  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "allowUnsandboxed", "gateNetwork", "gateEnv", "workspace", "commands", "extra"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);
   }
@@ -118,12 +130,34 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   } else if (raw.workspace !== undefined) {
     notes.push(`config "workspace" must be a list of "../name" siblings`);
   }
+  const bool = (key: string, fallback: boolean): boolean => {
+    const value = raw[key];
+    if (value === undefined) return fallback;
+    if (typeof value !== "boolean") {
+      notes.push(`config "${key}" must be true or false; using ${fallback}`);
+      return fallback;
+    }
+    return value;
+  };
+  const gateEnv: string[] = [];
+  if (Array.isArray(raw.gateEnv)) {
+    for (const entry of raw.gateEnv) {
+      if (typeof entry === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(entry)) gateEnv.push(entry);
+      else notes.push(`config gateEnv entry ${JSON.stringify(entry)} is not a plain environment variable name and is ignored`);
+    }
+  } else if (raw.gateEnv !== undefined) {
+    notes.push(`config "gateEnv" must be a list of environment variable names`);
+  }
   return {
     config: {
       maxAttempts: count("maxAttempts", 1, 10, DEFAULT_CONFIG.maxAttempts),
+      allowUnsandboxed: bool("allowUnsandboxed", DEFAULT_CONFIG.allowUnsandboxed),
+      gateNetwork: bool("gateNetwork", DEFAULT_CONFIG.gateNetwork),
+      gateEnv,
       trySteps: count("trySteps", 1, 100, DEFAULT_CONFIG.trySteps),
       exploreSteps: count("exploreSteps", 1, 100, DEFAULT_CONFIG.exploreSteps),
       gateTimeoutSec: count("gateTimeoutSec", 0, 86_400, DEFAULT_CONFIG.gateTimeoutSec),
+      gateDeadlineSec: count("gateDeadlineSec", 0, 86_400, DEFAULT_CONFIG.gateDeadlineSec),
       workspace,
       commands,
       extra,

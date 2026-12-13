@@ -109,6 +109,7 @@ export function registerTry(pi: ExtensionAPI): void {
         modelRef,
         registrations: providerRegistrationsOf(ctx),
         siblings,
+        allowUnsandboxed: config.allowUnsandboxed,
         onActivity: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} }),
       });
       recordUsage(result, "ct_try");

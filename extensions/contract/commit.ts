@@ -9,11 +9,12 @@
  * the next plan starts from idle instead of rebuilding the finished one.
  * With no UI to confirm in, it refuses — a commit is the human's act.
  */
+import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { computeTreeHash, readGate } from "./gate.ts";
-import { changedFiles, deleteBaseRefs, git, hashFileContent, headSha, listedFiles, repoProblem } from "./git.ts";
-import { readActive, readChange, resolveRepos, shownRepoPath, writeActive } from "./state.ts";
+import { changedFiles, deleteBaseRefs, git, hashFileContent, headSha, listedFiles, repoProblem, submoduleContentDirty } from "./git.ts";
+import { clearActiveIf, readActive, readChange, resolveRepos, shownRepoPath } from "./state.ts";
 
 /** Paths with uncommitted changes against HEAD (untracked files included). */
 async function uncommittedFiles(root: string): Promise<Set<string>> {
@@ -78,6 +79,28 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           ctx.ui.notify(`Contract: could not list ${repo.rel}'s changed files (${err instanceof Error ? err.message : String(err)}) — refusing to commit a partial set.`, "error");
           return;
         }
+        // A gitlink whose submodule worktree is dirty must never be
+        // offered as if `git add` carried its content: committing the
+        // gitlink lands only the recorded commit (the gate judged the
+        // dirty content), and an uncommitted-only submodule makes
+        // `git commit --only -- sub` fail "no changes" forever. Refuse
+        // by name, whole commit, until the human commits or stashes
+        // inside the submodule.
+        for (const f of files) {
+          const abs = path.join(repo.root, f);
+          try {
+            const st = fs.lstatSync(abs);
+            if (st.isDirectory() && fs.existsSync(path.join(abs, ".git")) && (await submoduleContentDirty(abs))) {
+              ctx.ui.notify(
+                `Contract: submodule ${shownRepoPath(repo.rel, f)} has uncommitted changes — commit or stash inside ${f} first, then rerun /c:commit. A gitlink commit carries only the recorded commit, never the dirty content the gate judged.`,
+                "error",
+              );
+              return;
+            }
+          } catch {
+            /* vanished mid-listing: the offer below re-lists on rerun */
+          }
+        }
         if (files.length > 0) perRepo.push({ rel: repo.rel, root: repo.root, files });
       }
       const total = perRepo.reduce((n, r) => n + r.files.length, 0);
@@ -90,7 +113,9 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           if (choice === "Close the contract") {
             if (!stillOurs()) return movedNotice();
             for (const repo of repos) await deleteBaseRefs(repo.root, [baseShas[repo.rel] ?? (repo.rel === "." ? active.baseSha : "")].filter(Boolean) as string[]);
-            writeActive(ctx.cwd, undefined);
+            // Conditional at removal: a successor frozen during the
+            // awaits above keeps its pointer.
+            if (!clearActiveIf(ctx.cwd, active.name, identity.generation)) return movedNotice();
             onPhaseChange?.(ctx);
             ctx.ui.notify(`Contract: "${active.name}" closed. /c:plan starts the next one.`, "info");
           }
@@ -143,6 +168,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       // first line for the message subject. Only offered paths can come back
       // — a line Contract never offered is ignored, never committed.
       let chosen = perRepo;
+      const expectedHashes = new Map<string, string>();
       if (hasEditor) {
         const offered = new Map<string, { root: string; file: string }>();
         for (const repo of perRepo) {
@@ -193,6 +219,11 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
             }
           }
         }
+        for (const repo of chosen) {
+          for (const file of repo.files) {
+            expectedHashes.set(`${repo.root}\0${file}`, offeredHashes.get(shownRepoPath(repo.rel, file)) ?? "");
+          }
+        }
       }
       // A plain PASS skipped the commit-anyway ask on the strength of the
       // binding checked before the editor — re-prove it now, after the
@@ -225,6 +256,16 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           if (d.exitCode !== 0) preStaged.add(`${repo.root}\0${file}`);
         }
       }
+      // Without an editor there is no offered-bytes snapshot: take it
+      // now, after the last dialog and the staging probes, so the
+      // per-repo re-hash below has the same meaning on every path.
+      if (expectedHashes.size === 0) {
+        for (const repo of chosen) {
+          for (const file of repo.files) {
+            expectedHashes.set(`${repo.root}\0${file}`, await hashFileContent(path.join(repo.root, file)));
+          }
+        }
+      }
       const unstageOurs = async (): Promise<void> => {
         for (const repo of chosen) {
           const ours = repo.files.filter((f) => !preStaged.has(`${repo.root}\0${f}`));
@@ -232,6 +273,26 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
         }
       };
       for (const repo of chosen) {
+        // Prove at use: re-hash this repo's picked files immediately
+        // before staging them — after the last dialog (the subset
+        // commit-anyway ask is exactly the plain-PASS case, human-paced,
+        // with a live builder able to move bytes under it).
+        let moved: string | undefined;
+        for (const file of repo.files) {
+          const exp = expectedHashes.get(`${repo.root}\0${file}`);
+          if (exp !== undefined && (await hashFileContent(path.join(repo.root, file))) !== exp) {
+            moved = file;
+            break;
+          }
+        }
+        if (moved) {
+          await unstageOurs();
+          ctx.ui.notify(
+            `Contract: ${shownRepoPath(repo.rel, moved)} changed before it could be committed, so committing would land bytes you never confirmed. Nothing (further) was committed and Contract's staging was rolled back — rerun /c:commit.`,
+            "error",
+          );
+          return;
+        }
         const added = await git(repo.root, ["add", "--", ...repo.files], { allowFail: true });
         if (added.exitCode !== 0) {
           await unstageOurs();
@@ -266,11 +327,10 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
         return;
       }
       for (const repo of repos) await deleteBaseRefs(repo.root, [baseShas[repo.rel] ?? (repo.rel === "." ? active.baseSha : "")].filter(Boolean) as string[]);
-      if (!stillOurs()) {
+      if (!clearActiveIf(ctx.cwd, identity.name, identity.generation)) {
         ctx.ui.notify(`Contract: committed ${chosenTotal} file(s): ${subject}. But "${identity.name}" is no longer the active contract — its successor was left untouched.`, "warning");
         return;
       }
-      writeActive(ctx.cwd, undefined);
       onPhaseChange?.(ctx);
       ctx.ui.notify(`Contract: committed ${chosenTotal} file(s)${chosen.length > 1 ? ` across ${chosen.length} repositories` : ""}: ${subject}. The contract is closed — /c:plan starts the next one.`, "info");
     },
@@ -309,7 +369,12 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       for (const repo of resolveRepos(ctx.cwd, active.repos ?? [])) {
         await deleteBaseRefs(repo.root, [shas[repo.rel] ?? (repo.rel === "." ? active.baseSha : "")].filter(Boolean) as string[]);
       }
-      writeActive(ctx.cwd, undefined);
+      // Conditional at removal, after the awaits: a successor frozen in
+      // that window keeps its pointer (and says so here).
+      if (!clearActiveIf(ctx.cwd, active.name, generation)) {
+        ctx.ui.notify(`Contract: "${active.name}" is no longer the active contract — its successor was left untouched. Rerun /c:abandon if that is what you mean.`, "warning");
+        return;
+      }
       onPhaseChange?.(ctx);
       ctx.ui.notify(`Contract: "${active.name}" abandoned. Its files are untouched; /c:plan starts the next one.`, "info");
     },

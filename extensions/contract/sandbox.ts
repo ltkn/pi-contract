@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PROTECTED_SEGMENTS, landingPath, realPathOrSelf, shellQuote } from "./git.ts";
+import { CREDENTIAL_ENV_NAME, INSTALL_SEGMENTS, PROTECTED_SEGMENTS, landingPath, realPathOrSelf, shellQuote } from "./git.ts";
 
 export { shellQuote };
 
@@ -25,16 +25,78 @@ export function workingSandbox(): SandboxKind | undefined {
       stdio: "ignore",
       timeout: 10_000,
     });
-    if (probe.status === 0) probed = "seatbelt";
+    // Empirical: the profile must actually deny a write outside its root
+    // (and allow one inside) — a binary that exists but does not confine
+    // is no sandbox, and callers fail closed on `undefined`.
+    if (probe.status === 0) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "contract-sbx-probe-"));
+      const outside = `${root}-outside-${process.pid}`;
+      try {
+        const p2 = spawnSync(
+          "/usr/bin/sandbox-exec",
+          [
+            "-p",
+            `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(realPathOrSelf(root))}))`,
+            "/bin/bash",
+            "-c",
+            `touch ${shellQuote(path.join(root, "ok"))} && touch ${shellQuote(outside)}`,
+          ],
+          { stdio: "ignore", timeout: 10_000 },
+        );
+        if (p2.status !== 0 && fs.existsSync(path.join(root, "ok"))) probed = "seatbelt";
+      } catch {
+        /* probe root unusable: stays undefined (fail closed) */
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(outside, { force: true });
+      }
+    }
   } else if (process.platform === "linux" && trueBin) {
     const probe = spawnSync(
       "bwrap",
       ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", trueBin],
       { stdio: "ignore", timeout: 10_000 },
     );
-    if (probe.status === 0) probed = "bwrap";
+    if (probe.status === 0) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "contract-sbx-probe-"));
+      const outside = `${root}-outside-${process.pid}`;
+      try {
+        const p2 = spawnSync(
+          "bwrap",
+          [
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--bind", root, root,
+            "bash", "-c", `touch ${shellQuote(path.join(root, "ok"))} && touch ${shellQuote(outside)}`,
+          ],
+          { stdio: "ignore", timeout: 10_000 },
+        );
+        if (p2.status !== 0 && fs.existsSync(path.join(root, "ok"))) probed = "bwrap";
+      } catch {
+        /* stays undefined (fail closed) */
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(outside, { force: true });
+      }
+    }
   }
   return probed;
+}
+
+/**
+ * Credential stores a sandboxed shell must not read, whatever the text
+ * says: the sandbox confines reads here because lexical judging cannot
+ * see code in files/heredocs that opens them. ~/.npmrc is deliberately
+ * NOT denied (registry auth legitimately lives there; project .npmrc is
+ * workspace-readable via the file-tool guard's own rules).
+ */
+function credentialDenyPaths(): { path: string; dir: boolean }[] {
+  const home = os.homedir();
+  const dirs = [".ssh", ".aws", ".gnupg", ".kube", ".docker", path.join(".config", "gh"), path.join("Library", "Keychains")];
+  const files = [".netrc", ".pgpass"];
+  return [
+    ...dirs.map((d) => ({ path: realPathOrSelf(path.join(home, d)), dir: true })),
+    ...files.map((f) => ({ path: realPathOrSelf(path.join(home, f)), dir: false })),
+  ];
 }
 
 /**
@@ -52,6 +114,28 @@ export function tempRoots(): string[] {
     /* no literal /tmp */
   }
   return [...new Set(roots)];
+}
+
+/**
+ * This process's private scratch root — the temp grant sandboxed commands
+ * get by default. Blanket-granting all of os.tmpdir() made every sibling
+ * scratch tree under it writable by copy code: a gate/fail-before/ct_try
+ * copy rooted in a sandbox could write (or read-modify) a concurrent
+ * run's copy, and tools hardcoding /tmp paths reached the machine's
+ * shared scratch. One per-process root names the same problem away at
+ * the derivation seam: sandboxed commands share only disposable scratch
+ * this process owns, never another run's tree. TMPDIR is redirected
+ * here inside the sandbox, so TMPDIR-honouring tools keep working.
+ */
+let privateTemp: string | undefined;
+export function privateTempRoot(): string {
+  if (privateTemp) return privateTemp;
+  try {
+    privateTemp = fs.mkdtempSync(path.join(os.tmpdir(), `contract-sbx-${process.pid}-`));
+  } catch {
+    privateTemp = os.tmpdir();
+  }
+  return privateTemp;
 }
 
 /**
@@ -139,6 +223,13 @@ export function cacheRoots(env: NodeJS.ProcessEnv = process.env): string[] {
     env.PIP_CACHE_DIR || path.join(xdg, "pip"),
     env.UV_CACHE_DIR || path.join(xdg, "uv"),
     env.PRE_COMMIT_HOME || path.join(xdg, "pre-commit-home"),
+    // NuGet's global packages folder and HTTP cache: without them a
+    // sandboxed dotnet restore extracting a changed dependency dies
+    // EPERM in the gate copy (ct_try already redirects NUGET_PACKAGES
+    // to its private cache; the gate path was missed).
+    env.NUGET_PACKAGES || path.join(home, ".nuget", "packages"),
+    env.NUGET_HTTP_CACHE_PATH || path.join(home, "Library", "Caches", "NuGet"),
+    path.join(xdgData, "NuGet", "http-cache"),
     // SwiftPM's user cache (its builds still self-sandbox; see risk.ts).
     path.join(home, ".swiftpm"),
     path.join(xdg, "org.swift.swiftpm"),
@@ -157,14 +248,95 @@ export function cacheRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   return [...new Set(roots)];
 }
 
-function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false, denyRoots: readonly string[] = []): string {
+/**
+ * Private build-tool cache homes under one root, redirected by env: the
+ * real caches stay untouched (a sandboxed shell must never write — still
+ * less `rm -rf` — the user's real ~/.npm, ~/.gradle or DerivedData), and
+ * every mainstream tool has somewhere writable to lock/download. The one
+ * list for ct_try and the attended shells alike. Only path-valued entries
+ * are directories to create: MAVEN_OPTS carries a `-D…` property string.
+ */
+export function cacheEnvFor(cacheRoot: string): Record<string, string> {
+  return {
+    CARGO_HOME: path.join(cacheRoot, "cargo"),
+    GOPATH: path.join(cacheRoot, "go"),
+    GOCACHE: path.join(cacheRoot, "go-build"),
+    GRADLE_USER_HOME: path.join(cacheRoot, "gradle"),
+    MAVEN_USER_HOME: path.join(cacheRoot, "maven"),
+    MAVEN_OPTS: `-Dmaven.repo.local=${path.join(cacheRoot, "maven", "repository")}`,
+    NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
+    XDG_DATA_HOME: path.join(cacheRoot, "xdg-data"),
+    YARN_CACHE_FOLDER: path.join(cacheRoot, "yarn-cache"),
+    BUN_INSTALL_CACHE_DIR: path.join(cacheRoot, "bun-cache"),
+    PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
+    UV_CACHE_DIR: path.join(cacheRoot, "uv"),
+    PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
+    XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
+    NUGET_PACKAGES: path.join(cacheRoot, "nuget"),
+    GEM_HOME: path.join(cacheRoot, "gem"),
+    BUNDLE_PATH: path.join(cacheRoot, "bundler"),
+  };
+}
+
+let privateCache: string | undefined;
+/** This process's private cache root (under the private temp root), created with its env dirs. */
+export function privateCacheRoot(): string {
+  if (privateCache) return privateCache;
+  privateCache = path.join(privateTempRoot(), "caches");
+  try {
+    for (const dir of Object.values(cacheEnvFor(privateCache))) {
+      if (path.isAbsolute(dir)) fs.mkdirSync(dir, { recursive: true });
+    }
+  } catch {
+    /* unwritable temp: the prefix is still harmless, tools fall back */
+  }
+  return privateCache;
+}
+
+/** `export K=V …; ` prefix redirecting tool caches to a private root (ct_try and attended shells share this one construction). */
+export function cacheRedirectPrefix(cacheRoot: string): string {
+  return `export ${Object.entries(cacheEnvFor(cacheRoot))
+    .map(([k, v]) => `${k}=${shellQuote(v)}`)
+    .join(" ")}; `;
+}
+
+function seatbeltProfile(
+  writableRoots: readonly string[],
+  unprotectTemp = false,
+  denyRoots: readonly string[] = [],
+  denyInstallRoots: readonly string[] = [],
+  opts: { denyCredentialReads?: boolean; denyNetwork?: boolean } = {},
+): string {
   const parts = ["(version 1)", "(allow default)", "(deny file-write*)"];
+  // osascript hands execution to applications running outside the
+  // sandbox (AppleEvents to Terminal/Finder/… execute shell commands in
+  // those unsandboxed processes): no file-write rule can contain it, so
+  // the verb itself is denied here. Attended sessions judge osascript as
+  // a sandbox-incompatible risk and run an approved one unwrapped;
+  // anything reaching this profile is by construction unapproved or
+  // unattended (a gate script, a trier) and must not exec through it.
+  parts.push('(deny process-exec (literal "/usr/bin/osascript"))');
   for (const root of writableRoots) {
     const real = realPathOrSelf(root);
     parts.push(isFileRoot(real) ? `(allow file-write* (literal ${JSON.stringify(real)}))` : `(allow file-write* (subpath ${JSON.stringify(real)}))`);
   }
   const protectedDirs = protectedEntries(writableRoots, unprotectTemp).map((e) => e.path);
   parts.push(`(deny file-write* ${protectedDirs.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")})`);
+  // Install subpaths of writable roots, for non-installer commands: the
+  // gate links the real installs into its copy, so a shell write there
+  // (spelled with a variable the text judge cannot read, inside a
+  // script) passes tests against patched library code and never ships.
+  if (denyInstallRoots.length > 0) {
+    parts.push(`(deny file-write* ${denyInstallRoots.map((p) => `(subpath ${JSON.stringify(realPathOrSelf(p))})`).join(" ")})`);
+    // Tool caches legitimately live at node_modules/.cache (webpack,
+    // babel): re-allow that one subpath after the deny, so builds keep
+    // their cache while dependency code stays unwritable.
+    for (const p of denyInstallRoots) {
+      if (path.basename(p) === "node_modules") {
+        parts.push(`(allow file-write* (subpath ${JSON.stringify(path.join(realPathOrSelf(p), ".cache"))}))`);
+      }
+    }
+  }
   // Explicit deny roots (sibling checkouts of the project under a temp
   // root): appended after the allows, so they win over a temp grant.
   if (denyRoots.length > 0) {
@@ -173,6 +345,17 @@ function seatbeltProfile(writableRoots: readonly string[], unprotectTemp = false
   // Standard stream redirections are not file writes to confine: scripts
   // routinely tee/log to /dev/stdout and /dev/stderr.
   parts.push('(allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))');
+  if (opts.denyCredentialReads) {
+    const denied = credentialDenyPaths();
+    const filters = denied.map((d) => (d.dir ? `(subpath ${JSON.stringify(d.path)})` : `(literal ${JSON.stringify(d.path)})`));
+    if (filters.length > 0) parts.push(`(deny file-read* ${filters.join(" ")})`);
+  }
+  if (opts.denyNetwork) {
+    // Outbound/inbound denied except loopback TCP (verified against
+    // sandbox-exec: filtered allows beat the wildcard deny; `network-outgoing`
+    // is not an operation in this dialect).
+    parts.push('(deny network*)(allow network* (remote tcp "localhost:*"))(allow network* (local tcp "localhost:*"))');
+  }
   return parts.join("");
 }
 
@@ -189,11 +372,28 @@ export function sandboxCommand(
   cwd: string,
   writableRoots: readonly string[],
   kind: SandboxKind | undefined = workingSandbox(),
-  options: { caches?: boolean; unprotectTemp?: boolean; denyRoots?: readonly string[] } = {},
+  options: {
+    caches?: boolean;
+    unprotectTemp?: boolean;
+    denyRoots?: readonly string[];
+    denyInstalls?: boolean;
+    tempRoot?: string;
+    /** Deny reads of credential stores (~/.ssh, ~/.aws, …) in-kernel. */
+    denyCredentialReads?: boolean;
+    /** Deny network egress (loopback TCP stays allowed on seatbelt; bwrap loses loopback too). */
+    denyNetwork?: boolean;
+    /** Unset credential-shaped variables from the wrapped shell's environment. */
+    scrubEnv?: boolean;
+  } = {},
 ): string {
   if (!kind) return command;
   const caches = options.caches !== false ? cacheRoots() : [];
-  const roots = [...new Set([...writableRoots, ...tempRoots(), ...caches])];
+  // The temp grant is a private root (this process's, or the caller's
+  // per-run one), never all of os.tmpdir(): another run's copy under the
+  // same TMPDIR must not be writable from inside this sandbox. Tools
+  // keep working through the TMPDIR redirect applied below.
+  const tempGrant = options.tempRoot ?? privateTempRoot();
+  const roots = [...new Set([...writableRoots, tempGrant, ...caches])];
   const denyRoots = (options.denyRoots ?? []).filter((r) => {
     try {
       return fs.statSync(r).isDirectory();
@@ -201,8 +401,23 @@ export function sandboxCommand(
       return false;
     }
   });
+  const installDenyRoots = options.denyInstalls
+    ? writableRoots.flatMap((r) => INSTALL_SEGMENTS.map((seg) => path.join(realPathOrSelf(r), seg)))
+    : [];
+  const scrubPrefix = options.scrubEnv
+    ? (() => {
+        const names = Object.keys(process.env).filter((k) => CREDENTIAL_ENV_NAME.test(k));
+        return names.length > 0 ? `unset ${names.map(shellQuote).join(" ")}; ` : "";
+      })()
+    : "";
+  const wrapped = `${scrubPrefix}export TMPDIR=${shellQuote(tempGrant)}; ${command}`;
   if (kind === "seatbelt") {
-    return `/usr/bin/sandbox-exec -p ${shellQuote(seatbeltProfile(roots, options.unprotectTemp, denyRoots))} bash -c ${shellQuote(command)}`;
+    return `/usr/bin/sandbox-exec -p ${shellQuote(
+      seatbeltProfile(roots, options.unprotectTemp, denyRoots, installDenyRoots, {
+        denyCredentialReads: options.denyCredentialReads,
+        denyNetwork: options.denyNetwork,
+      }),
+    )} bash -c ${shellQuote(wrapped)}`;
   }
   // bwrap can only bind paths that exist; create the cache folders (and
   // the cargo lock file) first.
@@ -218,6 +433,7 @@ export function sandboxCommand(
   }
   const args = [
     "bwrap",
+    ...(options.denyNetwork ? ["--unshare-net"] : []),
     "--ro-bind", "/", "/",
     "--dev", "/dev",
     "--proc", "/proc",
@@ -228,8 +444,39 @@ export function sandboxCommand(
     ...protectedEntries(roots, options.unprotectTemp).flatMap((e) => (e.exists ? ["--ro-bind", e.path, e.path] : ["--tmpfs", e.path])),
     // Explicit deny roots bind read-only over any temp grant.
     ...denyRoots.flatMap((r) => ["--ro-bind", r, r]),
+    // Existing install trees bind read-only for non-installer commands
+    // (a missing one cannot be bound; the text judge covers its creation
+    // spellings on this backend).
+    ...installDenyRoots.filter((p) => {
+      try {
+        return fs.statSync(p).isDirectory();
+      } catch {
+        return false;
+      }
+    }).flatMap((p) => ["--ro-bind", p, p]),
+    // Credential stores: mask existing ones (bwrap can only overlay paths
+    // that exist — a missing store holds no credentials to read anyway).
+    ...(options.denyCredentialReads
+      ? credentialDenyPaths().flatMap((d) => {
+          try {
+            fs.lstatSync(d.path);
+          } catch {
+            return [];
+          }
+          return d.dir ? ["--tmpfs", d.path] : ["--ro-bind", "/dev/null", d.path];
+        })
+      : []),
+    // The node_modules/.cache carve-out (see the seatbelt profile).
+    ...installDenyRoots.filter((p) => {
+      if (path.basename(p) !== "node_modules") return false;
+      try {
+        return fs.statSync(path.join(p, ".cache")).isDirectory();
+      } catch {
+        return false;
+      }
+    }).flatMap((p) => ["--bind", path.join(p, ".cache"), path.join(p, ".cache")]),
     "--chdir", cwd,
-    "bash", "-c", command,
+    "bash", "-c", wrapped,
   ];
   return args.map(shellQuote).join(" ");
 }

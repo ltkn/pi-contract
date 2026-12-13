@@ -184,6 +184,14 @@ test("the builder guard refuses .git and .pi writes, judged where they land", as
   assert.match((await write("node_modules/pkg/index.js"))?.reason ?? "", /installed dependencies/);
   assert.equal((await write(".venv/lib/python3.12/site-packages/x.py"))?.block, true);
   assert.equal(await write("src/node_modules-notes.txt"), undefined, "only exact install segments block");
+  // A hardlinked existing target shares its inode with the other links
+  // (pnpm store entries, files linked from outside): editing through
+  // one link modifies them all, which no path check can see.
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src/linked.mjs"), "export const x = 1;\n");
+  fs.linkSync(path.join(dir, "src/linked.mjs"), path.join(dir, "src/alias.mjs"));
+  assert.equal((await write("src/alias.mjs"))?.block, true);
+  assert.match((await write("src/alias.mjs"))?.reason ?? "", /hardlinked/);
 });
 
 test("ct_spec refuses a contract with no Done-when lines, then freezes a real one", async () => {
@@ -513,6 +521,47 @@ test("/c:commit offers only uncommitted files and ends the contract", async () =
   assert.ok(!committed.includes("a.txt"), committed);
   assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), false, "a committed contract is no longer active");
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("/c:commit refuses a dirty submodule gitlink instead of offering it", async () => {
+  const { dir } = repoWithDoneContract();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  // A submodule whose worktree is dirty: its gitlink cannot carry the
+  // content, so the commit must refuse by name, whole set.
+  const subSrc = fs.mkdtempSync(path.join(os.tmpdir(), "contract-commit-sub-"));
+  const sg = (...args: string[]) => execFileSync("git", args, { cwd: subSrc, stdio: "pipe" });
+  sg("init", "-q");
+  sg("config", "user.email", "test@local");
+  sg("config", "user.name", "test");
+  fs.writeFileSync(path.join(subSrc, "lib.txt"), "v1\n");
+  sg("add", "-A");
+  sg("commit", "-q", "--no-verify", "-m", "subbase");
+  git("-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "sub");
+  git("commit", "-q", "--no-verify", "-m", "add sub");
+  fs.writeFileSync(path.join(dir, "sub/lib.txt"), "dirty content\n");
+  fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
+
+  const { pi, commands } = fakePi();
+  contract(pi);
+  const notes: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "s.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: (t: string) => notes.push(t),
+      select: async (_m: string, choices: string[]) => choices[0],
+      setStatus: () => {},
+    },
+    model: undefined,
+  };
+  await (commands.get("c:commit") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  assert.ok(notes.some((n) => /submodule sub has uncommitted changes/.test(n)), notes.join("\n"));
+  assert.equal(fs.existsSync(path.join(dir, ".pi/contract/active.json")), true, "the contract stays active; nothing was partially committed");
+  const committed = git("show", "--name-only", "--pretty=format:", "HEAD");
+  assert.ok(!committed.includes("a.txt"), "no partial set landed: " + committed);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(subSrc, { recursive: true, force: true });
 });
 
 test("fresh-session loaders discover no project extensions, only the inline guard", async () => {
