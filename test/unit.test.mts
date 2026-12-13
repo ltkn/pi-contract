@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, effectiveCaseCount, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, isConfigLike, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
+import { acquireGateLock, compileFailure, computeTreeHash, countAssertions, countTestCases, effectiveCaseCount, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, isConfigLike, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests, weakeningIssue } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, forgetDecidedCommands } from "../extensions/contract/dialog.ts";
@@ -3685,7 +3685,8 @@ test("shell-variable vs environment visibility for printenv and payloads", () =>
   assert.equal(commandRisk("unset API_KEY; echo $API_KEY", opts), undefined);
   assert.equal(commandRisk("K=$API_KEY; unset K; echo $K", opts), undefined);
   assert.equal(commandRisk("declare -x K=hello; echo done", opts), undefined, "-x marks exported, does not print");
-  assert.match(commandRisk("declare -p PATH >/dev/null; echo done", opts)?.reason ?? "", /exported shell variables/);
+  assert.equal(commandRisk("declare -p PATH >/dev/null; echo done", opts), undefined, "stdout to /dev/null reaches no transcript");
+  assert.match(commandRisk("declare -p PATH; echo done", opts)?.reason ?? "", /exported shell variables/);
   // Declare-created vars never reach a payload child.
   assert.equal(commandRisk("declare A=$API_KEY; bash -c 'A=hello B=$A printenv B'", opts), undefined);
   assert.equal(envLeakReason("declare A=$API_KEY; bash -c 'A=hello B=$A printenv B'"), undefined);
@@ -3751,4 +3752,76 @@ test("a missing sibling repository refuses the gate by name instead of throwing"
   assert.equal(gate.ok, false);
   assert.ok(gate.failures.some((f) => f.includes("../sib") && f.includes("does not exist")), gate.failures.join("\n"));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("env -S implements the full BSD escape/comment grammar", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.match(commandRisk("env -S'bash -c \"sudo true\" \\#junk'", opts)?.reason ?? "", /sudo/);
+  assert.match(commandRisk("env -S'bash -c \"sudo true\"\\cignored'", opts)?.reason ?? "", /sudo/, "\\c truncates the split string");
+  assert.match(commandRisk("env -S'printenv\\_API_KEY'", opts)?.reason ?? "", /print the environment/, "\\_ separates unquoted");
+  assert.equal(commandRisk("env -S'echo \\`sudo'", opts), undefined, "\\` is an invalid sequence: nothing runs");
+  assert.equal(commandRisk("env -S'echo \\q'", opts), undefined);
+  assert.equal(commandRisk("env -S'echo ${API_KEY:-x}'", opts), undefined, "operator forms are errors in BSD env -S");
+  assert.equal(commandRisk("env -S'echo $API_KEY'", opts), undefined, "bare $VAR errors");
+  assert.equal(commandRisk("env -S\"echo '$API_KEY'\"", opts), undefined, "single-quoted $ is literal");
+  assert.match(commandRisk("env -S'echo ${API_KEY}'", opts)?.reason ?? "", /credential variable/, "braced expansion is live");
+  assert.match(commandRisk("env -S'bash -c \"echo A\\\nB; sudo true\"'", opts)?.reason ?? "", /sudo/, "backslash + actual newline passes through");
+});
+
+test("Swift Set parameters canonicalize by declared type; ordered arrays do not", () => {
+  const src = [
+    "@Test(arguments: [[\"b\", \"a\"], [\"a\", \"b\"]]) func setArg(s: Set<String>) { #expect(!s.isEmpty) }",
+    "@Test(arguments: [[1, 2], [2, 1]]) func arrArg(a: [Int]) { #expect(!a.isEmpty) }",
+  ].join("\n");
+  const setParams = declaredSetParams(src);
+  assert.ok(setParams.has("s"), [...setParams].join(","));
+  assert.ok(!setParams.has("a"));
+  const row = (v: string) => `\u2718 Test setArg(s:) recorded an issue with 1 argument s \u2192 ${v} at PTests.swift:1:1: Expectation failed`;
+  assert.equal(failingTests(row('["b", "a"]'), setParams)[0]?.id, failingTests(row('["a", "b"]'), setParams)[0]?.id, "set row identity is order-stable");
+  assert.notEqual(failingTests(row('["b", "a"]'))[0]?.id, failingTests(row('["a", "b"]'))[0]?.id, "without type knowledge the printings stay distinct");
+  const tupleRow = (v: string) => `\u2718 Test tup(t:) recorded an issue with 1 argument t \u2192 ${v} at PTests.swift:1:1: Expectation failed`;
+  assert.equal(
+    failingTests(tupleRow('(["a": 1, "b": 2], ["d": 4, "c": 3])'))[0]?.id,
+    failingTests(tupleRow('(["b": 2, "a": 1], ["c": 3, "d": 4])'))[0]?.id,
+    "second dictionary in a tuple canonicalizes too",
+  );
+  const tupleArr = (v: string) => `\u2718 Test tup(t:) recorded an issue with 1 argument t \u2192 ${v} at PTests.swift:1:1: Expectation failed`;
+  assert.notEqual(failingTests(tupleArr("([1, 2], [3])"))[0]?.id, failingTests(tupleArr("([2, 1], [3])"))[0]?.id, "ordered arrays inside tuples stay distinct");
+});
+
+test("an abort at build leaves no phantom check failures behind", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { build: "node --check src/app.mjs", test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const controller = new AbortController();
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, {
+    reportedTests: ["test/add.test.mjs"],
+    signal: controller.signal,
+    onProgress: (m) => {
+      if (m.includes("gate: build")) controller.abort();
+    },
+  });
+  assert.deepEqual(gate.failures, ["gate aborted"], gate.failures.join("\n"));
+  assert.equal(gate.checks.find((c) => c.check === "tests")?.detail, "aborted");
+  assert.equal(gate.checks.find((c) => c.check === "fail-before")?.status, "skipped");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("print-class leaks respect stdout-to-null redirects and unset tracking", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  assert.equal(commandRisk("declare -p PATH >/dev/null; echo done", opts), undefined);
+  assert.match(commandRisk("declare -p PATH; echo done", opts)?.reason ?? "", /exported shell variables/);
+  assert.equal(commandRisk("env -i printenv >/dev/null", opts), undefined);
+  assert.match(commandRisk("env -i printenv", opts)?.reason ?? "", /print the environment/, "bare env still dumps (cleared flag does not suppress the dump itself)");
 });

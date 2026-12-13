@@ -420,11 +420,22 @@ function splitShellWords(text: string): string[] | null {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (quote === "'") {
-      if (ch === "\\" && text[i + 1] === "'") {
-        cur += "'";
+      if (ch === "\\" && (text[i + 1] === "'" || text[i + 1] === "\\")) {
+        // Pair-consumed escapes inside single quotes: \' is a literal
+        // quote (string continues), \\ collapses to one backslash and
+        // the following char is read fresh (`'A\\'B'` unterminates in
+        // real env — pair consumption is what makes that an error).
+        cur += text[i + 1];
         has = true;
         i++;
       } else if (ch === "'") quote = undefined;
+      else if (ch === "$" && text[i + 1] !== "{") {
+        // Bare $VAR in single quotes is literal text in real env -S
+        // (only ${VAR} expands, everywhere) — inert placeholder so
+        // downstream varRefs does not read it as a live reference.
+        cur += DOLLAR;
+        has = true;
+      } else if (ch === "$" && !text.slice(i).includes("}")) return null;
       else cur += ch;
       continue;
     }
@@ -453,6 +464,14 @@ function splitShellWords(text: string): string[] | null {
         i++;
         continue;
       }
+      if (/\s/.test(next)) {
+        // Backslash + an ACTUAL whitespace character passes through as
+        // that character (line continuation semantics in real env -S).
+        cur += next;
+        has = true;
+        i++;
+        continue;
+      }
       const rep = ESCAPES[next];
       if (rep === undefined) return null;
       cur += rep;
@@ -461,9 +480,13 @@ function splitShellWords(text: string): string[] | null {
       continue;
     }
     if (ch === "$") {
-      if (text[i + 1] !== "{" || !text.slice(i).includes("}")) return null;
-      cur += ch;
+      // Only the exact `${VARNAME}` form expands in BSD env -S; every
+      // operator form (${VAR:-x}…) and bare form is a hard error.
+      const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(text.slice(i));
+      if (!m) return null;
+      cur += m[0];
       has = true;
+      i += m[0].length - 1;
       continue;
     }
     if (quote === '"') {
@@ -1064,13 +1087,17 @@ function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void
  */
 function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): string | undefined {
   const { verb, args } = peeled;
+  // Stdout redirected to /dev/null reaches no transcript: print-class
+  // leaks below are suppressed for it (a later cat of a real file is
+  // still judged on its own segment).
+  const stdoutToNull = seg.redirects.some((r) => (r.op === ">" || r.op === ">>") && r.target === "/dev/null");
   // `printenv` with only named, ordinary variables prints exactly those
   // (`printenv PATH` is routine toolchain debugging, like reading
   // process.env.NODE_ENV); bare or flag forms dump everything. A name
   // whose tracked assignment derived from a credential (`K=$API_KEY`)
   // prints the credential under an ordinary name — the same derived
   // state the print-verb branch consults.
-  if (verb === "printenv") {
+  if (!stdoutToNull && verb === "printenv") {
     // A named variable prints its credential value unless the tracked
     // state says otherwise: derived-tracked, or credential-named and
     // not explicitly unset/cleared (`env -u API_KEY …`, `env -i …` print
@@ -1101,11 +1128,12 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
       });
     if (!namedOnly) return "would print the environment (which may include credentials)";
   }
-  if (verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
+  if (!stdoutToNull && verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
     return "would print the environment (which may include credentials)";
   }
   if (verb === "set" && args.length === 0) return "would print shell variables";
   if (
+    !stdoutToNull &&
     (verb === "export" || verb === "declare" || verb === "typeset") &&
     (args.length === 0 ||
       args.some((w) => /^-[a-z]*p/.test(w)) ||
@@ -1137,7 +1165,7 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
     const parts = w.split("/");
     if (parts.length > 1 && parts.includes("environ")) return "would read a process environment file";
   }
-  if (verb && PRINT_VERBS.has(verb)) {
+  if (!stdoutToNull && verb && PRINT_VERBS.has(verb)) {
     for (const a of args) {
       if (
         varRefs(a).some((name) =>
@@ -1155,7 +1183,7 @@ function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): str
   if (ENV_PRINT_WORD.test(payload)) {
     const wholeEnv = /(os\.environ|process\.env)(?![\w.\[])/.test(payload);
     const named = [...payload.matchAll(/(?:environ\s*\[\s*['"]|env\.|getenv\(\s*['"])([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
-    if (wholeEnv || named.some(isCredentialVar)) return "would print environment values (which may include credentials)";
+    if (!stdoutToNull && (wholeEnv || named.some(isCredentialVar))) return "would print environment values (which may include credentials)";
   }
   return undefined;
 }

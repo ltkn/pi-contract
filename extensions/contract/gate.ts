@@ -900,7 +900,7 @@ function outputFile(p: string): string {
  * only a file (a suite that died loading) yields none either — no named
  * test ran. Pure.
  */
-export function failingTests(output: string): FailingTest[] {
+export function failingTests(output: string, setParams?: ReadonlySet<string>): FailingTest[] {
   const byKey = new Map<string, FailingTest>();
   const add = (rawId: string, file?: string) => {
     const id = cleanTestName(rawId);
@@ -1001,11 +1001,14 @@ export function failingTests(output: string): FailingTest[] {
       // baseline and today runs — a false proof (verified: same dict
       // row prints in different orders across two real swift runs).
       const rawValues = /arguments?\s+(.+)\s+at\s+\S+:\d+:\d+:/.exec(t)?.[1];
-      // Canonicalize ONLY dictionary-shaped brackets (top-level `k: v`
-      // pairs), recursively: Dictionary/Set printings are hash-seed
-      // ordered per process, while arrays/tuples are ordered data —
-      // sorting those collapses distinct rows ([1, 2] vs [2, 1]) into
-      // false FAILs, and brackets inside string literals are inert.
+      // Canonicalize hash-ordered printings only: dictionary-shaped
+      // brackets (top-level `k: v` pairs) and brackets whose owning
+      // parameter is declared `Set<…>` (plumbed via setParams — output
+      // alone cannot tell a Set from an Array, and sorting ordered
+      // arrays collapses distinct rows). Applied to EVERY bracket
+      // group in the part (a tuple's second dictionary counts too),
+      // recursively, quote-aware so brackets inside string literals
+      // are inert.
       const hasTopLevelColon = (e: string): boolean => {
         let quote: string | undefined;
         let depth = 0;
@@ -1023,29 +1026,46 @@ export function failingTests(output: string): FailingTest[] {
         }
         return false;
       };
-      const canonPart = (part: string): string => {
-        let quote: string | undefined;
-        let bracket = -1;
-        for (let i = 0; i < part.length; i++) {
-          const ch = part[i];
-          if (quote) {
-            if (ch === "\\") i++;
-            else if (ch === quote) quote = undefined;
-            continue;
+      const canonPart = (part: string, forceSort = false): string => {
+        let result = "";
+        let rest = part;
+        for (;;) {
+          let quote: string | undefined;
+          let bracket = -1;
+          for (let i = 0; i < rest.length; i++) {
+            const ch = rest[i];
+            if (quote) {
+              if (ch === "\\") i++;
+              else if (ch === quote) quote = undefined;
+              continue;
+            }
+            if (ch === "'" || ch === '"') quote = ch;
+            else if (ch === "[") {
+              bracket = i;
+              break;
+            }
           }
-          if (ch === "'" || ch === '"') quote = ch;
-          else if (ch === "[") {
-            bracket = i;
+          if (bracket < 0) {
+            result += rest;
             break;
           }
+          const end = balancedEnd(rest, bracket);
+          const elems = topLevelParts(rest.slice(bracket + 1, end - 1)).map((e) => canonPart(e.trim()));
+          const ordered = forceSort || (elems.length > 0 && elems.every(hasTopLevelColon)) ? [...elems].sort() : elems;
+          result += rest.slice(0, bracket) + `[${ordered.join(", ")}]`;
+          rest = rest.slice(end);
         }
-        if (bracket < 0) return part;
-        const end = balancedEnd(part, bracket);
-        const elems = topLevelParts(part.slice(bracket + 1, end - 1)).map((e) => canonPart(e.trim()));
-        const ordered = elems.length > 0 && elems.every(hasTopLevelColon) ? [...elems].sort() : elems;
-        return part.slice(0, bracket) + `[${ordered.join(", ")}]` + part.slice(end);
+        return result;
       };
-      const values = rawValues ? topLevelParts(rawValues).map((p) => canonPart(p.trim())).join(", ") : undefined;
+      const values = rawValues
+        ? topLevelParts(rawValues)
+            .map((p) => {
+              const part = p.trim();
+              const label = /^([A-Za-z_]\w*)\s*→/.exec(part)?.[1] ?? "";
+              return canonPart(part, setParams?.has(label) ?? false);
+            })
+            .join(", ")
+        : undefined;
       add(`${m[1]}${labels}${values ? `[${values}]` : ""}`);
       continue;
     }
@@ -1160,6 +1180,30 @@ export function declaredTestNames(text: string): Set<string> {
 }
 
 /**
+ * Argument labels whose declared Swift type is `Set<…>` in this text.
+ * Set printings are hash-seed ordered per process exactly like
+ * Dictionary printings, so their elements canonicalize in row
+ * identities — but output alone cannot tell a Set from an Array, and
+ * sorting arrays would collapse distinct ordered rows. The declared
+ * type is the only sound distinguisher. Pure (balanced-paren scan).
+ */
+export function declaredSetParams(text: string): Set<string> {
+  const labels = new Set<string>();
+  const src = stripComments(text);
+  for (const m of src.matchAll(/\bfunc\s+\w+\s*\(/g)) {
+    const open = m.index + m[0].length - 1;
+    const end = balancedEnd(src, open);
+    for (const p of topLevelParts(src.slice(open + 1, end - 1))) {
+      const pm = /^\s*(?:([A-Za-z_]\w*)\s+)?([A-Za-z_]\w*)\s*:\s*(.+)$/s.exec(p.trim());
+      if (!pm) continue;
+      const label = pm[1] && pm[1] !== "_" ? pm[1] : pm[2];
+      if (/^(Swift\.)?Set\s*</.test(pm[3].trim())) labels.add(label);
+    }
+  }
+  return labels;
+}
+
+/**
  * The parsed failures belonging to one test file: named by the output itself
  * (path or basename), by a test name the file declares, or by the class its
  * filename names (JUnit). When the output *does* attribute a failure to a
@@ -1265,6 +1309,8 @@ export function failBeforeVerdict(args: {
   changedFiles: readonly string[];
   /** Identifiers today's changed sources declare (the surface this change provides), for missing-surface attribution. */
   providedNames?: ReadonlySet<string>;
+  /** Swift argument labels declared `Set<…>` in the proved file: their bracket printings canonicalize like dictionaries. */
+  setParams?: ReadonlySet<string>;
 }): { proved: boolean; reason: FailBeforeReason; loadFile?: string; surfaceName?: string } {
   const { run, baseline } = args;
   if (run.timedOut) return { proved: false, reason: "timeout" };
@@ -1284,13 +1330,13 @@ export function failBeforeVerdict(args: {
     run.exitCode !== 0 ? loadFailureFile(run.output, args.addedFiles, args.changedFiles) : undefined;
   if (loadFile) return { proved: false, reason: "load", loadFile };
   if (compileFailure(run.output)) return { proved: false, reason: "compile" };
-  const mine = failingForFile(failingTests(run.output), args.rel, args.declaredNames);
+  const mine = failingForFile(failingTests(run.output, args.setParams), args.rel, args.declaredNames);
   // Baseline delta: an identity already failing in the no-overlay baseline
   // (same leaf, file-compatible — attributed to the same file or to
   // neither) lends no proof, whatever name this file declares. A failure
   // the baseline attributes to a *different* file is a different identity
   // and stays a delta when this file's run attributes it here.
-  const baselineFailures = args.baselineFailures ?? failingTests(baseline.output);
+  const baselineFailures = args.baselineFailures ?? failingTests(baseline.output, args.setParams);
   const beyondBaseline = (f: FailingTest): boolean =>
     !baselineFailures.some((b) => {
       if (failingKey(b.id) !== failingKey(f.id)) return false;
@@ -1314,7 +1360,7 @@ export function failBeforeVerdict(args: {
     (baselineFailures.length === 0 &&
       !ASSERT_SIGNATURE.test(baseline.output) &&
       !compileFailure(baseline.output));
-  const fallback = baselineClean && failingTests(run.output).length === 0 && assertionSignature;
+  const fallback = baselineClean && failingTests(run.output, args.setParams).length === 0 && assertionSignature;
   return fresh || subset || fallback
     ? { proved: true, reason: "proved" }
     : { proved: false, reason: "unattributed" };
@@ -2012,7 +2058,7 @@ async function runGateInner(
         const stackBit = stacks.length > 1 ? { stack: stackLabel } : {};
         if (!command) {
           checks.push({ check, repo: repo.rel, ...stackBit, status: "not configured" });
-          return { ok: true, ran: false, timedOut: false };
+          return { ok: true, ran: false, timedOut: false, aborted: false };
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
         const r = await runShell(sandboxCommand(command, copyRoot, [copyRoot]), copyRoot, { timeoutSec, signal, env });
@@ -2028,7 +2074,7 @@ async function runGateInner(
           ...(r.aborted ? { detail: "aborted" } : {}),
         });
         if (!ok && !r.aborted) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
-        return { ok, ran: true, timedOut: r.timedOut ?? false };
+        return { ok, ran: true, timedOut: r.timedOut ?? false, aborted: r.aborted ?? false };
       };
       // Every detected stack builds/tests/lints on its own account; a repo
       // with no detected stack at all keeps the single not-configured pass.
@@ -2043,8 +2089,9 @@ async function runGateInner(
           await runInCopy("lint", stack.label, stack.commands.lint);
         } else {
           testsBlocked = true;
-          checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
-          checks.push({ check: "lint", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: "the build failed" });
+          const blockedDetail = built.aborted ? "aborted" : "the build failed";
+          checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: blockedDetail });
+          checks.push({ check: "lint", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: blockedDetail });
         }
       }
 
@@ -2255,7 +2302,12 @@ async function runGateInner(
                 }
               } else {
                 const baseline = await runSuite();
-                const baselineFailures = failingTests(baseline.output);
+                const setParams = new Set<string>();
+                for (const rel of groupFiles) {
+                  const t = readTextFile(repo.root, rel);
+                  if (t) for (const l of declaredSetParams(t)) setParams.add(l);
+                }
+                const baselineFailures = failingTests(baseline.output, setParams);
                 const baselineDead =
                   compileFailure(baseline.output) || loadFailureFile(baseline.output, addedFiles, changed) !== undefined;
                 for (const rel of uncached) {
@@ -2315,6 +2367,7 @@ async function runGateInner(
                         addedFiles,
                         changedFiles: changed,
                         providedNames,
+                        setParams,
                       });
                       outcome = verdict.proved
                         ? verdict.reason === "missing-surface"
@@ -2368,9 +2421,9 @@ async function runGateInner(
           check: "fail-before",
           repo: repo.rel,
           ...(stacks.length > 1 ? { stack: stackLabel } : {}),
-          status: allProved ? "passed" : "failed",
+          status: signal?.aborted ? "skipped" : allProved ? "passed" : "failed",
           command: testCommand,
-          ...(uncached.length === 0 ? { detail: "cached proof" } : {}),
+          ...(signal?.aborted ? { detail: "aborted" } : uncached.length === 0 ? { detail: "cached proof" } : {}),
         });
       } // groups loop
       } // toProve.length > 0
