@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readAt } from "./git.ts";
 import type { StackCommands } from "./stack.ts";
 
 export type AdapterReportFormat = "junit" | "json" | "vitest-json" | "jest-json";
@@ -50,7 +51,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function validRelPath(value: string): boolean {
-  if (!value || value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:/.test(value)) return false;
+  if (!value || /[\0-\x1f]/.test(value) || value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:/.test(value)) return false;
   const parts = value.split(/[\\/]/);
   return parts.every((p) => p !== ".." && p !== "") && value !== ".";
 }
@@ -204,7 +205,33 @@ export function adapterHarness(adapter: Adapter | undefined, rel: string): boole
 }
 
 export function adapterInstrument(adapter: Adapter | undefined, rel: string): boolean {
+  // The adapter file itself is a measurement instrument: it declares the
+  // commands, test ownership and report format the gate trusts. Editing it
+  // must fail the gate like any other changed runner config until the
+  // human approves its bytes, never silently redefine measurement.
+  if (rel === ADAPTER_FILE) return true;
   return adapter ? adapterMatchesAny(adapter.instruments, rel) : false;
+}
+
+/**
+ * Whether the explicit adapter at `root` is trusted for the attended shell
+ * guards: it must match the contract base byte-for-byte. A builder editing
+ * or adding contract.adapter.json mid-build cannot mint itself the shell
+ * trust (no risk dialog, no env scrub) — only a committed adapter the
+ * contract froze keeps it.
+ */
+export async function adapterTrustedAtBase(root: string, baseSha: string | null | undefined): Promise<boolean> {
+  if (!baseSha || !/^[0-9a-f]{7,40}$/.test(baseSha)) return false;
+  if (!fs.existsSync(adapterPath(root))) return false;
+  try {
+    const baseText = await readAt(root, baseSha, ADAPTER_FILE);
+    if (baseText === null) return false;
+    const current = fs.readFileSync(adapterPath(root), "utf8");
+    if (current !== baseText) return false;
+    return loadAdapter(root).adapter !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 export function adapterStackOwnsTest(stack: AdapterStack, rel: string): boolean {

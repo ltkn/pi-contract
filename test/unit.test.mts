@@ -3999,6 +3999,7 @@ test("isInstrument covers runner configs the narrow manifest set missed", () => 
   assert.equal(isInstrument("src/app.ts"), false);
   assert.equal(isInstrument("test/app.test.ts"), false);
   assert.equal(isInstrument("src/config.ts"), false, "application config modules are not measurement instruments");
+  assert.equal(isInstrument("contract.adapter.json"), true, "the project adapter declares what the gate measures, so it is an instrument");
 });
 
 test("risk.simple marks single commands and rejects compounds, pipes and payloads", () => {

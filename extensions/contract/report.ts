@@ -24,13 +24,29 @@ export interface StructuredReport {
   tests: ReportTest[];
 }
 
+/** Deepest-existing-prefix canonical path: symlinked roots (macOS /var vs /private/var) compare equal. */
+function canonicalPath(p: string): string {
+  const rest: string[] = [];
+  let cur = p;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(cur), ...rest.reverse());
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return p;
+      rest.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function normalizeFile(value: string, root?: string): string | undefined {
   let file = value.trim().replace(/\\/g, "/");
   if (!file) return undefined;
   if (path.isAbsolute(file)) {
     if (!root) return undefined;
-    const rel = path.relative(root, file).split(path.sep).join("/");
-    if (!rel || rel.startsWith("../")) return undefined;
+    const rel = path.relative(canonicalPath(root), canonicalPath(file)).split(path.sep).join("/");
+    if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return undefined;
     file = rel;
   }
   file = path.posix.normalize(file).replace(/^\.\//, "");
@@ -58,7 +74,21 @@ function parseAttrs(raw: string): Map<string, string> {
 }
 
 export function parseJUnitReport(xml: string, root?: string): StructuredReport | undefined {
-  if (!/<testsuites?[\s>]/.test(xml)) return undefined;
+  const trimmed = xml.trim();
+  const rootMatch = /<\s*(testsuites?)(?=[\s/>])[^>]*>/i.exec(trimmed);
+  if (!rootMatch) return undefined;
+  const rootTag = rootMatch[1].toLowerCase();
+  const rootOpen = rootMatch[0];
+  if (/\/\s*>$/.test(rootOpen)) {
+    const declared = parseAttrs(rootOpen).get("tests");
+    if (declared !== undefined && /^\d+$/.test(declared.trim()) && Number(declared.trim()) !== 0) return undefined;
+    return { tests: [] };
+  }
+  // A partial report (runner killed mid-write, truncated file) can end in
+  // the middle of the suite: accepting its testcases would drop the tests
+  // not written yet, and a dropped base test is a false new failure.
+  // Require the root element to close at the end of the document.
+  if (!new RegExp(`<\\s*/\\s*${rootTag}\\s*>$`, "i").test(trimmed)) return undefined;
   const tests: ReportTest[] = [];
   let current: ReportTest | undefined;
   const tagRe = /<\s*(\/?)([A-Za-z_][\w.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
@@ -73,8 +103,12 @@ export function parseJUnitReport(xml: string, root?: string): StructuredReport |
         current = undefined;
       } else {
         const attrs = parseAttrs(m[3]);
-        const className = attrs.get("classname") || undefined;
-        const file = attrs.get("file") ? normalizeFile(attrs.get("file") as string, root) : undefined;
+        let className = attrs.get("classname") || undefined;
+        let file = attrs.get("file") ? normalizeFile(attrs.get("file") as string, root) : undefined;
+        if (!file && className && path.isAbsolute(className.trim())) {
+          file = normalizeFile(className.trim(), root);
+          if (file) className = undefined;
+        }
         current = {
           name: attrs.get("name") ?? "",
           ...(file ? { file } : {}),
@@ -92,6 +126,11 @@ export function parseJUnitReport(xml: string, root?: string): StructuredReport |
       current.status = "skipped";
     }
   }
+  // `tests` on the root element is the runner's own count: when present it
+  // must match the testcases parsed, so a report that closed early (or
+  // omitted testcases) is refused rather than read as a smaller suite.
+  const declared = parseAttrs(rootOpen).get("tests");
+  if (declared !== undefined && /^\d+$/.test(declared.trim()) && Number(declared.trim()) !== tests.length) return undefined;
   return { tests: tests.filter((t) => t.name.trim().length > 0) };
 }
 
@@ -127,16 +166,18 @@ function parseRunnerJsonReport(raw: unknown, root?: string): StructuredReport | 
   for (const result of results) {
     if (!result || typeof result !== "object" || Array.isArray(result)) return undefined;
     const r = result as Record<string, unknown>;
-    const file = typeof r.name === "string" ? normalizeFile(r.name, root) : undefined;
+    if (typeof r.name !== "string" || !r.name.trim()) return undefined;
+    const file = normalizeFile(r.name, root);
+    if (!file) return undefined;
     const assertions = r.assertionResults;
-    if (!Array.isArray(assertions)) continue;
+    if (!Array.isArray(assertions)) return undefined;
     for (const assertion of assertions) {
       if (!assertion || typeof assertion !== "object" || Array.isArray(assertion)) return undefined;
       const a = assertion as Record<string, unknown>;
       const name = typeof a.fullName === "string" && a.fullName.trim() ? a.fullName.trim() : typeof a.title === "string" ? a.title.trim() : "";
       const status = statusOf(a.status);
       if (!name || !status) return undefined;
-      tests.push({ name, status, ...(file ? { file } : {}) });
+      tests.push({ name, status, file });
     }
   }
   return { tests };
@@ -175,8 +216,16 @@ function fileMatches(candidate: string, rel: string): boolean {
   return candidate === rel || candidate.endsWith(`/${rel}`) || rel.endsWith(`/${candidate}`);
 }
 
+const FILE_EXT = /\.(?:[cm]?[jt]sx?|mts|cts|py|pyi|java|kt|kts|scala|groovy|cs|rs|go|rb|php|swift|m|mm|c|cc|cpp|cxx|h|hpp|fs|fsx|vb)$/;
+
 function classFileCandidate(className: string): string {
-  return className.trim().split(".").join("/");
+  const trimmed = className.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  // Vitest/Jest JUnit classnames are repo-relative file paths (dots in
+  // `add.test.ts` are part of the filename); Python/Java classnames are
+  // dot-separated package+class names. Never turn the dots of a file path
+  // into directories.
+  if (trimmed.includes("/") || FILE_EXT.test(trimmed)) return trimmed;
+  return trimmed.split(".").join("/");
 }
 
 export function testMatchesFile(test: ReportTest, rel: string): boolean {
@@ -185,7 +234,17 @@ export function testMatchesFile(test: ReportTest, rel: string): boolean {
   if (test.className) {
     const candidate = classFileCandidate(test.className);
     const stem = stripExt(normalized);
-    return candidate === stem || candidate === normalized || candidate.startsWith(`${stem}/`) || stem.startsWith(`${candidate}/`);
+    const suffixMatch = (a: string, b: string): boolean => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+    // Package/class names may carry a source-root prefix on the file side
+    // (`src/test/java/com/example/CalcTest.java`), and class names under a
+    // test file may add a class segment after its stem (`tests/test_calc.py`
+    // + `tests.test_calc.CalcTest`).
+    return (
+      suffixMatch(candidate, stem) ||
+      suffixMatch(candidate, normalized) ||
+      candidate.startsWith(`${stem}/`) ||
+      stem.startsWith(`${candidate}/`)
+    );
   }
   return false;
 }

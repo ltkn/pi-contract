@@ -46,16 +46,23 @@ programmatic gate decide "done" (`ct_done`).
   `tests` globs, optional `report` `{format, path}`), `harness` globs and
   `instruments` globs. When present, stack detection, harness overlay,
   instrument pinning and fail-before use exactly these declarations (no
-  name heuristics); malformed adapters fail by name. Auto-detection remains
-  only as the legacy starter path when no adapter file exists.
+  name heuristics); malformed adapters fail by name. The adapter file is
+  itself an instrument (editing it fails the gate until approved), and
+  plan/builder shell trust requires the adapter to match the contract base
+  byte-for-byte. Auto-detection remains only as the legacy starter path
+  when no adapter file exists.
 - `report.ts` — structured test reports (JUnit XML, generic Contract JSON
   `{tests:[{file,name,status}]}`, Vitest/Jest JSON) and the report-only
   fail-before rule (`failBeforeFromReports`): failed identities come from
-  reports written at `$CONTRACT_REPORT`, never from stdout grammar. A
-  runner without a report proves nothing at fail-before; a new failing test
-  on base proves strong, a pre-existing file with no test-count growth and
-  no new failure is weak preservation, and a new file passing on base is
-  unproved.
+  reports written at `$CONTRACT_REPORT`, never from stdout grammar. Absolute
+  paths compare canonical roots (macOS `/var` vs `/private/var`); JUnit
+  classnames attribute by path for Vitest, package suffix for Java and
+  class suffix for Python. Truncated, unclosed or count-mismatched JUnit
+  reports and malformed Vitest/Jest JSON fail closed (no smaller suite is
+  read from them). A runner without a report proves nothing at fail-before;
+  a new failing test on base proves strong, a pre-existing file with no
+  test-count growth and no new failure is weak preservation, and a new file
+  passing on base is unproved.
 - `gate.ts` — per contract repository (adapter repos use their declared
   stacks/harness/instruments and structured reports; legacy repos keep the
   starter heuristics): format check in a throwaway copy
@@ -212,7 +219,8 @@ programmatic gate decide "done" (`ct_done`).
   Projects with `contract.adapter.json` are explicit trusted projects: plan
   and builder shells skip the shell-risk table, dialog and env scrub and
   only redirect private caches (Pi's own shell/tool permissions are the
-  boundary).
+  boundary) — only while the adapter matches the contract base
+  byte-for-byte, so a builder-written adapter cannot mint that trust.
 - `prompts.ts` — every prompt Contract sends.
 
 Tests: `npm run check` (strict typecheck + `node --test`). `test/fake-sdk.mjs`

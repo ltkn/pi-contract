@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadAdapter } from "./adapter.ts";
+import { adapterTrustedAtBase } from "./adapter.ts";
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
@@ -212,8 +212,10 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     // Explicit adapter projects trust the host: the builder shell runs
     // unjudged (no shell-dialog risk class, no env scrub), with only
     // private tool caches redirected; legacy projects keep the risk table
-    // and hygiene prefix.
-    const adapterProject = loadAdapter(ctx.cwd).adapter !== undefined;
+    // and hygiene prefix. Only the adapter frozen at the contract base is
+    // trusted — a builder-written contract.adapter.json cannot mint itself
+    // the shell trust mid-build.
+    const adapterProject = await adapterTrustedAtBase(ctx.cwd, activeNow?.baseSha ?? null);
     const risk = adapterProject
       ? undefined
       : commandRisk(command, {

@@ -17,7 +17,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { loadAdapter } from "./adapter.ts";
+import { adapterTrustedAtBase } from "./adapter.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
 import { INSTALL_SEGMENTS, deleteBaseRefs, freezeBase, repoProblem } from "./git.ts";
@@ -747,16 +747,19 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (ev.toolName !== "bash") return undefined;
     defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
-    const repos = measuredRepos(ctx, readActive(ctx.cwd));
-    const writableRoots = repos.map((r) => r.root);
-    // Snapshot before any dialog: an approved command is measured too.
-    if (ev.toolCallId) treesBefore.set(ev.toolCallId, snapshotTrees(repos));
     // An explicit contract.adapter.json project trusts the host: its
     // attended shell runs unjudged (no shell-dialog risk class, no env
     // scrub — Pi's own shell/tool permissions are the boundary), with only
-    // private tool caches redirected. Legacy projects keep the risk table
+    // private tool caches redirected. The adapter must be the one frozen
+    // at the contract base: a planner/builder-written adapter cannot mint
+    // that trust for its own shell. Legacy projects keep the risk table
     // and hygiene prefix.
-    const adapterProject = loadAdapter(ctx.cwd).adapter !== undefined;
+    const activeNow = readActive(ctx.cwd);
+    const repos = measuredRepos(ctx, activeNow);
+    const writableRoots = repos.map((r) => r.root);
+    // Snapshot before any dialog: an approved command is measured too.
+    if (ev.toolCallId) treesBefore.set(ev.toolCallId, snapshotTrees(repos));
+    const adapterProject = await adapterTrustedAtBase(ctx.cwd, activeNow?.baseSha ?? null);
     const risk = adapterProject
       ? undefined
       : commandRisk(command, {

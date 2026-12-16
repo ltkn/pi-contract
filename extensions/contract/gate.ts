@@ -41,7 +41,7 @@ import {
 import { cacheEnvFor, cacheRedirectPrefix, envNameAllowed, privateTempRoot, shellQuote } from "./execenv.ts";
 import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
 import { assertStateFileContained, changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
-import { adapterHarness, adapterInstrument, adapterMatchesAny, adapterReportPath, loadAdapter, type Adapter } from "./adapter.ts";
+import { ADAPTER_FILE, adapterHarness, adapterInstrument, adapterMatchesAny, adapterReportPath, loadAdapter, type Adapter } from "./adapter.ts";
 import { failBeforeFromReports, readStructuredReport } from "./report.ts";
 
 export interface CheckOutcome {
@@ -1392,6 +1392,7 @@ const INSTRUMENT_EXTRA_NAMES = new Set([
  * the gate (see runGateInner); approved ones are pinned by hash.
  */
 export function isInstrument(rel: string): boolean {
+  if (rel === ADAPTER_FILE) return true;
   const base = rel.split("/").pop() ?? rel;
   const lower = base.toLowerCase();
   return (
@@ -2337,6 +2338,12 @@ async function runGateInner(
         const report = check === "tests" ? stack?.report : undefined;
         const reportFile = report ? adapterReportPath(copyRoot, report) : undefined;
         if (report && reportFile) {
+          if (parentEscapesBoundary(copyRoot, reportFile)) {
+            const detail = `the declared report path ${report.path} escapes the gate copy through a symlinked parent — remove the symlink so the runner writes its report inside the copy`;
+            checks.push({ check, repo: repo.rel, ...stackBit, status: "failed", command, detail });
+            failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
+            return { ok: false, aborted: false };
+          }
           fs.mkdirSync(path.dirname(reportFile), { recursive: true });
           fs.rmSync(reportFile, { force: true });
         }
@@ -2712,27 +2719,39 @@ async function runGateInner(
                 }
               } else {
                 const reportPath = structuredReport ? adapterReportPath(baseRoot, structuredReport) : undefined;
-                const suiteEnv = structuredReport && reportPath
+                const reportEscapes = Boolean(reportPath && parentEscapesBoundary(baseRoot, reportPath));
+                const suiteEnv = structuredReport && reportPath && !reportEscapes
                   ? { ...baseEnv, CONTRACT_REPORT: reportPath, CONTRACT_REPORT_FORMAT: structuredReport.format, CONTRACT_REPORT_PATH: structuredReport.path }
                   : baseEnv;
-                if (reportPath) {
+                if (reportPath && !reportEscapes) {
                   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
                   fs.rmSync(reportPath, { force: true });
                 }
-                const baseline = await runSuite(suiteEnv);
-                const baseReport = structuredReport && reportPath
+                const baseline: ShellResult = reportEscapes
+                  ? { exitCode: 1, output: "", timedOut: false, aborted: false }
+                  : await runSuite(suiteEnv);
+                const baseReport = structuredReport && reportPath && !reportEscapes
                   ? readStructuredReport(reportPath, structuredReport.format, baseRoot)
                   : undefined;
                 // A base tree with no tests at all may leave the report
                 // unwritten while the runner exits 0; an empty baseline
                 // is then valid, not a broken report.
-                const baselineReport = baseReport ?? (structuredReport && baseline.exitCode === 0 ? { tests: [] } : undefined);
+                // Only a group whose reported files are all absent at the
+                // base may treat an unwritten report as an empty baseline
+                // (a base tree with no tests); an existing file with a
+                // missing report is unproved, never an empty baseline
+                // that would make an old test look new.
+                const baselineReport =
+                  baseReport ??
+                  (structuredReport && baseline.exitCode === 0 && !groupFiles.some((rel) => baseFiles.has(rel)) ? { tests: [] } : undefined);
                 if (structuredReport && !baselineReport) {
                   for (const rel of uncached) {
                     const shown = shownRepoPath(repo.rel, rel);
                     results.set(rel, {
                       proved: false,
-                      detail: `${shown}: the baseline run produced no structured ${structuredReport.format} report at ${structuredReport.path} — fail-before compares failed identities from reports, not stdout`,
+                      detail: reportEscapes
+                        ? `${shown}: the declared report path ${structuredReport.path} escapes the disposable base copy through a symlinked parent — remove the symlink so the runner writes its report inside the copy`
+                        : `${shown}: the baseline run produced no structured ${structuredReport.format} report at ${structuredReport.path} — fail-before compares failed identities from reports, not stdout`,
                     });
                   }
                 } else {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { adapterGlobMatches, adapterHarness, adapterInstrument, adapterPath, adapterReportPath, loadAdapter } from "../extensions/contract/adapter.ts";
+import { adapterGlobMatches, adapterHarness, adapterInstrument, adapterPath, adapterReportPath, adapterTrustedAtBase, loadAdapter } from "../extensions/contract/adapter.ts";
 import { failBeforeFromReports, parseJUnitReport, parseStructuredReport, readStructuredReport, testsForFile } from "../extensions/contract/report.ts";
 
 function tempDir(): string {
@@ -42,6 +42,7 @@ test("adapter loads explicit stacks, globs, instruments and report paths", () =>
     assert.equal(adapterHarness(loaded.adapter, "src/app.ts"), false);
     assert.equal(adapterInstrument(loaded.adapter, "package.json"), true);
     assert.equal(adapterInstrument(loaded.adapter, "src/config.ts"), false);
+    assert.equal(adapterInstrument(loaded.adapter, "contract.adapter.json"), true, "the adapter file is itself a measurement instrument");
     assert.equal(adapterReportPath("/tmp/copy", { format: "junit", path: ".contract/report.xml" }), path.resolve("/tmp/copy", ".contract/report.xml"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -55,6 +56,8 @@ test("malformed adapters fail closed by name", () => {
     assert.match(loadAdapter(dir).error ?? "", /not known|non-empty/);
     fs.writeFileSync(adapterPath(dir), JSON.stringify({ stacks: [{ kind: "node", commands: {}, report: { format: "junit", path: "../outside.xml" } }] }));
     assert.match(loadAdapter(dir).error ?? "", /report\.path|commands/);
+    fs.writeFileSync(adapterPath(dir), JSON.stringify({ stacks: [{ kind: "node", commands: { test: "npm test" }, report: { format: "junit", path: "a\0b" } }] }));
+    assert.match(loadAdapter(dir).error ?? "", /report\.path/);
     fs.writeFileSync(adapterPath(dir), "{ nope");
     assert.match(loadAdapter(dir).error ?? "", /not valid JSON/);
   } finally {
@@ -97,6 +100,84 @@ test("structured reports parse JUnit, generic JSON and Vitest/Jest JSON", () => 
     ["test/add.test.ts", "keeps order", "passed"],
     ["test/add.test.ts", "skips", "skipped"],
   ]);
+});
+
+test("JUnit classnames attribute tests to files: Vitest paths, Java packages and Python classes", () => {
+  const vitestJunit = `<testsuites name="vitest tests" tests="2"><testsuite name="test/add.test.ts" tests="2"><testcase classname="test/add.test.ts" name="adds"><failure/></testcase><testcase classname="test/add.test.ts" name="ok"/></testsuite></testsuites>`;
+  const parsedVitest = parseJUnitReport(vitestJunit, "/repo");
+  assert.ok(parsedVitest);
+  assert.equal(testsForFile(parsedVitest, "test/add.test.ts").length, 2, "classname dot in add.test.ts is not a directory");
+  assert.equal(testsForFile(parsedVitest, "test/other.test.ts").length, 0);
+
+  const implied = failBeforeFromReports({
+    rel: "test/add.test.ts",
+    run: { exitCode: 1, output: "" },
+    baseline: { exitCode: 0 },
+    overlay: parsedVitest,
+    base: { tests: [{ className: "test/add.test.ts", name: "old", status: "passed" }] },
+    baseFileExists: true,
+  });
+  assert.equal(implied.proved, true, "a new failing Vitest JUnit test is attributed by its file-path classname");
+
+  const javaJunit = `<testsuite name="CalcTest" tests="1"><testcase classname="com.example.CalcTest" name="adds"><failure/></testcase></testsuite>`;
+  const parsedJava = parseJUnitReport(javaJunit, "/repo");
+  assert.ok(parsedJava);
+  assert.equal(testsForFile(parsedJava, "src/test/java/com/example/CalcTest.java").length, 1);
+  assert.equal(testsForFile(parsedJava, "src/test/java/org/other/CalcTest.java").length, 0);
+
+  const pythonJunit = `<testsuite name="pytest" tests="1"><testcase classname="tests.test_calc.CalcTest" name="test_adds"/></testsuite>`;
+  const parsedPython = parseJUnitReport(pythonJunit, "/repo");
+  assert.ok(parsedPython);
+  assert.equal(testsForFile(parsedPython, "tests/test_calc.py").length, 1);
+});
+
+test("JUnit reports truncated, miscounted or closing early are refused, not read as a smaller suite", () => {
+  const full = `<testsuites tests="2"><testsuite name="s"><testcase name="a"/><testcase name="b"/></testsuite></testsuites>`;
+  assert.equal(parseJUnitReport(full)?.tests.length, 2);
+  assert.equal(parseJUnitReport(`<testsuites tests="2"><testsuite name="s"><testcase name="a"/>`), undefined, "truncated XML is not a report");
+  assert.equal(parseJUnitReport(`<testsuites tests="2"><testsuite name="s"><testcase name="a"/></testsuite></testsuites>`), undefined, "a count larger than the parsed testcases is incomplete");
+  assert.equal(parseJUnitReport(`<testsuite tests="2"><testcase name="a"/></testsuite>`), undefined);
+  assert.deepEqual(parseJUnitReport(`<testsuites tests="0"/>`)?.tests, []);
+  assert.equal(parseJUnitReport(`<testsuites tests="1"/>`), undefined);
+});
+
+test("absolute report paths compare canonical roots (macOS /var vs /private/var)", () => {
+  const dir = tempDir();
+  const link = `${dir}-link`;
+  try {
+    const inner = path.join(dir, "test");
+    fs.mkdirSync(inner, { recursive: true });
+    fs.writeFileSync(path.join(inner, "add.test.mjs"), "x");
+    fs.symlinkSync(dir, link, "dir");
+    const realFile = path.join(fs.realpathSync(dir), "test/add.test.mjs");
+    const report = parseStructuredReport(JSON.stringify({ tests: [{ file: realFile, name: "adds", status: "failed" }] }), "json", link);
+    assert.deepEqual(report?.tests.map((t) => [t.file, t.name]), [["test/add.test.mjs", "adds"]]);
+    assert.equal(testsForFile(report!, "test/add.test.mjs").length, 1);
+  } finally {
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("malformed Vitest/Jest JSON reports fail closed rather than dropping suites", () => {
+  assert.equal(parseStructuredReport(JSON.stringify({ testResults: [{ name: "/repo/test/a.test.ts" }] }), "vitest-json", "/repo"), undefined);
+  assert.equal(
+    parseStructuredReport(JSON.stringify({ testResults: [{ name: "/outside/a.test.ts", assertionResults: [{ fullName: "a", status: "passed" }] }] }), "vitest-json", "/repo"),
+    undefined,
+    "a suite outside the repo root cannot be dropped quietly",
+  );
+});
+
+test("adapter trust for shell guards requires an adapter committed at the base", async () => {
+  const dir = tempDir();
+  try {
+    assert.equal(await adapterTrustedAtBase(dir, null), false);
+    fs.writeFileSync(adapterPath(dir), JSON.stringify({ stacks: [{ kind: "node", commands: { test: "npm test" } }] }));
+    assert.equal(await adapterTrustedAtBase(dir, null), false, "no base revision means no trusted adapter");
+    assert.equal(await adapterTrustedAtBase(dir, "not-a-sha"), false, "a forged base is not a revision");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("fail-before proves from structured reports: new failure, preservation, and vacuous new tests", () => {
