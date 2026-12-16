@@ -29,7 +29,7 @@ import {
   plannerSection,
 } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, envScrubPrefix, privateCacheRoot, tempRoots } from "./execenv.ts";
+import { ATTENDED_ENV_EXTRA, hygienePrefix, privateCacheRoot, tempRoots } from "./execenv.ts";
 import {
   type Active,
   changeDir,
@@ -126,6 +126,14 @@ export function buildIntentFor(o: {
 
 export function isPlanningSession(ctx: ExtensionContext): boolean {
   return planningSessions.has(sessionKey(ctx));
+}
+
+/** Planning's measured roots: project + config workspace + the active contract's declared repositories. */
+function measuredRepos(ctx: ExtensionContext, active?: Active): { rel: string; root: string }[] {
+  const change = active ? readChange(ctx.cwd, active.name) : undefined;
+  const declared = [...(active?.repos ?? []), ...(change?.repos ?? [])];
+  const { config } = readConfig(ctx.cwd);
+  return resolveRepos(ctx.cwd, [...new Set([...config.workspace, ...declared])]);
 }
 
 /**
@@ -571,7 +579,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // Surface a non-git/missing repository now — ct_try would copy it
       // empty and freeze would only fail at the very end.
       const problems: string[] = [];
-      for (const repo of resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace)) {
+      for (const repo of measuredRepos(ctx, activeForWarning)) {
         const problem = await repoProblem(repo.root);
         if (problem) problems.push(problem);
       }
@@ -631,7 +639,8 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // spec directly instead of looping into a refused freeze, and a
       // conversation that named a new topic over a paused contract closes
       // that contract first instead of silently resuming it.
-      const intent = sessionIntent(ctx, active).buildIntent;
+      const session = sessionIntent(ctx, active);
+      const intent = session.buildIntent;
       if (intent === "resume" || intent === "build-frozen") {
         await startBuild(ctx, { here, direction }, pi, onPlanningChange);
         return;
@@ -649,6 +658,17 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       }
       if (intent === "not-planning") {
         ctx.ui.notify("Contract: you're not planning in this conversation. /c:plan first, then /c:build when you're happy.", "warning");
+        return;
+      }
+      // A displaced planner with no frozen spec has nothing to build and
+      // cannot freeze: the owning session's freeze is refused. Say so
+      // now instead of sending a freeze prompt the model can only answer
+      // with a refusal.
+      if (intent === "freeze" && !session.ownerPlanner) {
+        ctx.ui.notify(
+          "Contract: another session owns planning in this project, and no frozen spec exists to build. Take planning over here with /c:plan, or finish in the owning session; then /c:build.",
+          "warning",
+        );
         return;
       }
       // Always freeze the plan as it stands now, then build: reusing a spec
@@ -726,7 +746,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (ev.toolName !== "bash") return undefined;
     defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
-    const repos = resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace);
+    const repos = measuredRepos(ctx, readActive(ctx.cwd));
     const writableRoots = repos.map((r) => r.root);
     // Snapshot before any dialog: an approved command is measured too.
     if (ev.toolCallId) treesBefore.set(ev.toolCallId, snapshotTrees(repos));
@@ -734,12 +754,13 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       cwd: ctx.cwd,
       writableRoots: [...writableRoots, ...tempRoots()],
     });
-    // Every attended shell runs with the same hygiene prefix: private
-    // tool caches by env, and the host environment reduced to the
-    // allowlist (script-file code reading process.env included). There
-    // is no OS sandbox by design — for judged risks the dialog is the
-    // human checkpoint, and it shows the exact text that will run.
-    const hygienic = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
+    // Every attended shell runs with the same hygiene prefix (scrub
+    // first, then private tool caches; see execenv.ts): script-file code
+    // reading process.env sees only the allowlist. There is no OS
+    // sandbox by design — for judged risks the dialog is the human
+    // checkpoint; it shows the model's command and states that Contract
+    // runs it with the scrub and private caches.
+    const hygienic = `${hygienePrefix(privateCacheRoot(), ATTENDED_ENV_EXTRA)}${command}`;
     if (risk) {
       const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {

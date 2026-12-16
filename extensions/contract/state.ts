@@ -74,53 +74,76 @@ function localReal(p: string): string {
 }
 
 /**
- * `.pi/contract` must resolve inside the project. A shipped
- * `.pi -> ../victim/.pi` symlink (or a dangling link whose target does
- * not exist yet) would otherwise make this project read and write
- * another project's active contract, lock and config — state follows
- * resolution, so containment is asserted at the one derivation seam
- * (`stateRoot`/`changeDir`) every state path flows through.
+ * `.pi/contract` and everything under it must resolve inside the project.
+ * A shipped `.pi -> ../victim/.pi` symlink, or `.pi/contract/changes`
+ * (or `changes/<name>`) pointing out, would otherwise make this project
+ * read and write another project's Contract state, lock and config — state
+ * follows resolution, so containment is asserted at the one derivation
+ * seam (`stateRoot`/`changeDir`) over every component of the path, not
+ * only its first two.
  */
-function assertStateContained(cwd: string): void {
+function assertStateContained(cwd: string, target: string = path.join(cwd, STATE_DIR)): void {
   const realCwd = localReal(cwd);
   const expected = path.join(realCwd, ".pi", "contract");
+  const abs = path.resolve(target);
+  const rel = path.relative(path.resolve(cwd), abs);
+  const outsideProject = !rel || rel.startsWith("..") || path.isAbsolute(rel);
   let current = realCwd;
-  const parts = [".pi", "contract"];
-  for (let i = 0; i < parts.length; i++) {
-    const next = path.join(current, parts[i]);
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(next);
-    } catch {
-      current = path.join(next, ...parts.slice(i + 1));
-      break;
-    }
-    if (stat.isSymbolicLink()) {
-      let target = fs.readlinkSync(next);
-      current = path.resolve(path.dirname(next), target);
+  const contained = (p: string): boolean =>
+    p === expected || p.startsWith(`${expected}${path.sep}`) || expected === p || expected.startsWith(`${p}${path.sep}`);
+  if (!outsideProject) {
+    for (const part of rel.split(path.sep)) {
+      const next = path.join(current, part);
+      let stat: fs.Stats | undefined;
       try {
-        current = fs.realpathSync(current);
+        stat = fs.lstatSync(next);
       } catch {
-        /* dangling: keep the lexical target for the containment check */
+        stat = undefined;
       }
-    } else {
-      current = localReal(next);
+      if (!stat) {
+        // Missing component: the rest is lexical; it can only be under
+        // the existing prefix, never through a link.
+        current = next;
+      } else if (stat.isSymbolicLink()) {
+        const link = fs.readlinkSync(next);
+        const resolved = path.resolve(path.dirname(next), link);
+        try {
+          current = fs.realpathSync(resolved);
+        } catch {
+          current = resolved;
+        }
+      } else {
+        try {
+          current = fs.realpathSync(next);
+        } catch {
+          current = next;
+        }
+      }
+      if (!contained(current)) {
+        throw new Error(
+          `Contract state escapes the project: ${abs} resolves to ${current}, outside ${realCwd} — refusing to read or write another project's Contract state (remove the symlink).`,
+        );
+      }
     }
-    if (i === parts.length - 1) break;
+    return;
   }
-  if (current !== expected && !current.startsWith(`${expected}${path.sep}`)) {
-    throw new Error(
-      `Contract state escapes the project: .pi/contract resolves to ${current}, outside ${realCwd} — refusing to read or write another project's Contract state (remove the symlink).`,
-    );
-  }
+  throw new Error(
+    `Contract state escapes the project: ${abs} resolves outside ${realCwd} — refusing to read or write another project's Contract state (remove the symlink).`,
+  );
+}
+
+/** Assert a state file itself (not only its directory) is contained: a symlink at `state.json`, `gate.json`, `audit.jsonl` cannot read/write outside. */
+export function assertStateFileContained(cwd: string, file: string): void {
+  assertStateContained(cwd, file);
 }
 
 export function changeDir(cwd: string, name: string): string {
   if (!KEBAB_NAME.test(name) || name.length > MAX_CHANGE_NAME) {
     throw new Error(`"${name}" is not a valid change name (lowercase letters, digits, hyphens).`);
   }
-  assertStateContained(cwd);
-  return path.join(cwd, STATE_DIR, "changes", name);
+  const dir = path.join(cwd, STATE_DIR, "changes", name);
+  assertStateContained(cwd, dir);
+  return dir;
 }
 
 export function stateRoot(cwd: string): string {
@@ -128,7 +151,15 @@ export function stateRoot(cwd: string): string {
   return path.join(cwd, STATE_DIR);
 }
 
+function assertStateFileContainedFromPath(file: string): void {
+  const marker = `${path.sep}.pi${path.sep}contract${path.sep}`;
+  const at = file.indexOf(marker);
+  if (at < 0) return;
+  assertStateContained(file.slice(0, at), file);
+}
+
 function readJson<T>(file: string): T | undefined {
+  assertStateFileContainedFromPath(file);
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     return parsed as T;
@@ -260,6 +291,7 @@ export function withStateLockSync<T>(cwd: string, fn: () => T): T {
 /** Write whole, then move into place, so no reader sees half a file. Serialised cross-process by the state lock. */
 export function writeJson(file: string, value: unknown): void {
   const write = (): void => {
+    assertStateFileContainedFromPath(file);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
@@ -422,7 +454,9 @@ export function writeChange(cwd: string, state: ChangeState): void {
 
 export function readContract(cwd: string, name: string): string | undefined {
   try {
-    return fs.readFileSync(path.join(changeDir(cwd, name), "contract.md"), "utf8");
+    const file = path.join(changeDir(cwd, name), "contract.md");
+    assertStateFileContained(cwd, file);
+    return fs.readFileSync(file, "utf8");
   } catch {
     return undefined;
   }
@@ -430,10 +464,12 @@ export function readContract(cwd: string, name: string): string | undefined {
 
 export function writeContract(cwd: string, name: string, markdown: string): void {
   const dir = changeDir(cwd, name);
+  const target = path.join(dir, "contract.md");
+  assertStateFileContained(cwd, target);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `contract.md.${process.pid}.tmp`);
   fs.writeFileSync(tmp, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
-  fs.renameSync(tmp, path.join(dir, "contract.md"));
+  fs.renameSync(tmp, target);
 }
 
 /** The most Done-when behaviours a contract may carry; past the caps the builder prompt and gate would silently drop lines, so freeze refuses instead. */

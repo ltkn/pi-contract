@@ -19,7 +19,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { stateRoot } from "./state.ts";
+import { assertStateFileContained, stateRoot } from "./state.ts";
 
 export type DialogOutcome = "approved" | "refused" | "dismissed";
 
@@ -63,6 +63,8 @@ function auditDecision(ctx: ExtensionContext, session: string, reason: string, c
     const cwd = (ctx as { cwd?: unknown }).cwd;
     if (typeof cwd !== "string" || !cwd) return;
     const dir = stateRoot(cwd);
+    const audit = path.join(dir, "audit.jsonl");
+    assertStateFileContained(cwd, audit);
     fs.mkdirSync(dir, { recursive: true });
     const entry = {
       at: Date.now(),
@@ -73,7 +75,7 @@ function auditDecision(ctx: ExtensionContext, session: string, reason: string, c
       outcome,
       kind,
     };
-    fs.appendFileSync(path.join(dir, "audit.jsonl"), `${JSON.stringify(entry)}\n`);
+    fs.appendFileSync(audit, `${JSON.stringify(entry)}\n`);
   } catch {
     /* diagnostics must never break the dialog */
   }
@@ -134,7 +136,10 @@ export async function askRunCommand(
     return "refused";
   }
   const choices = soft ? ["Run it", "Always this kind this session", "Refuse it"] : ["Run it", "Refuse it"];
-  const choice = await ctx.ui.select(`${who} ${reason}:\n\n${JSON.stringify(command)}`, choices);
+  const choice = await ctx.ui.select(
+    `${who} ${reason}:\n\n${JSON.stringify(command)}\n\n(Contract runs this with the host environment scrubbed and private tool caches.)`,
+    choices,
+  );
   if (choice === "Always this kind this session") {
     remembered.set(kindKey, "approved");
     auditDecision(ctx, session, reason, command, "approved", true);

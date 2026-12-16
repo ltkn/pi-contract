@@ -54,10 +54,31 @@ export const ATTENDED_ENV_EXTRA: readonly string[] = ["SSH_AUTH_SOCK", "EDITOR",
 /** Secret-shaped variable names: never inherited, whatever the allowlist says (explicit caller extras excepted). */
 const SECRET_ENV_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL|PRIVATE_?KEY)/i;
 
+/** One table for every private-cache variable: the allowlist and the redirect prefix derive from it, so they cannot drift. */
+const CACHE_ENV_DIRS = [
+  ["CARGO_HOME", "cargo"],
+  ["GOPATH", "go"],
+  ["GOCACHE", "go-build"],
+  ["GRADLE_USER_HOME", "gradle"],
+  ["MAVEN_USER_HOME", "maven"],
+  ["NPM_CONFIG_CACHE", "npm"],
+  ["XDG_DATA_HOME", "xdg-data"],
+  ["YARN_CACHE_FOLDER", "yarn-cache"],
+  ["BUN_INSTALL_CACHE_DIR", "bun-cache"],
+  ["PIP_CACHE_DIR", "pip"],
+  ["UV_CACHE_DIR", "uv"],
+  ["PRE_COMMIT_HOME", "pre-commit"],
+  ["XDG_CACHE_HOME", "xdg"],
+  ["NUGET_PACKAGES", "nuget"],
+  ["GEM_HOME", "gem"],
+  ["BUNDLE_PATH", "bundler"],
+] as const;
+const CACHE_ENV_NAMES = new Set<string>([...CACHE_ENV_DIRS.map(([name]) => name), "MAVEN_OPTS"]);
+
 export function envNameAllowed(name: string, extra: readonly string[] = []): boolean {
   if (extra.includes(name)) return true;
   if (SECRET_ENV_NAME.test(name)) return false;
-  return ENV_ALLOW_NAMES.has(name) || ENV_ALLOW_PREFIXES.some((p) => name.startsWith(p));
+  return ENV_ALLOW_NAMES.has(name) || CACHE_ENV_NAMES.has(name) || ENV_ALLOW_PREFIXES.some((p) => name.startsWith(p));
 }
 
 /**
@@ -112,25 +133,10 @@ export function privateTempRoot(): string {
  * directories to create: MAVEN_OPTS carries a `-D…` property string.
  */
 export function cacheEnvFor(cacheRoot: string): Record<string, string> {
-  return {
-    CARGO_HOME: path.join(cacheRoot, "cargo"),
-    GOPATH: path.join(cacheRoot, "go"),
-    GOCACHE: path.join(cacheRoot, "go-build"),
-    GRADLE_USER_HOME: path.join(cacheRoot, "gradle"),
-    MAVEN_USER_HOME: path.join(cacheRoot, "maven"),
-    MAVEN_OPTS: `-Dmaven.repo.local=${path.join(cacheRoot, "maven", "repository")}`,
-    NPM_CONFIG_CACHE: path.join(cacheRoot, "npm"),
-    XDG_DATA_HOME: path.join(cacheRoot, "xdg-data"),
-    YARN_CACHE_FOLDER: path.join(cacheRoot, "yarn-cache"),
-    BUN_INSTALL_CACHE_DIR: path.join(cacheRoot, "bun-cache"),
-    PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
-    UV_CACHE_DIR: path.join(cacheRoot, "uv"),
-    PRE_COMMIT_HOME: path.join(cacheRoot, "pre-commit"),
-    XDG_CACHE_HOME: path.join(cacheRoot, "xdg"),
-    NUGET_PACKAGES: path.join(cacheRoot, "nuget"),
-    GEM_HOME: path.join(cacheRoot, "gem"),
-    BUNDLE_PATH: path.join(cacheRoot, "bundler"),
-  };
+  const env: Record<string, string> = {};
+  for (const [name, dir] of CACHE_ENV_DIRS) env[name] = path.join(cacheRoot, dir);
+  env.MAVEN_OPTS = `-Dmaven.repo.local=${path.join(cacheRoot, "maven", "repository")}`;
+  return env;
 }
 
 let privateCache: string | undefined;
@@ -148,11 +154,32 @@ export function privateCacheRoot(): string {
   return privateCache;
 }
 
-/** `export K=V …; ` prefix redirecting tool caches to a private root (gate, ct_try and attended shells share this one construction). */
+/** `export K=V …; ` from one cache env map. */
+export function cacheEnvPrefix(cacheEnv: Readonly<Record<string, string>>): string {
+  const entries = Object.entries(cacheEnv);
+  if (entries.length === 0) return "";
+  return `export ${entries.map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")}; `;
+}
+
+/** `export K=V …; ` prefix redirecting tool caches to a private root. */
 export function cacheRedirectPrefix(cacheRoot: string): string {
-  return `export ${Object.entries(cacheEnvFor(cacheRoot))
-    .map(([k, v]) => `${k}=${shellQuote(v)}`)
-    .join(" ")}; `;
+  return cacheEnvPrefix(cacheEnvFor(cacheRoot));
+}
+
+/**
+ * The one hygiene prefix for an attended/trier shell: scrub the host
+ * environment first, then export private caches. The order is
+ * load-bearing — the scrub unsets every host variable the allowlist does
+ * not name, so exporting after it guarantees a host `YARN_CACHE_FOLDER`
+ * or `BUN_INSTALL_CACHE_DIR` cannot wipe the redirect just set.
+ */
+export function hygienePrefixWithCacheEnv(cacheEnv: Readonly<Record<string, string>>, extra: readonly string[] = []): string {
+  return `${envScrubPrefix(extra)}${cacheEnvPrefix(cacheEnv)}`;
+}
+
+/** The one hygiene prefix for attended shells, from a private cache root. */
+export function hygienePrefix(cacheRoot: string, extra: readonly string[] = []): string {
+  return hygienePrefixWithCacheEnv(cacheEnvFor(cacheRoot), extra);
 }
 
 function inTempTree(p: string): boolean {

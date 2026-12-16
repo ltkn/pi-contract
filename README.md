@@ -34,7 +34,9 @@ parts that actually buy quality and drops the ceremony:
    fail the gate until you approve their exact bytes with
    `/c:approve-instruments` — a PASS is never earned under rewritten
    instruments. Each reported
-   test file is overlaid alone on a built copy of the code as it was before
+   test file must belong to the contract's repositories, exist and be in the
+   gate copy (a missing or undeclared path fails by name); it is overlaid
+   alone on a built copy of the code as it was before
    the change and must fail there on its own account (a baseline run without
    it proves the failure is this test's, by identity — a baseline already red
    lends nothing), then pass on the build. (A test that cannot even load or
@@ -42,9 +44,12 @@ parts that actually buy quality and drops the ceremony:
    a file, export or symbol this change itself provides — the only proof a
    genuinely new entry point can offer there — and proves nothing when the
    missing surface is not part of the change.) A reported file that already
-   existed at the base and passes there is *preservation* proof — recorded
-   weak and named at commit, so a refactor reports its existing suite and
-   passes on it staying green without pretending it proved new behaviour.
+   existed at the base, declares no new test name, and passes there is
+   *preservation* proof — recorded weak and named at commit, so a refactor
+   reports its existing suite and passes on it staying green without
+   pretending it proved new behaviour. A new test added to an existing file
+   must still fail on the base; one that passes there is unproved, not
+   preservation.
    (The gate does not count cases per behaviour — one reported file
    proving strongly is the floor; mapping behaviours to files is the
    builder prompt's job and visible at the freeze dialog.)
@@ -139,8 +144,9 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
   caches redirected by env, and kind approvals only ever for single
   simple commands (compounds always decide exactly, whole line shown).
   The gate additionally tripwires the real tree: it hashes each repo's
-  git config/hooks and Contract's state before any judged script runs
-  and fails by name if judged code changed them. What this does **not**
+  git config/hooks before any judged script runs and fails by name if
+  judged code changed them (Contract's own state is written by other
+  Contract commands while a gate runs, so it is not tripwired). What this does **not**
   give you: judged code that ignores the env redirects can still read
   credential files by path, reach the network, write your real caches
   or install trees by absolute path, or spawn detached processes —

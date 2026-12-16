@@ -11,9 +11,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, shellQuote, throwIfAborted, worktreeBytes } from "./git.ts";
+import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
 import { DEFAULT_BASH_TIMEOUT_SEC, defaultBashTimeout } from "./dialog.ts";
-import { cacheEnvFor, envScrubPrefix } from "./execenv.ts";
+import { cacheEnvFor, hygienePrefixWithCacheEnv } from "./execenv.ts";
 import { trierSystem, tryBrief } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile } from "./risk.ts";
 
@@ -447,12 +447,7 @@ export function tryGuardFactory(
         // (`for…`, `(…)`, leading comments). Exports apply to the whole call.
         // The env scrub runs first, so script-file code (`node x.mjs`
         // reading process.env) also sees only the allowlisted host env.
-        const prefix = options.cacheEnv
-          ? `export ${Object.entries(options.cacheEnv)
-              .map(([k, v]) => `${k}=${shellQuote(v)}`)
-              .join(" ")}; `
-          : "";
-        input.command = `${envScrubPrefix()}${prefix}${command}`;
+        input.command = `${hygienePrefixWithCacheEnv(options.cacheEnv ?? {})}${command}`;
         return undefined;
       }
       if (tool === "write" || tool === "edit") {

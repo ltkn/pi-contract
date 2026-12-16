@@ -50,23 +50,31 @@ programmatic gate decide "done" (`ct_done`).
   env under the run's temp root, Cargo targets likewise — judged code that
   ignores the redirects can still write real caches: there is no OS
   sandbox by design, and before/after tripwires hash each repo's git
-  config/hooks and Contract's state, failing the gate if judged code wrote
-  them); frozen instruments
-  (`isInstrument`: manifests, every `*config*`, lockfiles, runner rc files —
-  changed-vs-base instruments fail the gate unless pinned by hash via
-  `/c:approve-instruments`, approvals in `instruments.json` reset at freeze;
-  ephemeral checks only name them); hygiene
+  config/hooks, failing the gate if judged code wrote them; Contract's
+  state is not tripwired because other Contract commands write it
+  concurrently); frozen instruments
+  (`isInstrument`: manifests, runner/build config names (`*.config.*`,
+  `tsconfig*`), lockfiles, runner rc files — never ordinary source such as
+  `src/config.ts`; changed-vs-base instruments fail the gate unless pinned
+  by hash via `/c:approve-instruments`, approvals in `instruments.json`
+  reset at freeze; ephemeral checks only name them); hygiene
   (oversize harness files are named failures; a reported test using
   `.only`/skip-focus fails by name), format would-change files named (`formatChanged`), and
-  per-file fail-before proof (every reported test file owes proof —
-  byte-identical moves excepted; present-at-base files that pass or fail
-  only with baseline failures are weak preservation proofs, so refactors
-  pass on the existing suite without pretending new behaviour; each obligated test
+  per-file fail-before proof (every reported test file is resolved to a
+  declared repo and must exist in the copy — a missing or undeclared path
+  fails by name; every reported test file owes proof —
+  byte-identical moves excepted; present-at-base files with no new
+  declared test name that pass or fail only with baseline failures are
+  weak preservation proofs, so refactors pass on the existing suite
+  without pretending new behaviour; a new test added to an existing file
+  must fail on the base, never convert to preservation; each obligated test
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
-  and rebuilt after overlay, today's harness (config,
-  setup/mocks/fixtures/helpers — one `isHarnessLike` predicate, proved
-  files excluded) overlaid, each file alone over that, and a genuine
+  and rebuilt after overlay, today's harness (runner config, test files,
+  and support files under test roots / test-only name patterns — one
+  `isHarnessLike` predicate, proved files excluded; ordinary
+  `src/support`, `src/helpers`, `src/testing` are source) overlaid, each
+  file alone over that, and a genuine
   no-overlay baseline whose failing identities subtract by file+leaf
   (`failBeforeVerdict`: an attributable failing identity whose name the file
   did not declare at base — deletion-only consolidation excepted — with
@@ -83,7 +91,8 @@ programmatic gate decide "done" (`ct_done`).
   copy). One aggregate gate deadline (`gateDeadlineSec`) bounds the whole
   run across per-command timeouts. One gate at a
   time (`gate.lock` claim). Every verdict carries `treeHash`, the hash of
-  the changed files it judged — mode and link target included
+  the changed files it judged — mode and link target included, derived
+  from the judged-bytes snapshot and re-proved two-way at the end
   (`computeTreeHash` re-derives it; commit compares).
 - `try.ts` + `research.ts` — `ct_try`: a fresh in-process SDK session in a
   scratch copy mirroring the real layout (project and siblings keep their
@@ -138,7 +147,9 @@ programmatic gate decide "done" (`ct_done`).
   allowlist (`envNameAllowed` — secret-shaped names always stripped,
   attended extras `ATTENDED_ENV_EXTRA`, the credential-name denylist
   gone), `cacheEnvFor`/`cacheRedirectPrefix` private-cache redirection
-  shared by gate/ct_try/attended shells, private temp/cache roots, and
+  shared by gate/ct_try/attended shells (one cache-name table feeds both
+  the redirect and the allowlist), one `hygienePrefix` (scrub first, then
+  cache exports) for attended shells, private temp/cache roots, and
   the temp-sibling-checkout derivation (`inSiblingCheckout`);
   `git.ts` — git listing/copying (`repoProblem` names missing/non-git roots
   for every entry point; submodule and
@@ -167,7 +178,9 @@ programmatic gate decide "done" (`ct_done`).
   (`repoRootProblem`: toplevel == root) at every entry point; gate/fail-before copies mirror venvs per entry (bin + real `pyvenv.cfg`) so
   prefix resolution stays in the copy.
 - `state.ts` — `.pi/contract/` state (incl. the planning owner); change
-  names validated before paths; Done-when caps are refused at freeze
+  names validated before paths; every path component under
+  `.pi/contract` is resolved and containment-checked (a symlink at
+  `changes`, `changes/<name>` or a state file cannot escape); Done-when caps are refused at freeze
   (`doneWhenOverflow`), never silently truncated. Persisted JSON is
   schema-validated on read (unknown phase/malformed verdict reads as
   absent), and every write plus the CAS sections (builder claim,

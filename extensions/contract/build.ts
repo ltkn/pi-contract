@@ -17,7 +17,7 @@ import { approveCurrentInstruments, currentInstrumentHashes, gateProgressScore, 
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, envScrubPrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
+import { ATTENDED_ENV_EXTRA, hygienePrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
@@ -123,7 +123,8 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     if (!isBuilderSession(ctx)) return undefined;
     const ev = e as unknown as { toolName: string; input: Record<string, unknown> };
     const activeNow = readActive(ctx.cwd);
-    const siblings = (activeNow ? readChange(ctx.cwd, activeNow.name)?.repos : undefined) ?? activeNow?.repos ?? [];
+    const changeNow = activeNow ? readChange(ctx.cwd, activeNow.name) : undefined;
+    const siblings = [...new Set([...(activeNow?.repos ?? []), ...(changeNow?.repos ?? [])])];
     const writableRoots = resolveRepos(ctx.cwd, siblings).map((r) => r.root);
     // The one credential rule on the read surface too (see plan.ts): the
     // builder reads widely while implementing; secrets must not ride along.
@@ -211,14 +212,14 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       cwd: ctx.cwd,
       writableRoots: [...writableRoots, ...tempRoots()],
     });
-    // Every builder shell runs with the same hygiene prefix: private
-    // tool caches by env, and the host environment reduced to the
-    // allowlist — a builder script must never read the session's
-    // secrets by file indirection (`node probe.mjs` reading
-    // process.env). There is no OS sandbox by design; for judged
-    // risks the dialog is the human checkpoint, and it shows the
-    // exact text that will run.
-    const hygienic = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
+    // Every builder shell runs with the same hygiene prefix (scrub
+    // first, then private tool caches; see execenv.ts) — a builder
+    // script must never read the session's secrets by file indirection
+    // (`node probe.mjs` reading process.env). There is no OS sandbox by
+    // design; for judged risks the dialog is the human checkpoint; it
+    // shows the model's command and states that Contract runs it with
+    // the scrub and private caches.
+    const hygienic = `${hygienePrefix(privateCacheRoot(), ATTENDED_ENV_EXTRA)}${command}`;
     if (risk) {
       const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {

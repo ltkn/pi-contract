@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
+import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
-import { cacheEnvFor, cacheRedirectPrefix, envNameAllowed, envScrubPrefix, inSiblingCheckout, privateTempRoot, tempRoots } from "../extensions/contract/execenv.ts";
+import { cacheEnvFor, cacheRedirectPrefix, envNameAllowed, envScrubPrefix, hygienePrefix, inSiblingCheckout, privateTempRoot, tempRoots } from "../extensions/contract/execenv.ts";
 import { tryGuardFactory } from "../extensions/contract/try.ts";
 import { commandRisk, namesCredentialFile, riskKindScope } from "../extensions/contract/risk.ts";
 import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, mirrorInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
@@ -607,8 +607,11 @@ test("isConfigLike covers canonical runner hooks and lockfiles, not source files
   for (const rel of ["conftest.py", "tests/conftest.py", ".mocharc.json", ".mocharc.yml", "package-lock.json", "Cargo.lock", "go.sum", "uv.lock", "gradle.properties", ".babelrc", ".eslintrc.json", ".npmrc", "setup.py", "jest.config.ts", "src/tooling.config.mjs"]) {
     assert.equal(isConfigLike(rel), true, rel);
   }
-  for (const rel of ["src/app.ts", "test/app.test.ts", "src/renderer.ts", "README.md"]) {
+  for (const rel of ["src/app.ts", "test/app.test.ts", "src/renderer.ts", "README.md", "src/config.ts", "src/app-config.ts", "src/config/index.ts", "src/config.json"]) {
     assert.equal(isConfigLike(rel), false, rel);
+  }
+  for (const rel of ["tsconfig.json", "tsconfig.base.json", "jest.config.js", "vite.config.mjs", "src/tooling.config.mjs"]) {
+    assert.equal(isConfigLike(rel), true, rel);
   }
 });
 
@@ -616,7 +619,18 @@ test("isHarnessLike covers setup, mock, fixture and helper files beside config",
   for (const rel of ["src/setupTests.ts", "vitest.setup.ts", "test/setup.ts", "src/__mocks__/app.ts", "tests/fixtures/users.json", "tests/support/db.ts", "src/testing/test-setup.ts", "tests/helpers.ts", "package.json", "test/app.test.ts"]) {
     assert.equal(isHarnessLike(rel), true, rel);
   }
-  for (const rel of ["src/app.ts", "src/renderer.ts", "src/setup-gtag.ts", "README.md"]) {
+  for (const rel of [
+    "src/app.ts",
+    "src/renderer.ts",
+    "src/setup-gtag.ts",
+    "README.md",
+    "src/config.ts",
+    "src/setup.ts",
+    "src/support/ticket.ts",
+    "src/helpers/format.ts",
+    "src/mocks/service.ts",
+    "apps/web/src/testing/index.ts",
+  ]) {
     assert.equal(isHarnessLike(rel), false, rel);
   }
 });
@@ -781,6 +795,9 @@ test("compileFailure names the compile/load deaths of every detected stack", () 
   }
   // Assertion-shaped output is not a compile death.
   assert.equal(compileFailure("AssertionError: 1 !== 3\nthread 'adds' panicked at tests/add.rs:3:11:\nassertion `left == right` failed\n"), false);
+  // A test name or assertion diff quoting the words is not a death.
+  assert.equal(compileFailure("✖ reports when the value is not defined (1.2ms)\ntest at test/a.test.mjs:4:1\n  AssertionError [ERR_ASSERTION]: expected 3, got 2\n"), false);
+  assert.equal(compileFailure("✔ module has no attribute in its title\n"), false);
   // Cargo ends every failing test run with this trailer; it is not a death.
   assert.equal(
     compileFailure("test tests::adds ... FAILED\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass '--lib'\n"),
@@ -911,6 +928,70 @@ test("gate passes a real fix with fail-before proof, and rejects a vacuous test"
   );
   assert.equal(vacuous.ok, false);
   assert.equal(vacuous.proved, false);
+});
+
+test("a new test added to a pre-existing test file must fail on the base, never convert to preservation", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  const head = "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\n";
+  fs.writeFileSync(path.join(dir, "test", "legacy.test.mjs"), head + "test('adds', () => assert.equal(add(1, 2), 3));\n");
+  const baseSha = commitAll(dir, "base");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add works\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b; // touched\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "legacy.test.mjs"),
+    head + "test('adds', () => assert.equal(add(1, 2), 3));\ntest('exists', () => assert.equal(typeof add, 'function'));\n",
+  );
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/legacy.test.mjs"] });
+  assert.equal(gate.ok, false, gate.failures.join("\n"));
+  assert.match(gate.failures.join("\n"), /new declared test.*exists/);
+  assert.ok(!gate.failBefore[0]?.weak, "a file declaring a new test is not preservation-only");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("reported tests that do not exist or live outside the contract's repositories fail by name", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  fs.writeFileSync(
+    path.join(dir, "test", "add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => assert.equal(add(1, 2), 3));\n",
+  );
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, {
+    reportedTests: ["test/add.test.mjs", "test/missing.test.mjs", "../unknown/other.test.mjs"],
+  });
+  assert.equal(gate.ok, false);
+  const failures = gate.failures.join("\n");
+  assert.match(failures, /test\/missing\.test\.mjs: reported test does not exist/);
+  assert.match(failures, /\.\.\/unknown\/other\.test\.mjs: reported test is not in this contract's repositories/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("gate summary separates preservation weak proofs from missing surface", () => {
+  const summary = gateSummary({
+    at: 1,
+    ok: true,
+    checks: [],
+    failures: [],
+    changedFiles: ["src/app.mjs"],
+    hygiene: [],
+    weakening: [],
+    failBefore: [{ test: "test/legacy.test.mjs", proved: true, weak: true, kind: "preservation" }],
+  });
+  assert.match(summary, /Preservation only/);
+  assert.doesNotMatch(summary, /missing surface/i);
 });
 
 test("a fail-before run that cannot load the tests because they import a file this change adds proves by missing surface", async () => {
@@ -3905,6 +3986,7 @@ test("isInstrument covers runner configs the narrow manifest set missed", () => 
   }
   assert.equal(isInstrument("src/app.ts"), false);
   assert.equal(isInstrument("test/app.test.ts"), false);
+  assert.equal(isInstrument("src/config.ts"), false, "application config modules are not measurement instruments");
 });
 
 test("risk.simple marks single commands and rejects compounds, pipes and payloads", () => {
@@ -3962,6 +4044,44 @@ test("env scrub is an allowlist: connection URLs and unknown names unset, toolch
     delete process.env.REDIS_URL;
     delete process.env.SOME_RANDOM_FLAG;
   }
+});
+
+test("hygiene prefix scrubs before exporting private caches, and cache names stay allowed", () => {
+  assert.equal(envNameAllowed("YARN_CACHE_FOLDER"), true);
+  assert.equal(envNameAllowed("BUN_INSTALL_CACHE_DIR"), true);
+  const env = { ...process.env, YARN_CACHE_FOLDER: "/host/yarn", BUN_INSTALL_CACHE_DIR: "/host/bun" };
+  const saved = process.env;
+  process.env = env;
+  try {
+    const p = hygienePrefix("/tmp/private-cache");
+    const unsetAt = p.indexOf("unset ");
+    const exportAt = p.indexOf("export ");
+    assert.ok(unsetAt >= 0 && exportAt > unsetAt, "the scrub comes first, then the cache exports");
+    assert.ok(p.includes("YARN_CACHE_FOLDER='/tmp/private-cache/yarn-cache'"), p);
+    assert.ok(p.includes("BUN_INSTALL_CACHE_DIR='/tmp/private-cache/bun-cache'"), p);
+  } finally {
+    process.env = saved;
+  }
+});
+
+test("state containment checks every component under .pi/contract, not only the first two", () => {
+  const dir = tempRepo();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "contract-outside-"));
+  fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, ".pi", "contract", "changes"), "dir");
+  assert.throws(() => changeDir(dir, "x"), /escapes the project/);
+  fs.rmSync(path.join(dir, ".pi", "contract", "changes"), { force: true });
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes"), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, ".pi", "contract", "changes", "x"), "dir");
+  assert.throws(() => changeDir(dir, "x"), /escapes the project/);
+  fs.rmSync(path.join(dir, ".pi", "contract", "changes", "x"), { force: true });
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  const outsideState = path.join(outside, "state.json");
+  fs.writeFileSync(outsideState, "{}\n");
+  fs.symlinkSync(outsideState, path.join(dir, ".pi", "contract", "changes", "x", "state.json"));
+  assert.throws(() => readChange(dir, "x"), /escapes the project/);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(outside, { recursive: true, force: true });
 });
 
 test("state root refuses a .pi symlink escaping the project", () => {

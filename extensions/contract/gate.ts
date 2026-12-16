@@ -43,7 +43,7 @@ import { parseJUnitReport } from "./report.ts";
 export { parseJUnitReport };
 export { parseTapReport } from "./report.ts";
 import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
-import { changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
+import { assertStateFileContained, changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -55,6 +55,8 @@ export interface CheckOutcome {
   detail?: string;
 }
 
+export type WeakProofKind = "missing-surface" | "preservation";
+
 export interface GateResult {
   at: number;
   ok: boolean;
@@ -63,7 +65,7 @@ export interface GateResult {
   changedFiles: string[];
   hygiene: string[];
   weakening: string[];
-  failBefore: { test: string; proved: boolean; detail?: string; weak?: boolean }[];
+  failBefore: { test: string; proved: boolean; detail?: string; weak?: boolean; kind?: WeakProofKind }[];
   /** Manifest/runner files whose test/build definitions differ from the base: the PASS was earned under today's instruments, named so commit can downgrade it. */
   instrumentChanged?: string[];
   /** Per-file proof keys (`<repo>\0<path>` → hash of base + build/test commands + test and runner-config contents) whose fail-before proof was earned. */
@@ -75,7 +77,9 @@ export interface GateResult {
 }
 
 export function gatePath(cwd: string, name: string): string {
-  return path.join(changeDir(cwd, name), "gate.json");
+  const file = path.join(changeDir(cwd, name), "gate.json");
+  assertStateFileContained(cwd, file);
+  return file;
 }
 
 export function readGate(cwd: string, name: string): GateResult | undefined {
@@ -129,9 +133,13 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   if (gate.instrumentChanged?.length) {
     lines.push(`Measurement changed vs base: ${gate.instrumentChanged.slice(0, 20).join(", ")}${gate.instrumentChanged.length > 20 ? ` and ${gate.instrumentChanged.length - 20} more` : ""} (test/build scripts or runner config differ from the contract base)`);
   }
-  const weakProofs = gate.failBefore.filter((f) => f.weak).length;
-  if (weakProofs > 0) {
-    lines.push(`Proved by missing surface only (existence, not a failing assertion on the base): ${weakProofs} test file(s)`);
+  const weakMissing = gate.failBefore.filter((f) => f.weak && f.kind !== "preservation").length;
+  const weakPreservation = gate.failBefore.filter((f) => f.weak && f.kind === "preservation").length;
+  if (weakMissing > 0) {
+    lines.push(`Proved by missing surface only (existence, not a failing assertion on the base): ${weakMissing} test file(s)`);
+  }
+  if (weakPreservation > 0) {
+    lines.push(`Preservation only (these files existed at the base and stay green there): ${weakPreservation} test file(s) — weak evidence, named at commit`);
   }
   if (gate.failures.length > 0) {
     lines.push("", ...gate.failures.slice(0, opts.maxFailures ?? 12).map((f) => `- ${f}`));
@@ -457,8 +465,25 @@ const ANSI_ESCAPE = /\x1b\[[0-9;]*m/g;
  * `error: test failed, to rerun pass …`, which matched here and read each
  * genuine Rust failure as a compile death.
  */
-const COMPILE_FAILURE =
-  /^\s*error\[E\d+\]:|could not compile|COMPILATION ERROR|cannot find symbol|package [\w./-]+ does not exist|no required module provides package|\bundefined: [A-Za-z_]|has no attribute|is not defined|not found in this scope/im;
+const COMPILE_FAILURE = new RegExp(
+  [
+    /^\s*error\[E\d+\]:/,
+    /^\s*error:.*could not compile\b/,
+    /^\s*error:.*not found in this scope/,
+    /^\s*\[ERROR\].*COMPILATION ERROR/,
+    /^\s*\[ERROR\].*cannot find symbol/,
+    /^\s*\[ERROR\].*package [\w./-]+ does not exist/,
+    /^\s*\S+\.java:\d+:\s*error: package [\w./-]+ does not exist/,
+    /^\s*\S+\.go:\d+:\d+:\s*undefined:\s*\S+/,
+    /^\s*(?:NameError|AttributeError|ImportError|ModuleNotFoundError):/,
+    /^\s*E\s+(?:NameError|AttributeError|ImportError|ModuleNotFoundError):/,
+    /^\s*(?:FAILED|FAIL)\s+.*\s+-\s*(?:NameError|AttributeError|ImportError|ModuleNotFoundError):/,
+    /\berror TS\d+:/,
+  ]
+    .map((r) => r.source)
+    .join("|"),
+  "m",
+);
 
 export function compileFailure(output: string): boolean {
   return COMPILE_FAILURE.test(output.replace(ANSI_ESCAPE, ""));
@@ -997,26 +1022,39 @@ export function failBeforeVerdict(args: {
   if (run.aborted) return { proved: false, reason: "aborted" };
   if (baseline.timedOut || baseline.aborted) return { proved: false, reason: "baseline-interrupted" };
   if (run.exitCode === 0) return { proved: false, reason: "passes-on-base" };
-  // Missing-surface attribution (see the rule above): the base run died
-  // on surface this change provides, and the baseline itself was not
-  // compile/load-dead — sensitivity to the new API is the proof.
+  // Compile/load deaths are anchored to runner/compiler error lines, not
+  // matched as words anywhere in output: a test named "… is not defined"
+  // or an assertion diff quoting the message is a real executed failure.
+  // A structural death can still carry a pytest short-summary identity
+  // (`FAILED … - AttributeError`), so only the word-shaped matches are
+  // skipped when identities exist.
+  const runFailures = failingTests(run.output, args.setParams);
+  const baselineFailures = args.baselineFailures ?? failingTests(baseline.output, args.setParams);
+  const compileRun = compileFailure(run.output);
+  const loadOutput = loadFailureFile(run.output, args.addedFiles, args.changedFiles);
   const baselineDead =
-    compileFailure(baseline.output) || loadFailureFile(baseline.output, args.addedFiles, args.changedFiles) !== undefined;
-  const surface = missingSurface(run.output, args.addedFiles, args.changedFiles, args.providedNames);
+    baselineFailures.length === 0 &&
+    (compileFailure(baseline.output) || loadFailureFile(baseline.output, args.addedFiles, args.changedFiles) !== undefined);
+  // A structural death (anchored compile/load line) can carry a pytest
+  // short-summary identity too; it still proves nothing by a test
+  // identity. Only word matches inside a test name or assertion diff —
+  // with no structural death — are ignored.
+  const structuralRun = runFailures.length === 0 || compileRun || loadOutput !== undefined;
+  const surface = structuralRun
+    ? missingSurface(run.output, args.addedFiles, args.changedFiles, args.providedNames)
+    : undefined;
   if (surface && !baselineDead) {
     return { proved: true, reason: "missing-surface", loadFile: surface.file, surfaceName: surface.name };
   }
-  const loadFile =
-    run.exitCode !== 0 ? loadFailureFile(run.output, args.addedFiles, args.changedFiles) : undefined;
+  const loadFile = run.exitCode !== 0 ? loadOutput : undefined;
   if (loadFile) return { proved: false, reason: "load", loadFile };
-  if (compileFailure(run.output)) return { proved: false, reason: "compile" };
-  const mine = failingForFile(failingTests(run.output, args.setParams), args.rel, args.declaredNames);
+  if (compileRun) return { proved: false, reason: "compile" };
+  const mine = failingForFile(runFailures, args.rel, args.declaredNames);
   // Baseline delta: an identity already failing in the no-overlay baseline
   // (same leaf, file-compatible — attributed to the same file or to
   // neither) lends no proof, whatever name this file declares. A failure
   // the baseline attributes to a *different* file is a different identity
   // and stays a delta when this file's run attributes it here.
-  const baselineFailures = args.baselineFailures ?? failingTests(baseline.output, args.setParams);
   const beyondBaseline = (f: FailingTest): boolean =>
     !baselineFailures.some((b) => {
       if (failingKey(b.id) !== failingKey(f.id)) return false;
@@ -1040,7 +1078,7 @@ export function failBeforeVerdict(args: {
     (baselineFailures.length === 0 &&
       !ASSERT_SIGNATURE.test(baseline.output) &&
       !compileFailure(baseline.output));
-  const fallback = baselineClean && failingTests(run.output, args.setParams).length === 0 && assertionSignature;
+  const fallback = baselineClean && runFailures.length === 0 && assertionSignature;
   return fresh || subset || fallback
     ? { proved: true, reason: "proved" }
     : { proved: false, reason: "unattributed" };
@@ -1116,9 +1154,12 @@ function parentEscapesBoundary(boundary: string, target: string): boolean {
 /**
  * Tripwire snapshot of the real-tree files judged code must never
  * write: each repo's git config and hooks (wherever `core.hooksPath`
- * points them), and Contract's own state dir. Gate scripts run
- * unsandboxed in copies; reaching back into the real `.git/hooks`,
- * `.git/config` or `.pi/contract/` plants execution or forges state.
+ * points them). Gate scripts run unsandboxed in copies; reaching back
+ * into the real `.git/hooks` or `.git/config` plants execution on the
+ * human's next git command. Contract's own state dir is deliberately
+ * absent: other Contract commands write it concurrently (planning,
+ * abandon, commit), so hashing it would blame judged code for the
+ * human's normal work; atomic state writes and the gate lock guard it.
  * Detection by content diff replaces the kernel deny that used to
  * promise prevention — stated plainly, never as confinement.
  */
@@ -1127,7 +1168,7 @@ interface CriticalSnapshot {
   dirs: string[];
 }
 
-async function snapshotCriticalFiles(cwd: string, repos: { rel: string; root: string }[]): Promise<CriticalSnapshot> {
+async function snapshotCriticalFiles(repos: { rel: string; root: string }[]): Promise<CriticalSnapshot> {
   const files = new Map<string, string>();
   const dirs: string[] = [];
   const addFile = async (file: string): Promise<void> => {
@@ -1141,7 +1182,6 @@ async function snapshotCriticalFiles(cwd: string, repos: { rel: string; root: st
       return;
     }
     for (const e of entries) {
-      if (e.name === "gate.lock" || e.name === "audit.jsonl" || e.name.endsWith(".tmp")) continue;
       const at = path.join(dir, e.name);
       if (e.isDirectory()) await walk(at);
       else if (e.isFile() || e.isSymbolicLink()) await addFile(at);
@@ -1170,13 +1210,6 @@ async function snapshotCriticalFiles(cwd: string, repos: { rel: string; root: st
       /* not a repo: nothing to tripwire (named elsewhere) */
     }
   }
-  try {
-    const stateDir = stateRoot(cwd);
-    dirs.push(stateDir);
-    await walk(stateDir);
-  } catch {
-    /* state dir unusable: named elsewhere */
-  }
   return { files, dirs };
 }
 
@@ -1195,7 +1228,6 @@ async function criticalDrift(snap: CriticalSnapshot): Promise<string[]> {
       return;
     }
     for (const e of entries) {
-      if (e.name === "gate.lock" || e.name === "audit.jsonl" || e.name.endsWith(".tmp")) continue;
       const at = path.join(dir, e.name);
       if (e.isDirectory()) await walk(at);
       else if (e.isFile() || e.isSymbolicLink()) now.add(at);
@@ -1384,10 +1416,15 @@ export function instrumentDiffers(rel: string, baseText: string | null, curText:
 export function isConfigLike(rel: string): boolean {
   const base = rel.split("/").pop() ?? rel;
   const lower = base.toLowerCase();
+  const segments = rel.split("/").map((s) => s.toLowerCase());
   return (
     CONFIG_MANIFESTS.has(base) ||
     CONFIG_MANIFESTS_LOWER.has(lower) ||
-    lower.includes("config") ||
+    // Runner/build config by filename shape, never any source whose stem
+    // merely contains "config" (`src/config.ts` is application code).
+    lower.includes(".config.") ||
+    /^(?:ts|js)config(?:\.[^/]+)?\.json$/.test(lower) ||
+    segments.some((s) => s === "tsconfig" || s === "tsconfigs") ||
     /\.(toml|ini)$/.test(lower) ||
     lower === "conftest.py" ||
     // requirements files pin the executed dependency bytes exactly like
@@ -1414,7 +1451,9 @@ export function isLockfile(rel: string): boolean {
 
 /** Where a contract's approved-instrument hashes live (change dir, beside gate.json). */
 export function instrumentsPath(cwd: string, name: string): string {
-  return path.join(changeDir(cwd, name), "instruments.json");
+  const file = path.join(changeDir(cwd, name), "instruments.json");
+  assertStateFileContained(cwd, file);
+  return file;
 }
 
 /** Approved instrument hashes (`shown path → content hash`) for a contract; {} when none approved yet. */
@@ -1453,25 +1492,24 @@ export async function approveCurrentInstruments(cwd: string, name: string): Prom
   return Object.keys(hashes).sort();
 }
 
-const TEST_SUPPORT_SEGMENTS = new Set([
-  "fixtures",
-  "fixture",
+/** Test-specific path segments: support files by name wherever they sit (`__mocks__`, testdata, test-utils). */
+const TEST_ONLY_SEGMENTS = new Set([
   "__fixtures__",
-  "mocks",
-  "mock",
   "__mocks__",
-  "support",
-  "helpers",
   "test-support",
   "test_support",
   "testdata",
   "test-data",
-  "testing",
   "testutils",
   "test-utils",
   "testutil",
   "test-util",
+  "testsupport",
 ]);
+
+/** Names that are test support only inside a test tree: `src/support`, `src/helpers` and `src/testing` are ordinary application source. */
+const AMBIGUOUS_SUPPORT_SEGMENTS = new Set(["fixtures", "fixture", "mocks", "mock", "support", "helpers", "testing"]);
+const TEST_ROOT_SEGMENTS = new Set(["test", "tests", "__tests__", "spec", "specs"]);
 
 /**
  * Whether a changed file can change what the suite *executes* beyond its own
@@ -1485,28 +1523,24 @@ const TEST_SUPPORT_SEGMENTS = new Set([
 export function isHarnessLike(rel: string): boolean {
   if (isConfigLike(rel) || isTestPath(rel)) return true;
   const segments = rel.split("/").map((s) => s.toLowerCase());
-  if (segments.some((s) => TEST_SUPPORT_SEGMENTS.has(s))) return true;
+  const inTestTree = segments.some((s) => TEST_ROOT_SEGMENTS.has(s));
+  if (segments.some((s) => TEST_ONLY_SEGMENTS.has(s))) return true;
+  if (inTestTree && segments.some((s) => AMBIGUOUS_SUPPORT_SEGMENTS.has(s))) return true;
   const base = segments[segments.length - 1] ?? "";
   return (
     /^conftest\./.test(base) ||
     /^(setuptests|setup-tests?|test-?setup)\./.test(base) ||
     /\.setup\./.test(base) ||
-    /^setup\./.test(base) ||
     /(^|[-_.])mocks?(\.|[-_]|$)/.test(base) ||
     /^fixtures?\./.test(base) ||
     /\.fixtures?\./.test(base) ||
     /(^|[-_.])test[-_]?util(s)?(\.|[-_]|$)/.test(base) ||
-    /^testing\./.test(base) ||
-    // The shapes the earlier list missed: a test-imported stub/proxy
-    // under a helper name is harness, never missing-surface credit —
-    // `src/test-helpers.mjs`, `testsupport.py`, `testing-library.owned`,
-    // `global-setup.ts`. A root-level `helpers.*` only (deeper ones are
-    // app code until a test-segment says otherwise).
     /(^|[-_.])test[-_]?helpers?(\.|[-_]|$)/.test(base) ||
     /^testsupport\./.test(base) ||
     /(^|[-_.])testing[-_]?library(\.|[-_]|$)/.test(base) ||
     /^global[-_]?setup\./.test(base) ||
-    (segments.length === 1 && /^helpers?\./.test(base))
+    (segments.length === 1 && /^(?:helpers?|testing)\./.test(base)) ||
+    (inTestTree && /^setup\./.test(base))
   );
 }
 
@@ -1659,6 +1693,18 @@ export function acquireGateLock(cwd: string, name: string): () => void {
   throw new Error(`Contract gate is already running; wait for it to finish — if no gate is running (stale claim), remove ${file}`);
 }
 
+/** Decode a cached per-file proof value: strong, or weak with its kind (old `:weak` values read as missing-surface). */
+function decodeProofKey(stored: string | undefined, key: string): { weak: boolean; kind?: WeakProofKind } | undefined {
+  if (stored === key) return { weak: false };
+  if (stored === `${key}:weak` || stored === `${key}:weak:missing-surface`) return { weak: true, kind: "missing-surface" };
+  if (stored === `${key}:weak:preservation`) return { weak: true, kind: "preservation" };
+  return undefined;
+}
+
+function encodeProofKey(key: string, outcome: { weak?: boolean; kind?: WeakProofKind }): string {
+  return outcome.weak ? `${key}:weak:${outcome.kind ?? "missing-surface"}` : key;
+}
+
 export async function runGate(cwd: string, name: string, config: Config, options: RunGateOptions = {}): Promise<GateResult> {
   const release = acquireGateLock(cwd, name);
   try {
@@ -1703,6 +1749,14 @@ async function runGateInner(
 
   const checks: CheckOutcome[] = [];
   const failures: string[] = [];
+  // One "tree moved" line per shown path: the loop and the end-of-gate
+  // binding check can both observe the same drift.
+  const movedDuringGate = new Set<string>();
+  const treeMoved = (shown: string, detail: string): void => {
+    if (movedDuringGate.has(shown)) return;
+    movedDuringGate.add(shown);
+    failures.push(`tree moved during gate: ${shown} ${detail}`);
+  };
   const hygiene: string[] = [];
   const weakening: string[] = [];
   const failBefore: GateResult["failBefore"] = [];
@@ -1782,9 +1836,9 @@ async function runGateInner(
   }
 
   // Tripwire baseline, taken before any judged script runs (format
-  // first): the real .git config/hooks and Contract state are re-proved
-  // untouched at the end (see snapshotCriticalFiles).
-  const criticalSnap = signal?.aborted ? undefined : await snapshotCriticalFiles(cwd, repos);
+  // first): the real .git config/hooks are re-proved untouched at the
+  // end (see snapshotCriticalFiles).
+  const criticalSnap = signal?.aborted ? undefined : await snapshotCriticalFiles(repos);
 
   // Format first, so copies judge (and ship) formatted bytes — but in
   // each repo's gate mirror, never the real tree: the format script is
@@ -1794,17 +1848,54 @@ async function runGateInner(
   // command; format-created files are judged and named below. An
   // ephemeral check formats nothing: it
   // must not mutate the tree it only came to measure.
-  // Builder-reported tests as repo-relative paths for one repo (spellings
-  // normalised so a file is never counted/proved twice under two names).
-  const reportedFor = (repoRel: string): string[] =>
-    (options.reportedTests ?? [])
-      .map((t) => {
-        let rel: string | undefined;
-        if (repoRel !== "." && t.startsWith(`${repoRel}/`)) rel = t.slice(repoRel.length + 1);
-        else if (repoRel === "." && !t.startsWith("../")) rel = t;
-        return rel ? path.posix.normalize(rel) : undefined;
-      })
-      .filter((t): t is string => Boolean(t));
+  // Builder-reported tests resolved once against the contract's repos:
+  // every reported path must map to a declared repository, exist in the
+  // judged tree, and be in its listed set. A missing or undeclared
+  // path is a failure by name, never silently dropped from the proof.
+  const reportedByRepo = new Map<string, string[]>();
+  const reportedSeen = new Set<string>();
+  for (const raw of options.reportedTests ?? []) {
+    const shown = raw.trim();
+    if (!shown) continue;
+    let t = shown;
+    if (path.isAbsolute(t)) t = path.relative(cwd, t).split(path.sep).join("/");
+    t = path.posix.normalize(t);
+    let hit: { repo: { rel: string; root: string }; rel: string } | undefined;
+    for (const repo of repos) {
+      if (repo.rel === ".") {
+        if (t !== "." && t !== ".." && !t.startsWith("../")) hit = { repo, rel: t };
+      } else if (t.startsWith(`${repo.rel}/`)) {
+        hit = { repo, rel: t.slice(repo.rel.length + 1) };
+      }
+      if (hit) break;
+    }
+    if (!hit) {
+      failures.push(`${shown}: reported test is not in this contract's repositories — report tests in the project or in a sibling declared in ct_spec's repos`);
+      continue;
+    }
+    const rel = path.posix.normalize(hit.rel);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../")) {
+      failures.push(`${shown}: reported test is not a file path inside the contract's repositories`);
+      continue;
+    }
+    if (badRepos.has(hit.repo.rel)) continue;
+    const shownPath = shownRepoPath(hit.repo.rel, rel);
+    if (!fs.existsSync(path.join(hit.repo.root, rel))) {
+      failures.push(`${shownPath}: reported test does not exist in the tree — report a test file that exists`);
+      continue;
+    }
+    const listed = listedByRepo.get(hit.repo.rel)?.listed ?? [];
+    const inListed = listed.includes(rel) || listed.some((f) => rel.startsWith(`${f}/`));
+    if (!inListed) {
+      failures.push(`${shownPath}: reported test is not in the gate copy (gitignored or otherwise unlisted), so the suite never executes it — coverage and fail-before proof must rest on tests the copy actually runs`);
+      continue;
+    }
+    if (reportedSeen.has(shownPath)) continue;
+    reportedSeen.add(shownPath);
+    const arr = reportedByRepo.get(hit.repo.rel) ?? [];
+    arr.push(rel);
+    reportedByRepo.set(hit.repo.rel, arr);
+  }
   // Sibling-mirror infrastructure, created up front so the format check
   // can run in a throwaway copy and the mirror loop further down reuses
   // the same parent layout.
@@ -1870,7 +1961,7 @@ async function runGateInner(
     const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
     // Overrides describe the project repository (config lives there);
     // siblings always auto-detect from their own manifests.
-    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
+    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...(reportedByRepo.get(repo.rel) ?? [])]);
     const formatStacks = stacks.filter((s) => s.commands.format);
     if (formatStacks.length > 0) {
       // Format check in a throwaway copy (never the judged mirror, never
@@ -1974,7 +2065,15 @@ async function runGateInner(
       if (badRepos.has(repo.rel)) continue;
       if ((listedByRepo.get(repo.rel)?.bytes ?? 0) > copyCap) continue;
       for (const rel of await changedFiles(repo.root, validSha(baseFor(repo.rel)))) {
-        preCopyHashes.set(`${repo.root}\0${rel}`, await hashFileContent(path.join(repo.root, rel)));
+        const shown = shownRepoPath(repo.rel, rel);
+        const hash = await hashFileContent(path.join(repo.root, rel));
+        preCopyHashes.set(`${repo.root}\0${rel}`, hash);
+        // The verdict's tree hash and its end-of-gate proof are derived
+        // from this snapshot, never from a later re-listing: a file that
+        // leaves the changed set (reverted or deleted mid-gate) still
+        // moves the hash binding.
+        treeParts.push(`${shown}\0${hash}`);
+        treeCheck.push({ root: repo.root, rel, shown, hash });
       }
     }
   }
@@ -2033,7 +2132,7 @@ async function runGateInner(
       failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
     }
     const changed = await changedFiles(repo.root, baseSha);
-    const detected = detectStacksEx(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...reportedFor(repo.rel)]);
+    const detected = detectStacksEx(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...(reportedByRepo.get(repo.rel) ?? [])]);
     const stacks = detected.stacks;
     // A bounded discovery walk that hit its cap may have missed the very
     // subpackage this change touches: its tests then never run while its
@@ -2074,11 +2173,9 @@ async function runGateInner(
         // Appeared (or the snapshot was refused) after the judged-bytes
         // snapshot: binding it by a live hash would let the verdict and
         // commit agree on bytes the copy never contained.
-        failures.push(`${label(repo.rel)}tree moved during gate: ${shownRepoPath(repo.rel, rel)} was not in the judged-bytes snapshot taken before copying, so this verdict does not describe the current tree — rerun the gate`);
+        treeMoved(shownRepoPath(repo.rel, rel), "was not in the judged-bytes snapshot taken before copying, so this verdict does not describe the current tree — rerun the gate");
         continue;
       }
-      treeParts.push(`${shownRepoPath(repo.rel, rel)}\0${snapHash}`);
-      treeCheck.push({ root: repo.root, rel, shown: shownRepoPath(repo.rel, rel), hash: snapHash });
     }
 
     const contents: { rel: string; content: string }[] = [];
@@ -2205,44 +2302,19 @@ async function runGateInner(
       // commands, the file's content, and every runner-config/lockfile
       // content, so an unchanged test reuses its proof instead of
       // rebuilding the base.
-      const reportedHere = reportedFor(repo.rel);
-      // Coverage counts cases in every changed/reported test file. The
-      // fail-before obligation is delta-based: a file owes proof only when
-      // it carries *new* cases — absent at the base, or more cases than it
-      // had there. A pre-existing file the change (or this gate's format
-      // step) merely touched, renamed byte-identically, or refactored under
-      // owes nothing: preservation cases pass on the base by definition, so
-      // obligating them loops forever (the suite staying green is their
-      // proof, and the weakening ledger above judges the delta). Deleted
-      // files are not provable (absent).
+      // Every reported path was resolved, existence-checked and
+      // listed-checked above; a bad path already failed by name.
+      const reportedHere = reportedByRepo.get(repo.rel) ?? [];
       const baseFiles = baseSha ? await filesAt(repo.root, baseSha) : new Set<string>();
-      // Participation: counted/proved ⊆ the copy's listed set. A
-      // gitignored reported test was counted (it exists on disk) and
-      // even fail-before-proved (the overlay writes it straight into the
-      // base copy) while the main run — built from the listed set —
-      // never executed it: coverage rested on a file the judged tree
-      // did not contain. Listed membership also sees through a
-      // submodule gitlink entry to the files its copy carries.
-      const inListedSet = (rel: string): boolean =>
-        listed.includes(rel) || listed.some((f) => rel.startsWith(`${f}/`));
-      for (const rel of reportedHere) {
-        if (fs.existsSync(path.join(repo.root, rel)) && !inListedSet(rel)) {
-          failures.push(
-            `${label(repo.rel)}reported test ${shownRepoPath(repo.rel, rel)} is not in the gate copy (gitignored or otherwise unlisted), so the suite never executes it — coverage and fail-before proof must rest on tests the copy actually runs`,
-          );
-        }
-      }
-      // Obligation (simplified): every *reported* test file that exists in
-      // the judged copy owes fail-before proof — no case counting, no
-      // corpus deltas. Verdicts below: strong (fails on base by a new
-      // identity), weak (passes on base = preservation for a file that
-      // existed at base, or missing-surface), unproved (everything else);
-      // a file absent at base that passes on base is unproved, never
-      // weak — that is vacuous-by-construction. Coverage floor = reported
-      // files, not parsed cases.
-      const counted = [...new Set(reportedHere)]
-        .filter((rel) => fs.existsSync(path.join(repo.root, rel)) && inListedSet(rel))
-        .sort();
+      // Obligation (simplified): every reported test file owes fail-before
+      // proof — no case counting, no corpus deltas. Verdicts below:
+      // strong (fails on base by a new identity), weak (missing-surface,
+      // or preservation for a pre-existing file with no new declared test
+      // name), unproved (everything else); a file absent at base that
+      // passes on base is unproved, never weak — that is
+      // vacuous-by-construction. Coverage floor = reported files, not
+      // parsed cases.
+      const counted = [...new Set(reportedHere)].sort();
       totalReportedTests += counted.length;
       // Cheap textual guard replacing part of the deleted counters/
       // ledger: a `.only` leftover shadows every other case in its file
@@ -2381,16 +2453,16 @@ async function runGateInner(
           return hash.digest("hex").slice(0, 24);
         };
         const keyOf = (rel: string) => `${repo.rel}\0${rel}`;
-        const results = new Map<string, { proved: boolean; detail?: string; weak?: boolean }>();
+        const results = new Map<string, { proved: boolean; detail?: string; weak?: boolean; kind?: WeakProofKind }>();
         const uncached: string[] = [];
         for (const rel of groupFiles) {
           const key = await proofKeyFor(rel);
-          const stored = previous?.failBeforeProofKeys?.[keyOf(rel)];
-          if (stored === key || stored === `${key}:weak`) {
+          const cached = decodeProofKey(previous?.failBeforeProofKeys?.[keyOf(rel)], key);
+          if (cached) {
             results.set(rel, {
               proved: true,
               detail: "cached proof: this exact test failed on the base before",
-              ...(stored.endsWith(":weak") ? { weak: true } : {}),
+              ...(cached.weak ? { weak: true, ...(cached.kind ? { kind: cached.kind } : {}) } : {}),
             });
           } else {
             uncached.push(rel);
@@ -2550,7 +2622,8 @@ async function runGateInner(
                 }
                 const baselineFailures = failingTests(baseline.output, setParams);
                 const baselineDead =
-                  compileFailure(baseline.output) || loadFailureFile(baseline.output, addedFiles, changed) !== undefined;
+                  baselineFailures.length === 0 &&
+                  (compileFailure(baseline.output) || loadFailureFile(baseline.output, addedFiles, changed) !== undefined);
                 for (const rel of uncached) {
                   const shown = shownRepoPath(repo.rel, rel);
                   progress?.(`gate: fail-before proof for ${shown} on the base code…`);
@@ -2566,7 +2639,7 @@ async function runGateInner(
                   }
                   const target = path.join(baseRoot, rel);
                   const saved = savePathState(target);
-                  let outcome: { proved: boolean; detail?: string; weak?: boolean };
+                  let outcome: { proved: boolean; detail?: string; weak?: boolean; kind?: WeakProofKind };
                   let verdictReason: string | undefined;
                   try {
                     if (parentEscapesBoundary(baseParent, target)) {
@@ -2588,6 +2661,9 @@ async function runGateInner(
                     // symlink preserved from the extracted base.
                     fs.rmSync(target, { force: true });
                     fs.writeFileSync(target, overlayText);
+                    const baseContent = await readAt(repo.root, baseSha, rel);
+                    const todayNames = declaredTestNames(content);
+                    const baseNames = baseContent ? declaredTestNames(baseContent) : new Set<string>();
                     // Rebuild so build→test pipelines judge the overlaid test.
                     const rebuilt = await runBuild();
                     if (!rebuilt.ok) {
@@ -2600,6 +2676,7 @@ async function runGateInner(
                           ? {
                               proved: true,
                               weak: true,
+                              kind: "missing-surface",
                               detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
                             }
                           : {
@@ -2611,13 +2688,12 @@ async function runGateInner(
                       // The proof rule lives in failBeforeVerdict: an
                       // attributable failing identity beyond the baseline's,
                       // never a bare non-zero exit.
-                      const baseContent = await readAt(repo.root, baseSha, rel);
                       const verdict = failBeforeVerdict({
                         run: r,
                         baseline,
                         rel,
-                        declaredNames: declaredTestNames(content),
-                        baseDeclaredNames: baseContent ? declaredTestNames(baseContent) : new Set<string>(),
+                        declaredNames: todayNames,
+                        baseDeclaredNames: baseNames,
                         onlyRemovals: baseContent !== null && onlyRemovals(baseContent, content),
                         baselineFailures,
                         addedFiles,
@@ -2631,6 +2707,7 @@ async function runGateInner(
                           ? {
                               proved: true,
                               weak: true,
+                              kind: "missing-surface",
                               detail: `${shown}: proved by missing surface — the base run dies on ${verdict.loadFile ? shownRepoPath(repo.rel, verdict.loadFile) : `\`${verdict.surfaceName}\``}, which this change provides`,
                             }
                           : { proved: true }
@@ -2652,21 +2729,38 @@ async function runGateInner(
                                           : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
                           };
                     }
-                    // Preservation: a file that existed at the base and
-                    // either passes there or fails only with the base's own
-                    // baseline failures proves preservation, not new
-                    // behaviour. Recorded weak (named at commit), so legit
-                    // test refactors stop deadlocking against an impossible
-                    // obligation. (Absent-at-base files never convert.)
+                    // Preservation: a file that existed at the base with
+                    // no newly declared test name and either passes there
+                    // or fails only with the base's own baseline failures
+                    // proves preservation, not new behaviour. A file that
+                    // declares a test name absent at base owes strong
+                    // proof for it: a new test that passes on the base
+                    // proves nothing, never preservation. Recorded weak
+                    // (named at commit), so legit test refactors stop
+                    // deadlocking against an impossible obligation.
+                    // (Absent-at-base files never convert.)
+                    const newDeclared = [...todayNames].filter((name) => !baseNames.has(name));
                     if (
                       !outcome.proved &&
                       baseFiles.has(rel) &&
+                      newDeclared.length === 0 &&
                       (verdictReason === "passes-on-base" || verdictReason === "unattributed")
                     ) {
                       outcome = {
                         proved: true,
                         weak: true,
+                        kind: "preservation",
                         detail: `${shown}: preservation — this file existed at the base and passes there, so it proves preservation, not new behaviour; weak evidence, named at commit`,
+                      };
+                    } else if (
+                      !outcome.proved &&
+                      baseFiles.has(rel) &&
+                      newDeclared.length > 0 &&
+                      (verdictReason === "passes-on-base" || verdictReason === "unattributed")
+                    ) {
+                      outcome = {
+                        proved: false,
+                        detail: `${shown}: new declared test(s) (${newDeclared.slice(0, 5).join(", ")}${newDeclared.length > 5 ? `, … ${newDeclared.length - 5} more` : ""}) do not fail on the base code beyond the tests already failing there — a new test that passes on the base proves nothing about the behaviour; make it fail before the change (a test file of its own works too)`,
                       };
                     }
                     } // else: overlay and suite ran contained in the base copy
@@ -2674,7 +2768,7 @@ async function runGateInner(
                     restorePathState(baseParent, target, saved);
                   }
                   results.set(rel, outcome);
-                  if (outcome.proved) proofKeys[keyOf(rel)] = `${await proofKeyFor(rel)}${outcome.weak ? ":weak" : ""}`;
+                  if (outcome.proved) proofKeys[keyOf(rel)] = encodeProofKey(await proofKeyFor(rel), outcome);
                 }
               }
               } // if (!baseBroken)
@@ -2691,7 +2785,7 @@ async function runGateInner(
             test: shownRepoPath(repo.rel, rel),
             proved: res.proved,
             ...(res.detail ? { detail: res.detail } : {}),
-            ...(res.weak ? { weak: true } : {}),
+            ...(res.weak ? { weak: true, ...(res.kind ? { kind: res.kind } : {}) } : {}),
           });
         }
         checks.push({
@@ -2742,17 +2836,37 @@ async function runGateInner(
   if (!signal?.aborted) {
     for (const tracked of treeCheck) {
       if ((await hashFileContent(path.join(tracked.root, tracked.rel))) !== tracked.hash) {
-        failures.push(
-          `tree moved during gate: ${tracked.shown} changed after Contract hashed it, so this verdict does not describe the current tree — rerun the gate`,
-        );
-        break;
+        treeMoved(tracked.shown, "changed after Contract hashed it, so this verdict does not describe the current tree — rerun the gate");
+      }
+    }
+    // Two-way binding: the current changed set must equal the snapshot
+    // key-for-key. A file reverted to its base bytes or deleted mid-gate
+    // leaves the changed set without changing the remaining files; a
+    // one-way check let the verdict (and commit) agree on a tree the
+    // copy never contained.
+    for (const repo of repos) {
+      if (badRepos.has(repo.rel)) continue;
+      if ((listedByRepo.get(repo.rel)?.bytes ?? 0) > copyCap) continue;
+      const current = new Set(await changedFiles(repo.root, validSha(baseFor(repo.rel))));
+      const prefix = `${repo.root}\0`;
+      for (const key of preCopyHashes.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const rel = key.slice(prefix.length);
+        if (!current.has(rel)) {
+          treeMoved(shownRepoPath(repo.rel, rel), "was in the judged-bytes snapshot but is no longer a change against the base (reverted or deleted) — rerun the gate");
+        }
+      }
+      for (const rel of current) {
+        if (!preCopyHashes.has(`${repo.root}\0${rel}`)) {
+          treeMoved(shownRepoPath(repo.rel, rel), "was not in the judged-bytes snapshot taken before copying, so this verdict does not describe the current tree — rerun the gate");
+        }
       }
     }
   }
 
   if (!signal?.aborted && criticalSnap) {
     for (const drifted of await criticalDrift(criticalSnap)) {
-      failures.push(`judged code changed ${drifted} in the real tree during the gate — gate scripts must never write the real .git, hooks or Contract state; inspect it and rerun the gate`);
+      failures.push(`judged code changed ${drifted} in the real tree during the gate — gate scripts must never write the real .git config or hooks; inspect it and rerun the gate`);
     }
   }
 

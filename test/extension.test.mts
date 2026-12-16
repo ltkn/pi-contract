@@ -1151,6 +1151,33 @@ test("a displaced planner builds the frozen spec directly instead of looping int
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("a displaced planner with no frozen spec is told before a freeze prompt is sent", async () => {
+  const { dir } = repoWithDoneContract();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "planning", builderSession: undefined }));
+  const statePath = path.join(dir, ".pi/contract/changes/old-change/state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(statePath, JSON.stringify({ ...state, specReady: false }));
+  const { pi, commands, sent } = fakePi();
+  contract(pi);
+  const countersA = { newSessions: 0, builderSent: [] as string[] };
+  const ctxA = lifecycleCtx(dir, path.join(dir, "planA.jsonl"), countersA);
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  const countersB = { newSessions: 0, builderSent: [] as string[] };
+  const ctxB = lifecycleCtx(dir, path.join(dir, "planB.jsonl"), countersB);
+  (ctxB.ui as { select: unknown }).select = async () => "Take over planning here";
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxB);
+  const notes: string[] = [];
+  (ctxA.ui as { notify: unknown }).notify = (t: string) => notes.push(t);
+  sent.length = 0;
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctxA);
+  assert.equal(countersA.newSessions, 0, "nothing to build without a frozen spec");
+  assert.ok(!sent.some((t) => t.includes("[contract:freeze]")), "no freeze prompt is sent to a displaced planner");
+  assert.ok(notes.some((n) => /another session owns planning/i.test(n)), notes.join("\n"));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("/c:plan refuses inside the live builder session", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands } = fakePi();

@@ -152,9 +152,11 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       // A PASS earned under changed measurement instruments, or proved
       // only by missing surface, is not a plain PASS: the confirmation
       // must name what the verdict did not establish.
-      const weakProofs = gate?.failBefore.filter((f) => f.weak).length ?? 0;
+      const weak = gate?.failBefore.filter((f) => f.weak) ?? [];
+      const weakMissing = weak.filter((f) => f.kind !== "preservation").length;
+      const weakPreservation = weak.filter((f) => f.kind === "preservation").length;
       const instrumentChanged = gate?.instrumentChanged ?? [];
-      const plainPass = Boolean(gate?.ok && bound && weakProofs === 0 && instrumentChanged.length === 0);
+      const plainPass = Boolean(gate?.ok && bound && weak.length === 0 && instrumentChanged.length === 0);
       const verdictLines: string[] = [];
       if (!gate) verdictLines.push("Last gate: no gate run yet for this contract.");
       else if (!gate.ok) verdictLines.push(`Last gate: FAIL (${new Date(gate.at).toLocaleString()}) — committing lands a red build.`);
@@ -163,8 +165,11 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       if (gate?.ok && instrumentChanged.length > 0) {
         verdictLines.push(`Measurement changed vs the contract base (${instrumentChanged.join(", ")}): the PASS was earned under today's test/build scripts and runner config, which differ from the base's.`);
       }
-      if (gate?.ok && weakProofs > 0) {
-        verdictLines.push(`${weakProofs} test file(s) proved only by missing surface (a load/compile death on code this change provides) — existence, not a failing assertion on the base.`);
+      if (gate?.ok && weakMissing > 0) {
+        verdictLines.push(`${weakMissing} test file(s) proved only by missing surface (a load/compile death on code this change provides) — existence, not a failing assertion on the base.`);
+      }
+      if (gate?.ok && weakPreservation > 0) {
+        verdictLines.push(`${weakPreservation} test file(s) are preservation only (they existed at the base, declare no new test, and stay green there) — weak evidence, named at commit.`);
       }
       // The close consequence, in the same words abandon uses: committing
       // ends tracking in every phase — over a live build that stops its
