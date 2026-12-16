@@ -58,7 +58,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
       // Identity snapshot: dialogs/editors can take minutes, and another
       // session may close this contract and freeze a successor meanwhile.
       // File bytes are re-proved below; the *contract* must be re-proved too,
-      // or this command would close (and sweep the anchors of) the successor.
+      // or this command would close (and delete the anchors of) the successor.
       const identity = { name: active.name, generation: change?.specGeneration ?? 0 };
       const stillOurs = (): boolean => {
         const now = readActive(ctx.cwd);

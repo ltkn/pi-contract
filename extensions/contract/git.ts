@@ -408,7 +408,7 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
     if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error(`snapshot commit in ${cwd} produced no revision`);
     // Anchor the snapshot: an unreferenced commit-tree object is pruned by
     // routine `git gc`, which would destroy the recorded base permanently.
-    // The sha-named ref is swept by sweepBaseRefs once no contract needs it.
+    // The sha-named ref is deleted by deleteBaseRefs when the contract is re-frozen, committed or abandoned.
     const anchored = await git(cwd, ["update-ref", `refs/contract/base-${commit}`, commit], { allowFail: true });
     if (anchored.exitCode !== 0) throw new Error(`could not anchor the base snapshot in ${cwd} (git update-ref failed) — the base could be pruned by git gc`);
     return { sha: commit, dirtyFiles };
@@ -421,16 +421,6 @@ export async function freezeBase(cwd: string): Promise<{ sha: string | null; dir
 export async function deleteBaseRefs(cwd: string, shas: readonly string[]): Promise<void> {
   for (const sha of new Set(shas.filter((s) => /^[0-9a-f]{7,64}$/.test(s)))) {
     await git(cwd, ["update-ref", "-d", `refs/contract/base-${sha}`], { allowFail: true });
-  }
-}
-
-/** Delete snapshot-anchor refs (`refs/contract/base-<sha>`) no live contract references. */
-export async function sweepBaseRefs(cwd: string, keepShas: readonly string[]): Promise<void> {
-  const { stdout } = await git(cwd, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/contract/base-*"], { allowFail: true });
-  const keep = new Set(keepShas);
-  for (const line of stdout.split("\n").filter(Boolean)) {
-    const [ref, sha] = line.split(" ");
-    if (ref && sha && !keep.has(sha)) await git(cwd, ["update-ref", "-d", ref], { allowFail: true });
   }
 }
 

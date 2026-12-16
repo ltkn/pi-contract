@@ -5,15 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, parseJUnitReport, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
-import { EXPLORER_SYSTEM, TRIer_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
+import { EXPLORER_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
 import { cacheEnvFor, cacheRedirectPrefix, envNameAllowed, envScrubPrefix, hygienePrefix, inSiblingCheckout, privateTempRoot, tempRoots } from "../extensions/contract/execenv.ts";
 import { tryGuardFactory } from "../extensions/contract/try.ts";
 import { commandRisk, namesCredentialFile, riskKindScope } from "../extensions/contract/risk.ts";
-import { changedFiles, copyWorktree, freezeBase, hashFileContent, landingPath, mirrorInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, sweepBaseRefs, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
+import { changedFiles, copyWorktree, deleteBaseRefs, freezeBase, hashFileContent, landingPath, mirrorInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectStacks, detectStacksEx } from "../extensions/contract/stack.ts";
 import { changeDir, clearActiveIf, doneWhenItems, doneWhenOverflow, readActive, readChange, readContract, stateRoot, withStateLockSync, writeActive, writeChange, writeContract } from "../extensions/contract/state.ts";
@@ -448,7 +448,7 @@ test("counting sees parameterized, subtest and xunit cases; the progress score p
   const suiteRed = {
     at: 1, ok: false, failures: ["tests: 2 failures", "tests: more"],
     checks: [{ check: "tests" as const, repo: ".", status: "failed" as const }],
-    changedFiles: [], hygiene: [], weakening: [], failBefore: [],
+    changedFiles: [], hygiene: [], failBefore: [],
   };
   const buildBroken = {
     at: 1, ok: false, failures: ["build failed"],
@@ -457,7 +457,7 @@ test("counting sees parameterized, subtest and xunit cases; the progress score p
       { check: "tests" as const, repo: ".", status: "skipped" as const, detail: "the build failed" },
       { check: "lint" as const, repo: ".", status: "skipped" as const, detail: "the build failed" },
     ],
-    changedFiles: [], hygiene: [], weakening: [], failBefore: [],
+    changedFiles: [], hygiene: [], failBefore: [],
   };
   assert.ok(gateProgressScore(buildBroken) > gateProgressScore(suiteRed), "breaking the build is further from green, not closer");
 });
@@ -549,9 +549,10 @@ test("prompts match what ct_try and ct_explore actually do", () => {
   assert.match(section, /no OS sandbox/);
   assert.match(section, /private tool caches/);
   // Tier 1 environment rule, stated where the trier can act on it.
-  assert.match(TRIer_SYSTEM, /may use one/);
-  assert.match(TRIer_SYSTEM, /belongs in your answer/);
-  assert.match(TRIer_SYSTEM, /installs packages/);
+  const trier = trierSystem();
+  assert.match(trier, /may use one/);
+  assert.match(trier, /belongs in your answer/);
+  assert.match(trier, /installs packages/);
   // The explorer's confinement and read-only shape.
   assert.match(EXPLORER_SYSTEM, /confined to this project's repositories/);
   assert.match(EXPLORER_SYSTEM, /no shell/);
@@ -987,7 +988,6 @@ test("gate summary separates preservation weak proofs from missing surface", () 
     failures: [],
     changedFiles: ["src/app.mjs"],
     hygiene: [],
-    weakening: [],
     failBefore: [{ test: "test/legacy.test.mjs", proved: true, weak: true, kind: "preservation" }],
   });
   assert.match(summary, /Preservation only/);
@@ -1855,19 +1855,20 @@ test("gate fails when the contract file is missing, and when a test file is dele
   assert.ok(missing.failures.some((f) => f.includes("contract file is missing")), missing.failures.join("\n"));
 });
 
-test("freezeBase anchors snapshots against gc, sweeps unreferenced ones, and bases zero-commit repos", async () => {
+test("freezeBase anchors snapshots against gc, deletes only named base refs, and bases zero-commit repos", async () => {
   const dir = tempRepo();
   fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
   const { sha } = await freezeBase(dir);
   assert.ok(sha && /^[0-9a-f]{40}$/.test(sha), `zero-commit freeze must still produce a base, got ${sha}`);
   const anchored = execFileSync("git", ["rev-parse", `refs/contract/base-${sha}`], { cwd: dir, encoding: "utf8" }).trim();
   assert.equal(anchored, sha, "the snapshot is anchored where gc cannot prune it");
-  // A second snapshot anchors too; sweeping with only the first kept
-  // deletes the second's ref and keeps the first's.
+  // A second snapshot anchors too; deleting exactly the second's
+  // snapshot ref keeps the first's (and never touches anonymous ones
+  // from another project sharing the repo).
   fs.writeFileSync(path.join(dir, "b.txt"), "two\n");
   const second = await freezeBase(dir);
   assert.ok(second.sha && second.sha !== sha);
-  await sweepBaseRefs(dir, [sha]);
+  await deleteBaseRefs(dir, [second.sha]);
   const refs = execFileSync("git", ["for-each-ref", "--format=%(refname)", "refs/contract/"], { cwd: dir, encoding: "utf8" });
   assert.ok(refs.includes(`refs/contract/base-${sha}`), refs);
   assert.ok(!refs.includes(`base-${second.sha}`), refs);
@@ -2509,6 +2510,23 @@ test("owningStackIndex assigns by longest path prefix, not first kind match", ()
   assert.equal(owningStackIndex(stacks, "api/calc_test.go"), 0);
   assert.equal(owningStackIndex(stacks, "calc_test.go"), 0, "root file falls back to first kind match");
   assert.equal(owningStackIndex(stacks, "src/x.test.ts"), 2);
+});
+
+test("a source package named env is discovered; only a venv with pyvenv.cfg is skipped", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-env-pkg-"));
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({}));
+  fs.mkdirSync(path.join(dir, "packages", "env"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "packages", "env", "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.mkdirSync(path.join(dir, "packages", "venv"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "packages", "venv", "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.mkdirSync(path.join(dir, "env"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "env", "pyvenv.cfg"), "home = /usr/bin\n");
+  fs.writeFileSync(path.join(dir, "env", "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  const labels = detectStacks(dir).map((s) => s.label);
+  assert.ok(labels.includes("packages/env"), labels.join(","));
+  assert.ok(labels.includes("packages/venv"), labels.join(","));
+  assert.ok(!labels.includes("env"), labels.join(","));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("detectStacks finds nested Go modules, env/ venvs, tests/conftest.py and Django", () => {
@@ -3890,7 +3908,7 @@ test("persisted state is schema-validated: unknown phase and malformed verdicts 
     assert.equal(readGate(dir, "x"), undefined, "an ok-only verdict blob is no verdict");
     fs.writeFileSync(
       path.join(changeDir(dir, "x"), "gate.json"),
-      JSON.stringify({ at: 1, ok: true, checks: [], failures: [], changedFiles: [], hygiene: [], weakening: [], failBefore: [], treeHash: "abc" }),
+      JSON.stringify({ at: 1, ok: true, checks: [], failures: [], changedFiles: [], hygiene: [], failBefore: [], treeHash: "abc" }),
     );
     assert.equal(readGate(dir, "x")?.ok, true, "a well-formed verdict still reads");
   } finally {
@@ -3959,14 +3977,6 @@ test("git config: only inert keys are soft; persistent and outside-repo targets 
   const hardReset = commandRisk("git reset --hard HEAD~1", opts);
   assert.ok(softReset && hardReset);
   assert.notEqual(riskKindScope(softReset), riskKindScope(hardReset), "a reset kind grant must not cover the destructive spelling");
-});
-
-test("JUnit skipped cases are not executed evidence", () => {
-  const xml = `<testsuites><testsuite name="s"><testcase classname="A" name="a"/><testcase classname="A" name="b"><skipped/></testcase><testcase classname="A" name="c"><failure>x</failure></testcase></testsuite></testsuites>`;
-  const summary = parseJUnitReport(xml);
-  assert.equal(summary?.executed, 2);
-  assert.deepEqual(summary?.passed, ["a"]);
-  assert.deepEqual(summary?.failed, ["c"]);
 });
 
 test("instrumentDiffers flags any whole-file change (scripts and dependency edits alike)", () => {

@@ -720,7 +720,7 @@ test("a resumed pass resets the stall budget and hands the new builder the last 
   const state = JSON.parse(fs.readFileSync(path.join(chDir, "state.json"), "utf8")) as Record<string, unknown>;
   Object.assign(state, { attempts: 3, bestFailures: 4, tests: ["test/old.test.mjs"], assumptions: ["Assumed the old webhook is dead"], dirtyAtFreeze: ["legacy.txt"] });
   fs.writeFileSync(path.join(chDir, "state.json"), JSON.stringify(state));
-  fs.writeFileSync(path.join(chDir, "gate.json"), JSON.stringify({ at: 1, ok: false, checks: [{ check: "tests", repo: ".", status: "failed" }], failures: ["tests (npm run test) failed: MARKER_FAILURE"], changedFiles: [], hygiene: [], weakening: [], failBefore: [] }));
+  fs.writeFileSync(path.join(chDir, "gate.json"), JSON.stringify({ at: 1, ok: false, checks: [{ check: "tests", repo: ".", status: "failed" }], failures: ["tests (npm run test) failed: MARKER_FAILURE"], changedFiles: [], hygiene: [], failBefore: [] }));
   fs.writeFileSync(path.join(dir, ".pi/contract/active.json"), JSON.stringify({ name: "old-change", phase: "paused", baseSha: head, repos: [], createdAt: 1 }));
   fs.mkdirSync(path.join(dir, ".pi/contract"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi/contract/config.json"), JSON.stringify({ extra: { build: "EXTRA_BUILD_MARKER" } }));
@@ -1299,6 +1299,46 @@ test("re-freezing a reused name mints fresh build evidence, not the dead contrac
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("a re-freeze deletes only its predecessor's base anchors, never another contract's", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-anchors-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  fs.writeFileSync(path.join(dir, "a.txt"), "v1\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const head = git("rev-parse", "HEAD").trim();
+  // Another project sharing this repository has its own live base anchor.
+  git("update-ref", `refs/contract/base-${head}`, head);
+  const { pi, commands, tools } = fakePi();
+  contract(pi);
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "plan.jsonl") },
+    ui: { notify: () => {}, select: async (_m: string, choices: string[]) => choices?.[0] },
+    model: undefined,
+  };
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const spec = (tools.get("ct_spec") as unknown as { execute: (id: string, p: unknown, s: unknown, o: unknown, c: unknown) => Promise<unknown> }).execute;
+  const md = "# N\n\n## Goal\nA goal with enough words to pass any length check, and decisions and pointers galore here.\n\n## Done when\n- it works\n";
+  fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
+  await spec("1", { name: "x-change", title: "X", contract: md }, undefined, undefined, ctx);
+  const state1 = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/changes/x-change/state.json"), "utf8")) as { baseSha: string };
+  assert.ok(state1.baseSha && state1.baseSha !== head);
+  assert.equal(git("rev-parse", `refs/contract/base-${state1.baseSha}`).trim(), state1.baseSha);
+  fs.writeFileSync(path.join(dir, "a.txt"), "v3\n");
+  await spec("2", { name: "x-change", title: "X", contract: md }, undefined, undefined, ctx);
+  const state2 = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/changes/x-change/state.json"), "utf8")) as { baseSha: string };
+  assert.ok(state2.baseSha && state2.baseSha !== state1.baseSha);
+  const refs = git("for-each-ref", "--format=%(refname)", "refs/contract/");
+  assert.ok(!refs.includes(`refs/contract/base-${state1.baseSha}`), "the replaced predecessor's anchor is deleted");
+  assert.ok(refs.includes(`refs/contract/base-${state2.baseSha}`), "the new base stays anchored");
+  assert.ok(refs.includes(`refs/contract/base-${head}`), "another contract's anchor is never swept");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("/c:check refreshes the footer to the verdict it just wrote", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands } = fakePi();
@@ -1628,7 +1668,7 @@ test("/c:commit shows the last gate verdict and needs an explicit commit-anyway 
   fs.writeFileSync(path.join(dir, "a.txt"), "v2\n");
   fs.writeFileSync(
     path.join(dir, ".pi/contract/changes/old-change/gate.json"),
-    JSON.stringify({ at: Date.now(), ok: false, checks: [], failures: ["boom"], changedFiles: [], hygiene: [], weakening: [], failBefore: [] }),
+    JSON.stringify({ at: Date.now(), ok: false, checks: [], failures: ["boom"], changedFiles: [], hygiene: [], failBefore: [] }),
   );
   const { pi, commands } = fakePi();
   contract(pi);
@@ -1809,7 +1849,7 @@ test("a freeze clears the previous incarnation's gate verdict under the same nam
   fs.rmSync(path.join(dir, ".pi/contract/active.json"));
   const chDir = path.join(dir, ".pi/contract/changes/fresh-change");
   fs.mkdirSync(chDir, { recursive: true });
-  fs.writeFileSync(path.join(chDir, "gate.json"), JSON.stringify({ at: 1, ok: true, checks: [], failures: [], changedFiles: [], hygiene: [], weakening: [], failBefore: [] }));
+  fs.writeFileSync(path.join(chDir, "gate.json"), JSON.stringify({ at: 1, ok: true, checks: [], failures: [], changedFiles: [], hygiene: [], failBefore: [] }));
   const { pi, commands, tools } = fakePi();
   contract(pi);
   const counters = { newSessions: 0, builderSent: [] as string[] };
@@ -1835,7 +1875,7 @@ test("/c:status reports the last gate and attempts, not just the phase", async (
   fs.writeFileSync(path.join(chDir, "state.json"), JSON.stringify({ ...state, attempts: 2, tests: ["test/a.test.mjs"] }));
   fs.writeFileSync(
     path.join(chDir, "gate.json"),
-    JSON.stringify({ at: Date.now(), ok: true, checks: [], failures: [], changedFiles: ["a.txt", "b.txt"], hygiene: [], weakening: [], failBefore: [] }),
+    JSON.stringify({ at: Date.now(), ok: true, checks: [], failures: [], changedFiles: ["a.txt", "b.txt"], hygiene: [], failBefore: [] }),
   );
   const { pi, commands } = fakePi();
   contract(pi);

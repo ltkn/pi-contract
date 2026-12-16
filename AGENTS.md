@@ -119,10 +119,6 @@ programmatic gate decide "done" (`ct_done`).
   recorded with `pi.appendUsage` for both).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
-- `report.ts` — structured runner reports (JUnit XML + TAP parsers),
-  re-exported by gate.ts for callers; the gate's verdict no longer reads
-  executed-evidence from runner output (deleted — fail-before obligation
-  is the evidence).
 - `risk.ts` — the one command-risk rule, a short hard-class table over a
   simple shell lexer (quote removal/concatenation, `${IFS}`, basic wrapper
   peeling with elevation recorded, shell-keyword prefixes, fd redirects,
@@ -158,7 +154,7 @@ programmatic gate decide "done" (`ct_done`).
   changes, `--no-renames` so moves surface as delete+add; base submodules
   materialised at their recorded commits at any depth; `freezeBase` throws
   rather than falling back to HEAD, anchors snapshots under
-  `refs/contract/base-<sha>` (swept when unreferenced) and snapshots
+  `refs/contract/base-<sha>` (deleted when the contract replaces/closes it, never by namespace sweep) and snapshots
   zero-commit repos; `landingPath` mirrors Pi's path semantics and walks
   symlink-first-then-`..`; `initSnapshotRepo` gives copies a git identity)
   and bounded shell (output capped during the run, whole process group
@@ -169,7 +165,9 @@ programmatic gate decide "done" (`ct_done`).
   skipped), Cargo, Maven/Gradle wrapper-aware, evidence-based Python
   (pytest only when evidenced anywhere in the bounded tree walk, else
   unittest — or `manage.py test` for Django; venv interpreters from the
-  one `PYTHON_VENV_DIRS` inventory copy-mirroring also uses, Poetry cache
+  one `PYTHON_VENV_DIRS` inventory copy-mirroring also uses, venv-named
+  directories skipped only when `pyvenv.cfg` marks them so a package
+  named `env` is discovered, Poetry cache
   as evidence only, never a gate command), Go modules via `go.mod`
   (nested discovery when no `go.work`), pnpm workspaces from
   `pnpm-workspace.yaml`, Yarn Berry dialect from the lockfile header,

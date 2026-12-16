@@ -10,7 +10,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { PYTHON_VENV_DIRS, poetryVenvRootFor, shellQuote, venvRootRels } from "./git.ts";
+import { PYTHON_VENV_DIRS, isVenvDir, poetryVenvRootFor, shellQuote, venvRootRels } from "./git.ts";
 
 export interface StackCommands {
   format?: string;
@@ -180,7 +180,7 @@ function dirHasProjectMarker(absDir: string): boolean {
 let discoveryTruncatedFlag = false;
 
 function projectDirs(cwd: string): string[] {
-  const skip = new Set(["node_modules", ".git", "vendor", "target", "__pycache__", ".tox", "build", "dist", ".build", "Pods", ...PYTHON_VENV_DIRS]);
+  const skip = new Set(["node_modules", ".git", "vendor", "target", "__pycache__", ".tox", "build", "dist", ".build", "Pods"]);
   const out: string[] = [];
   let visited = 0;
   const walk = (dir: string, rel: string, depth: number): void => {
@@ -199,13 +199,18 @@ function projectDirs(cwd: string): string[] {
     }
     for (const e of entries) {
       if (e.name.startsWith(".") || skip.has(e.name)) continue;
+      const full = path.join(dir, e.name);
       let isDir = false;
       try {
-        isDir = fs.statSync(path.join(dir, e.name)).isDirectory();
+        isDir = fs.statSync(full).isDirectory();
       } catch {
         continue;
       }
-      if (isDir) walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
+      if (!isDir) continue;
+      // An `env`/`venv` directory is a Python environment only when its
+      // pyvenv.cfg marks it: a source package named env is a project.
+      if ((PYTHON_VENV_DIRS as readonly string[]).includes(e.name) && isVenvDir(full)) continue;
+      walk(full, rel ? `${rel}/${e.name}` : e.name, depth + 1);
     }
   };
   walk(cwd, "", 0);
@@ -271,7 +276,7 @@ function workspaceCommand(cwd: string, script: string, pm: PmInfo, berryIncludes
 
 /* ============================ Python evidence ============================ */
 
-const PY_SKIP_DIRS = new Set<string>([...PYTHON_VENV_DIRS, "node_modules", ".git", "__pycache__", ".tox", "build", "dist", ".mypy_cache", ".pytest_cache"]);
+const PY_SKIP_DIRS = new Set<string>(["node_modules", ".git", "__pycache__", ".tox", "build", "dist", ".mypy_cache", ".pytest_cache"]);
 
 /**
  * Bounded tree walk (the one discovery walk): `visit` sees each file's
@@ -298,10 +303,12 @@ function treeFindRel(cwd: string, visit: (rel: string, name: string) => boolean)
       if (e.isFile() && visit(child, e.name)) return child;
     }
     for (const e of entries) {
-      if (e.isDirectory() && !PY_SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) {
-        const hit = walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
-        if (hit !== null) return hit;
-      }
+      if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      const full = path.join(dir, e.name);
+      if ((PYTHON_VENV_DIRS as readonly string[]).includes(e.name) && isVenvDir(full)) continue;
+      if (PY_SKIP_DIRS.has(e.name)) continue;
+      const hit = walk(full, rel ? `${rel}/${e.name}` : e.name, depth + 1);
+      if (hit !== null) return hit;
     }
     return null;
   };

@@ -19,7 +19,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
-import { INSTALL_SEGMENTS, freezeBase, repoProblem, sweepBaseRefs } from "./git.ts";
+import { INSTALL_SEGMENTS, deleteBaseRefs, freezeBase, repoProblem } from "./git.ts";
 import {
   PLANNER_SECTION,
   PLANNER_SUMMARY_INSTRUCTIONS,
@@ -1042,6 +1042,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       // between them and lock entry must refuse this freeze, not be
       // overwritten by it.
       let refusedInside: string | undefined;
+      let staleRefs: { root: string; shas: string[] }[] = [];
       withStateLockSync(ctx.cwd, () => {
       const ownerLocked = readPlanningOwner(ctx.cwd);
       if (ownerLocked && ownerLocked.session !== key) {
@@ -1061,6 +1062,33 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
         return;
       }
       const previous = readChange(ctx.cwd, name);
+      // Base-anchor refs this freeze replaces: only the predecessor's own
+      // SHAs are dropped, never every `refs/contract/base-*` in the repo.
+      // A sibling shared with another project can carry that project's
+      // live contract anchors; sweeping the namespace deleted them.
+      const oldBases = new Map<string, Set<string>>();
+      const collectOld = (state: { baseSha?: string | null; baseShas?: Record<string, string | null> } | undefined): void => {
+        if (!state) return;
+        const add = (rel: string, sha: string | null | undefined) => {
+          if (typeof sha !== "string" || !/^[0-9a-f]{7,40}$/.test(sha)) return;
+          const set = oldBases.get(rel) ?? new Set<string>();
+          set.add(sha);
+          oldBases.set(rel, set);
+        };
+        for (const [rel, sha] of Object.entries(state.baseShas ?? {})) add(rel, sha);
+        add(".", state.baseSha);
+      };
+      collectOld(previous);
+      collectOld(activeLocked);
+      if (running && running.name !== name) collectOld(readChange(ctx.cwd, running.name));
+      const oldRoots = new Map(resolveRepos(ctx.cwd, [...oldBases.keys()].filter((rel) => rel !== ".")).map((r) => [r.rel, r.root]));
+      for (const [rel, shas] of oldBases) {
+        const root = rel === "." ? ctx.cwd : oldRoots.get(rel);
+        if (!root) continue;
+        const keep = baseShas[rel] ?? null;
+        const stale = [...shas].filter((sha) => sha !== keep);
+        if (stale.length > 0) staleRefs.push({ root, shas: stale });
+      }
       writeContract(ctx.cwd, name, contract);
       writeChange(ctx.cwd, {
         name,
@@ -1104,7 +1132,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       } catch {
         /* in-memory only this session */
       }
-      for (const repo of resolveRepos(ctx.cwd, siblings)) await sweepBaseRefs(repo.root, [baseShas[repo.rel] ?? ""]);
+      for (const stale of staleRefs) await deleteBaseRefs(stale.root, stale.shas);
       const wasPending = pendingFreeze.has(key);
       const text = `Contract "${name}" frozen (${doneWhen.length} done-when behaviours). ${
         wasPending

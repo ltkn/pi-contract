@@ -39,9 +39,6 @@ import {
   worktreeBytes,
 } from "./git.ts";
 import { cacheRedirectPrefix, envNameAllowed, privateTempRoot, shellQuote } from "./execenv.ts";
-import { parseJUnitReport } from "./report.ts";
-export { parseJUnitReport };
-export { parseTapReport } from "./report.ts";
 import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
 import { assertStateFileContained, changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
 
@@ -64,7 +61,6 @@ export interface GateResult {
   failures: string[];
   changedFiles: string[];
   hygiene: string[];
-  weakening: string[];
   failBefore: { test: string; proved: boolean; detail?: string; weak?: boolean; kind?: WeakProofKind }[];
   /** Manifest/runner files whose test/build definitions differ from the base: the PASS was earned under today's instruments, named so commit can downgrade it. */
   instrumentChanged?: string[];
@@ -99,7 +95,6 @@ export function readGate(cwd: string, name: string): GateResult | undefined {
     return {
       ...parsed,
       hygiene: Array.isArray(parsed.hygiene) ? parsed.hygiene : [],
-      weakening: Array.isArray(parsed.weakening) ? parsed.weakening : [],
       failBefore: Array.isArray(parsed.failBefore) ? parsed.failBefore : [],
     };
   } catch {
@@ -1758,7 +1753,6 @@ async function runGateInner(
     failures.push(`tree moved during gate: ${shown} ${detail}`);
   };
   const hygiene: string[] = [];
-  const weakening: string[] = [];
   const failBefore: GateResult["failBefore"] = [];
   const changedShown: string[] = [];
   const formatChanged: string[] = [];
@@ -2878,7 +2872,6 @@ async function runGateInner(
     failures,
     changedFiles: changedShown,
     hygiene,
-    weakening,
     failBefore,
     failBeforeProofKeys: proofKeys,
     treeHash: hashTreeParts(treeParts),
