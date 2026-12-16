@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { loadAdapter } from "./adapter.ts";
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
@@ -17,7 +18,7 @@ import { approveCurrentInstruments, currentInstrumentHashes, gateProgressScore, 
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { ATTENDED_ENV_EXTRA, hygienePrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
+import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, hygienePrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
@@ -208,18 +209,20 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     if (ev.toolName !== "bash") return undefined;
     defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, {
-      cwd: ctx.cwd,
-      writableRoots: [...writableRoots, ...tempRoots()],
-    });
-    // Every builder shell runs with the same hygiene prefix (scrub
-    // first, then private tool caches; see execenv.ts) — a builder
-    // script must never read the session's secrets by file indirection
-    // (`node probe.mjs` reading process.env). There is no OS sandbox by
-    // design; for judged risks the dialog is the human checkpoint; it
-    // shows the model's command and states that Contract runs it with
-    // the scrub and private caches.
-    const hygienic = `${hygienePrefix(privateCacheRoot(), ATTENDED_ENV_EXTRA)}${command}`;
+    // Explicit adapter projects trust the host: the builder shell runs
+    // unjudged (no shell-dialog risk class, no env scrub), with only
+    // private tool caches redirected; legacy projects keep the risk table
+    // and hygiene prefix.
+    const adapterProject = loadAdapter(ctx.cwd).adapter !== undefined;
+    const risk = adapterProject
+      ? undefined
+      : commandRisk(command, {
+          cwd: ctx.cwd,
+          writableRoots: [...writableRoots, ...tempRoots()],
+        });
+    const hygienic = adapterProject
+      ? `${cacheRedirectPrefix(privateCacheRoot())}${command}`
+      : `${hygienePrefix(privateCacheRoot(), ATTENDED_ENV_EXTRA)}${command}`;
     if (risk) {
       const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {

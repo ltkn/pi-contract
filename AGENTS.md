@@ -41,7 +41,24 @@ programmatic gate decide "done" (`ct_done`).
   both ways — paused↔done, and building→done only from the owning session —
   only for the exact record snapshot, narrating its effect (recorded /
   advisory-ephemeral / moved-during-gate) from one derivation).
-- `gate.ts` — per contract repository: format check in a throwaway copy
+- `adapter.ts` — the explicit project adapter: `contract.adapter.json` at a
+  repository root declares stacks (`kind`, `label`, `commands`, optional
+  `tests` globs, optional `report` `{format, path}`), `harness` globs and
+  `instruments` globs. When present, stack detection, harness overlay,
+  instrument pinning and fail-before use exactly these declarations (no
+  name heuristics); malformed adapters fail by name. Auto-detection remains
+  only as the legacy starter path when no adapter file exists.
+- `report.ts` — structured test reports (JUnit XML, generic Contract JSON
+  `{tests:[{file,name,status}]}`, Vitest/Jest JSON) and the report-only
+  fail-before rule (`failBeforeFromReports`): failed identities come from
+  reports written at `$CONTRACT_REPORT`, never from stdout grammar. A
+  runner without a report proves nothing at fail-before; a new failing test
+  on base proves strong, a pre-existing file with no test-count growth and
+  no new failure is weak preservation, and a new file passing on base is
+  unproved.
+- `gate.ts` — per contract repository (adapter repos use their declared
+  stacks/harness/instruments and structured reports; legacy repos keep the
+  starter heuristics): format check in a throwaway copy
   (scrubbed env, private caches; check-only — the gate never writes the
   real tree; would-change files fail by name; skipped on ephemeral
   checks and refused copies),
@@ -90,9 +107,11 @@ programmatic gate decide "done" (`ct_done`).
   compile/load-dead lends nothing), and bare `error:` never a
   death signal: cargo's failure trailer is one);
   proofs cached per file
-  by hash of base + build/test commands + test and harness contents in
+  by hash of base + adapter + build/test commands + test and harness contents in
   `gate.json`; judged-bytes hashes are taken immediately before each repo's
-  copy). One aggregate gate deadline (`gateDeadlineSec`) bounds the whole
+  copy). Main-gate tool caches are reusable under `os.tmpdir()/contract-gate-cache`,
+  keyed by repository + adapter + lockfile bytes + gateEnv/config commands
+  (base proofs keep per-run caches). One aggregate gate deadline (`gateDeadlineSec`) bounds the whole
   run across per-command timeouts. One gate at a
   time (`gate.lock` claim). Every verdict carries `treeHash`, the hash of
   the changed files it judged — mode and link target included, derived
@@ -190,6 +209,10 @@ programmatic gate decide "done" (`ct_done`).
   O_EXCL state lock (`withStateLockSync`). Gate environments are
   scrubbed/allow-listed at spawn (`gateCommandEnv`); there is no sandbox
   probe — execution is unsandboxed by design (see execenv.ts).
+  Projects with `contract.adapter.json` are explicit trusted projects: plan
+  and builder shells skip the shell-risk table, dialog and env scrub and
+  only redirect private caches (Pi's own shell/tool permissions are the
+  boundary).
 - `prompts.ts` — every prompt Contract sends.
 
 Tests: `npm run check` (strict typecheck + `node --test`). `test/fake-sdk.mjs`

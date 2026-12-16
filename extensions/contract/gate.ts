@@ -38,9 +38,11 @@ import {
   type ShellResult,
   worktreeBytes,
 } from "./git.ts";
-import { cacheRedirectPrefix, envNameAllowed, privateTempRoot, shellQuote } from "./execenv.ts";
+import { cacheEnvFor, cacheRedirectPrefix, envNameAllowed, privateTempRoot, shellQuote } from "./execenv.ts";
 import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
 import { assertStateFileContained, changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
+import { adapterHarness, adapterInstrument, adapterMatchesAny, adapterReportPath, loadAdapter, type Adapter } from "./adapter.ts";
+import { failBeforeFromReports, readStructuredReport } from "./report.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -1401,8 +1403,13 @@ export function isInstrument(rel: string): boolean {
   );
 }
 
-export function instrumentDiffers(rel: string, baseText: string | null, curText: string | undefined): boolean {
-  if (!isInstrument(rel)) return false;
+export function instrumentDiffers(
+  rel: string,
+  baseText: string | null,
+  curText: string | undefined,
+  instrument: (rel: string) => boolean = isInstrument,
+): boolean {
+  if (!instrument(rel)) return false;
   if (curText === undefined) return baseText !== null;
   if (baseText === null) return true;
   return baseText !== curText;
@@ -1475,8 +1482,10 @@ export async function currentInstrumentHashes(cwd: string, name: string): Promis
   const out: Record<string, string> = {};
   for (const repo of resolveRepos(cwd, change.repos ?? [])) {
     const recorded = change.baseShas?.[repo.rel] ?? (repo.rel === "." ? change.baseSha : null);
+    const loadedAdapter = loadAdapter(repo.root);
+    const adapter = loadedAdapter.error ? undefined : loadedAdapter.adapter;
     for (const rel of await changedFiles(repo.root, validSha(recorded))) {
-      if (isInstrument(rel)) out[shownRepoPath(repo.rel, rel)] = await hashFileContent(path.join(repo.root, rel));
+      if (adapter ? adapterInstrument(adapter, rel) : isInstrument(rel)) out[shownRepoPath(repo.rel, rel)] = await hashFileContent(path.join(repo.root, rel));
     }
   }
   return out;
@@ -1542,7 +1551,8 @@ export function isHarnessLike(rel: string): boolean {
 }
 
 /** Whether a test file belongs to a stack kind (fail-before grouping); `make` owns nothing specifically and only ever runs as fallback. */
-export function stackOwnsTest(kind: string, rel: string): boolean {
+export function stackOwnsTest(kind: string, rel: string, patterns?: readonly string[]): boolean {
+  if (patterns && patterns.length > 0) return adapterMatchesAny(patterns, rel);
   if (kind === "python") return /\.py$/i.test(rel);
   if (kind === "cargo") return /\.rs$/i.test(rel);
   if (kind === "go") return /_test\.go$/i.test(rel);
@@ -1569,7 +1579,7 @@ export function owningStackIndex(stacks: readonly DetectedStack[], rel: string):
   let firstKind = -1;
   for (let i = 0; i < stacks.length; i++) {
     const s = stacks[i];
-    if (!s.commands.test || !stackOwnsTest(s.kind, rel)) continue;
+    if (!s.commands.test || !stackOwnsTest(s.kind, rel, s.tests)) continue;
     if (firstKind < 0) firstKind = i;
     const prefix = s.label !== s.kind ? s.label : "";
     if (prefix && (rel === prefix || rel.startsWith(`${prefix}/`)) && prefix.length > bestLen) {
@@ -1831,6 +1841,32 @@ async function runGateInner(
     listedByRepo.set(repo.rel, { listed, bytes: await worktreeBytes(repo.root, listed, copyCap) });
   }
 
+  // Explicit project adapters: one `contract.adapter.json` per repository
+  // declares stacks/commands/tests/harness/instruments/report format.
+  // When present the gate uses exactly those declarations; a malformed
+  // adapter fails by name.
+  const adaptersByRepo = new Map<string, Adapter | undefined>();
+  const adapterHashesByRepo = new Map<string, string | undefined>();
+  for (const repo of repos) {
+    if (badRepos.has(repo.rel)) continue;
+    const loaded = loadAdapter(repo.root);
+    if (loaded.error) {
+      failures.push(`${label(repo.rel)}contract adapter: ${loaded.error}`);
+      adaptersByRepo.set(repo.rel, undefined);
+      continue;
+    }
+    adaptersByRepo.set(repo.rel, loaded.adapter);
+    adapterHashesByRepo.set(repo.rel, loaded.hash);
+  }
+  const isInstrumentAt = (repoRel: string, rel: string): boolean => {
+    const adapter = adaptersByRepo.get(repoRel);
+    return adapter ? adapterInstrument(adapter, rel) : isInstrument(rel);
+  };
+  const isHarnessAt = (repoRel: string, rel: string): boolean => {
+    const adapter = adaptersByRepo.get(repoRel);
+    return adapter ? adapterHarness(adapter, rel) : isHarnessLike(rel);
+  };
+
   // Tripwire baseline, taken before any judged script runs (format
   // first): the real .git config/hooks are re-proved untouched at the
   // end (see snapshotCriticalFiles).
@@ -1917,8 +1953,27 @@ async function runGateInner(
   // copy and infects future real builds). ct_try/attended shells already
   // redirected caches; the gate was the missed surface. Deleted with
   // gateParent at the end of the run.
-  const gateCacheRoot = path.join(gateParent, ".contract-caches");
-  fs.mkdirSync(gateCacheRoot, { recursive: true });
+  // Reusable main-gate tool caches, keyed by repository + adapter +
+  // lockfile bytes: repeated gates of the same dependency state reuse
+  // installations, while a changed lockfile or adapter starts a fresh cache.
+  // The base proof keeps its own per-run copy so fixed and base targets
+  // never share artefacts.
+  const cacheKeyParts: string[] = [`env:${[...config.gateEnv].sort().join(",")}`, `commands:${JSON.stringify(config.commands)}`];
+  for (const repo of repos) {
+    if (badRepos.has(repo.rel)) continue;
+    cacheKeyParts.push(realPathOrSelf(repo.root), `adapter:${adapterHashesByRepo.get(repo.rel) ?? "legacy"}`);
+    for (const rel of (listedByRepo.get(repo.rel)?.listed ?? []).filter(isLockfile).sort()) {
+      cacheKeyParts.push(`${rel}\0${await hashFileContent(path.join(repo.root, rel))}`);
+    }
+  }
+  const gateCacheRoot = path.join(
+    os.tmpdir(),
+    "contract-gate-cache",
+    crypto.createHash("sha256").update(cacheKeyParts.join("\n")).digest("hex").slice(0, 16),
+  );
+  for (const dir of Object.values(cacheEnvFor(gateCacheRoot))) {
+    if (path.isAbsolute(dir)) fs.mkdirSync(dir, { recursive: true });
+  }
   const gateCachePrefix = cacheRedirectPrefix(gateCacheRoot);
   const mirrorDestByRoot = new Map<string, string>();
   const usedMirrorNames = new Set<string>();
@@ -1972,7 +2027,12 @@ async function runGateInner(
     const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
     // Overrides describe the project repository (config lives there);
     // siblings always auto-detect from their own manifests.
-    const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...(reportedByRepo.get(repo.rel) ?? [])]);
+    const stacks = detectStacks(
+      repo.root,
+      repo.rel === "." ? config.commands : {},
+      [...preChanged, ...(reportedByRepo.get(repo.rel) ?? [])],
+      adaptersByRepo.get(repo.rel),
+    );
     const formatStacks = stacks.filter((s) => s.commands.format);
     if (formatStacks.length > 0) {
       // Format check in a throwaway copy (never the judged mirror, never
@@ -2143,7 +2203,12 @@ async function runGateInner(
       failures.push(`${label(repo.rel)}invalid base revision recorded in state; fail-before proof and change detection have no base`);
     }
     const changed = await changedFiles(repo.root, baseSha);
-    const detected = detectStacksEx(repo.root, repo.rel === "." ? config.commands : {}, [...changed, ...(reportedByRepo.get(repo.rel) ?? [])]);
+    const detected = detectStacksEx(
+      repo.root,
+      repo.rel === "." ? config.commands : {},
+      [...changed, ...(reportedByRepo.get(repo.rel) ?? [])],
+      adaptersByRepo.get(repo.rel),
+    );
     const stacks = detected.stacks;
     // A bounded discovery walk that hit its cap may have missed the very
     // subpackage this change touches: its tests then never run while its
@@ -2160,7 +2225,7 @@ async function runGateInner(
       const instrumentPairs: { shown: string; hash: string }[] = [];
       for (const rel of changed) {
         const baseText = await readAt(repo.root, baseSha, rel);
-        if (instrumentDiffers(rel, baseText, readTextFile(repo.root, rel))) {
+        if (instrumentDiffers(rel, baseText, readTextFile(repo.root, rel), (r) => isInstrumentAt(repo.rel, r))) {
           instrumentPairs.push({ shown: shownRepoPath(repo.rel, rel), hash: await hashFileContent(path.join(repo.root, rel)) });
         }
       }
@@ -2208,7 +2273,7 @@ async function runGateInner(
     const isSnapshotLike = (rel: string): boolean =>
       /(^|\/)__snapshots__(\/|$)/.test(rel) || /(^|\/)snapshots?(\/|$)/.test(rel) || /\.(snap|golden)$/i.test(rel) || /\.snap\./.test(rel);
     for (const rel of changed) {
-      if (!isHarnessLike(rel) || isLockfile(rel) || isSnapshotLike(rel)) continue;
+      if (!isHarnessAt(repo.rel, rel) || isLockfile(rel) || isSnapshotLike(rel)) continue;
       try {
         if (fs.statSync(path.join(repo.root, rel)).size > MAX_FILE_BYTES) {
           failures.push(
@@ -2262,17 +2327,26 @@ async function runGateInner(
       // Facts, derived once: ok (skip logic), ran (evidenced or not),
       // timedOut (narrated, with the knob). Conflating them made a
       // ran-and-failed suite also claim it never executed.
-      const runInCopy = async (check: CheckOutcome["check"], stackLabel: string, command: string | undefined) => {
+      const runInCopy = async (check: CheckOutcome["check"], stackLabel: string, command: string | undefined, stack?: DetectedStack) => {
         const stackBit = stacks.length > 1 ? { stack: stackLabel } : {};
         if (!command) {
           checks.push({ check, repo: repo.rel, ...stackBit, status: "not configured" });
           return { ok: true, aborted: false };
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
+        const report = check === "tests" ? stack?.report : undefined;
+        const reportFile = report ? adapterReportPath(copyRoot, report) : undefined;
+        if (report && reportFile) {
+          fs.mkdirSync(path.dirname(reportFile), { recursive: true });
+          fs.rmSync(reportFile, { force: true });
+        }
+        const commandEnv = report && reportFile
+          ? { ...env, CONTRACT_REPORT: reportFile, CONTRACT_REPORT_FORMAT: report.format, CONTRACT_REPORT_PATH: report.path }
+          : env;
         const r = await runBudgeted(
           `${gateCachePrefix}${command}`,
           copyRoot,
-          { timeoutSec, signal, env },
+          { timeoutSec, signal, env: commandEnv },
         );
         const ok = r.exitCode === 0;
         const detail = tail(r.output) + timedOutNote(r.timedOut);
@@ -2295,12 +2369,12 @@ async function runGateInner(
       // with no detected stack at all keeps the single not-configured pass.
       const effectiveStacks = stacks.length > 0 ? stacks : [{ kind: "none", label: "", commands: {} as StackCommands }];
       for (const stack of effectiveStacks) {
-        const built = await runInCopy("build", stack.label, stack.commands.build);
+        const built = await runInCopy("build", stack.label, stack.commands.build, stack);
         if (built.ok) {
           if (stack.commands.test) {
-            await runInCopy("tests", stack.label, stack.commands.test);
+            await runInCopy("tests", stack.label, stack.commands.test, stack);
           }
-          await runInCopy("lint", stack.label, stack.commands.lint);
+          await runInCopy("lint", stack.label, stack.commands.lint, stack);
         } else {
           const blockedDetail = built.aborted ? "aborted" : "the build failed";
           checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: blockedDetail });
@@ -2375,7 +2449,7 @@ async function runGateInner(
       // Python-relative imports wholesale). A stub helper outside the name
       // patterns escapes overlay — accepted residual of the simplification;
       // helpers under test/support-shaped paths are covered.
-      const harnessSet = new Set(changed.filter((rel) => isHarnessLike(rel)));
+      const harnessSet = new Set(changed.filter((rel) => isHarnessAt(repo.rel, rel)));
       const harnessRels = changed.filter((rel) => harnessSet.has(rel) && !toProve.includes(rel)).sort();
       // Missing-surface credit excludes harness files: today's harness is
       // overlaid on the base below, so a base run dying on a missing
@@ -2428,7 +2502,9 @@ async function runGateInner(
         const testCommand = stack.commands.test;
         const buildCommand = stack.commands.build;
         const stackLabel = stack.label;
-        const configRels = harnessRels;
+        const configRels = [...new Set([...harnessRels, ...changed.filter((rel) => isInstrumentAt(repo.rel, rel))])].sort();
+        const adapter = adaptersByRepo.get(repo.rel);
+        const structuredReport = adapter ? stack.report : undefined;
         // Base proofs run against their own cargo target (see repoEnv).
         // baseEnv is derived inside the uncached-proof block below, next
         // to the per-proof cache root it points Cargo at.
@@ -2450,7 +2526,9 @@ async function runGateInner(
           // gateEnv the base runs execute under; v9 keys are earned under
           // the reported-files obligation with name-pattern harness only
           // (importer classification deleted) and are never reused from v8.
-          hash.update("fail-before-per-file-v9\n");
+          hash.update("fail-before-per-file-v10\n");
+          hash.update(adapterHashesByRepo.get(repo.rel) ?? "");
+          hash.update(structuredReport ? `report:${structuredReport.format}:${structuredReport.path}` : "report:legacy");
           hash.update(proofExtra);
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
@@ -2607,11 +2685,11 @@ async function runGateInner(
                 );
                 return { ok: r.exitCode === 0 && !r.timedOut && !r.aborted, output: r.output };
               };
-              const runSuite = () =>
+              const runSuite = (envForSuite: NodeJS.ProcessEnv = baseEnv) =>
                 runBudgeted(
                   `${baseCachePrefix}${testCommand}`,
                   baseRoot,
-                  { timeoutSec, signal, env: baseEnv },
+                  { timeoutSec, signal, env: envForSuite },
                 );
               const built = await runBuild();
               if (!built.ok) {
@@ -2624,8 +2702,40 @@ async function runGateInner(
                     detail: `the base tree does not build (${buildCommand}), so no fail-before run on it can prove anything: ${tail(built.output, 400)} — the base is frozen at freeze time and cannot be rebased from here; to unblock, /c:abandon this contract, land the base fix, then re-plan and re-freeze over a tree that builds`,
                   });
                 }
+              } else if (adapter && !structuredReport) {
+                for (const rel of uncached) {
+                  const shown = shownRepoPath(repo.rel, rel);
+                  results.set(rel, {
+                    proved: false,
+                    detail: `${shown}: stack "${stackLabel}" has no structured report in contract.adapter.json — declare report.format and report.path; fail-before compares structured reports, not stdout`,
+                  });
+                }
               } else {
-                const baseline = await runSuite();
+                const reportPath = structuredReport ? adapterReportPath(baseRoot, structuredReport) : undefined;
+                const suiteEnv = structuredReport && reportPath
+                  ? { ...baseEnv, CONTRACT_REPORT: reportPath, CONTRACT_REPORT_FORMAT: structuredReport.format, CONTRACT_REPORT_PATH: structuredReport.path }
+                  : baseEnv;
+                if (reportPath) {
+                  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+                  fs.rmSync(reportPath, { force: true });
+                }
+                const baseline = await runSuite(suiteEnv);
+                const baseReport = structuredReport && reportPath
+                  ? readStructuredReport(reportPath, structuredReport.format, baseRoot)
+                  : undefined;
+                // A base tree with no tests at all may leave the report
+                // unwritten while the runner exits 0; an empty baseline
+                // is then valid, not a broken report.
+                const baselineReport = baseReport ?? (structuredReport && baseline.exitCode === 0 ? { tests: [] } : undefined);
+                if (structuredReport && !baselineReport) {
+                  for (const rel of uncached) {
+                    const shown = shownRepoPath(repo.rel, rel);
+                    results.set(rel, {
+                      proved: false,
+                      detail: `${shown}: the baseline run produced no structured ${structuredReport.format} report at ${structuredReport.path} — fail-before compares failed identities from reports, not stdout`,
+                    });
+                  }
+                } else {
                 const setParams = new Set<string>();
                 for (const rel of groupFiles) {
                   const t = readTextFile(repo.root, rel);
@@ -2672,29 +2782,62 @@ async function runGateInner(
                     // symlink preserved from the extracted base.
                     fs.rmSync(target, { force: true });
                     fs.writeFileSync(target, overlayText);
-                    const baseContent = await readAt(repo.root, baseSha, rel);
-                    const todayNames = declaredTestNames(content);
-                    const baseNames = baseContent ? declaredTestNames(baseContent) : new Set<string>();
                     // Rebuild so build→test pipelines judge the overlaid test.
                     const rebuilt = await runBuild();
                     if (!rebuilt.ok) {
-                      // A build that compiles tests (dotnet) dies on the
-                      // new API exactly as a test run would: the same
-                      // missing-surface attribution applies here.
-                      const surface = missingSurface(rebuilt.output, addedFiles, changed, providedNames);
-                      outcome =
-                        surface && !baselineDead
-                          ? {
-                              proved: true,
-                              weak: true,
-                              kind: "missing-surface",
-                              detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
-                            }
-                          : {
-                              proved: false,
-                              detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
-                            };
+                      outcome = structuredReport
+                        ? {
+                            proved: false,
+                            detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
+                          }
+                        : (() => {
+                            // Legacy fallback only when no adapter is present.
+                            const surface = missingSurface(rebuilt.output, addedFiles, changed, providedNames);
+                            return surface && !baselineDead
+                              ? {
+                                  proved: true,
+                                  weak: true,
+                                  kind: "missing-surface",
+                                  detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
+                                }
+                              : {
+                                  proved: false,
+                                  detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
+                                };
+                          })();
+                    } else if (structuredReport) {
+                      if (!reportPath) {
+                        outcome = { proved: false, detail: `${shown}: no structured report path is declared for stack "${stackLabel}"` };
+                      } else {
+                        fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+                        fs.rmSync(reportPath, { force: true });
+                        const r = await runSuite(suiteEnv);
+                        const overlayReport = readStructuredReport(reportPath, structuredReport.format, baseRoot);
+                        if (!overlayReport || !baselineReport) {
+                          outcome = {
+                            proved: false,
+                            detail: `${shown}: the fail-before run produced no readable structured ${structuredReport.format} report at ${structuredReport.path} — failed identities are compared from reports, not stdout`,
+                          };
+                        } else {
+                          const verdict = failBeforeFromReports({
+                            rel,
+                            run: r,
+                            baseline,
+                            overlay: overlayReport,
+                            base: baselineReport,
+                            baseFileExists: baseFiles.has(rel),
+                          });
+                          outcome = verdict.proved
+                            ? { proved: true }
+                            : verdict.weakPreservation
+                              ? { proved: true, weak: true, kind: "preservation", detail: `${shown}: ${verdict.detail}` }
+                              : { proved: false, detail: `${shown}: ${verdict.detail}` };
+                        }
+                      }
                     } else {
+                      const baseContent = await readAt(repo.root, baseSha, rel);
+                      const todayNames = declaredTestNames(content);
+                      const baseNames = baseContent ? declaredTestNames(baseContent) : new Set<string>();
                       const r = await runSuite();
                       // The proof rule lives in failBeforeVerdict: an
                       // attributable failing identity beyond the baseline's,
@@ -2739,46 +2882,35 @@ async function runGateInner(
                                           ? `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`
                                           : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
                           };
-                    }
-                    // Preservation: a file that existed at the base with
-                    // no newly declared test name and either passes there
-                    // or fails only with the base's own baseline failures
-                    // proves preservation, not new behaviour. A file that
-                    // declares a test name absent at base owes strong
-                    // proof for it: a new test that passes on the base
-                    // proves nothing, never preservation. Recorded weak
-                    // (named at commit), so legit test refactors stop
-                    // deadlocking against an impossible obligation.
-                    // (Absent-at-base files never convert.)
-                    const newDeclared = [...todayNames].filter((name) => !baseNames.has(name));
-                    // Count growth is the line: a pure refactor may rename
-                    // or consolidate tests (same or fewer declared names,
-                    // weak evidence named at commit), but a file declaring
-                    // more tests than its base must fail on the base for
-                    // the new ones.
-                    const grew = todayNames.size > baseNames.size;
-                    if (
-                      !outcome.proved &&
-                      baseFiles.has(rel) &&
-                      !grew &&
-                      (verdictReason === "passes-on-base" || verdictReason === "unattributed")
-                    ) {
-                      outcome = {
-                        proved: true,
-                        weak: true,
-                        kind: "preservation",
-                        detail: `${shown}: preservation — this file existed at the base and passes there, so it proves preservation, not new behaviour; weak evidence, named at commit`,
-                      };
-                    } else if (
-                      !outcome.proved &&
-                      baseFiles.has(rel) &&
-                      grew &&
-                      (verdictReason === "passes-on-base" || verdictReason === "unattributed")
-                    ) {
-                      outcome = {
-                        proved: false,
-                        detail: `${shown}: new declared test(s) (${newDeclared.slice(0, 5).join(", ")}${newDeclared.length > 5 ? `, … ${newDeclared.length - 5} more` : ""}) do not fail on the base code beyond the tests already failing there — a new test that passes on the base proves nothing about the behaviour; make it fail before the change (a test file of its own works too)`,
-                      };
+                      // Preservation: a file that existed at the base with
+                      // no growth in declared test names and either passes
+                      // there or fails only with the base's own baseline
+                      // failures proves preservation, not new behaviour.
+                      const newDeclared = [...todayNames].filter((name) => !baseNames.has(name));
+                      const grew = todayNames.size > baseNames.size;
+                      if (
+                        !outcome.proved &&
+                        baseFiles.has(rel) &&
+                        !grew &&
+                        (verdictReason === "passes-on-base" || verdictReason === "unattributed")
+                      ) {
+                        outcome = {
+                          proved: true,
+                          weak: true,
+                          kind: "preservation",
+                          detail: `${shown}: preservation — this file existed at the base and passes there, so it proves preservation, not new behaviour; weak evidence, named at commit`,
+                        };
+                      } else if (
+                        !outcome.proved &&
+                        baseFiles.has(rel) &&
+                        grew &&
+                        (verdictReason === "passes-on-base" || verdictReason === "unattributed")
+                      ) {
+                        outcome = {
+                          proved: false,
+                          detail: `${shown}: new declared test(s) (${newDeclared.slice(0, 5).join(", ")}${newDeclared.length > 5 ? `, … ${newDeclared.length - 5} more` : ""}) do not fail on the base code beyond the tests already failing there — a new test that passes on the base proves nothing about the behaviour; make it fail before the change (a test file of its own works too)`,
+                        };
+                      }
                     }
                     } // else: overlay and suite ran contained in the base copy
                   } finally {
@@ -2786,6 +2918,7 @@ async function runGateInner(
                   }
                   results.set(rel, outcome);
                   if (outcome.proved) proofKeys[keyOf(rel)] = encodeProofKey(await proofKeyFor(rel), outcome);
+                }
                 }
               }
               } // if (!baseBroken)

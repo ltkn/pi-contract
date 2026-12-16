@@ -17,6 +17,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
+import { loadAdapter } from "./adapter.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
 import { INSTALL_SEGMENTS, deleteBaseRefs, freezeBase, repoProblem } from "./git.ts";
@@ -29,7 +30,7 @@ import {
   plannerSection,
 } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { ATTENDED_ENV_EXTRA, hygienePrefix, privateCacheRoot, tempRoots } from "./execenv.ts";
+import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, hygienePrefix, privateCacheRoot, tempRoots } from "./execenv.ts";
 import {
   type Active,
   changeDir,
@@ -750,17 +751,21 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     const writableRoots = repos.map((r) => r.root);
     // Snapshot before any dialog: an approved command is measured too.
     if (ev.toolCallId) treesBefore.set(ev.toolCallId, snapshotTrees(repos));
-    const risk = commandRisk(command, {
-      cwd: ctx.cwd,
-      writableRoots: [...writableRoots, ...tempRoots()],
-    });
-    // Every attended shell runs with the same hygiene prefix (scrub
-    // first, then private tool caches; see execenv.ts): script-file code
-    // reading process.env sees only the allowlist. There is no OS
-    // sandbox by design — for judged risks the dialog is the human
-    // checkpoint; it shows the model's command and states that Contract
-    // runs it with the scrub and private caches.
-    const hygienic = `${hygienePrefix(privateCacheRoot(), ATTENDED_ENV_EXTRA)}${command}`;
+    // An explicit contract.adapter.json project trusts the host: its
+    // attended shell runs unjudged (no shell-dialog risk class, no env
+    // scrub — Pi's own shell/tool permissions are the boundary), with only
+    // private tool caches redirected. Legacy projects keep the risk table
+    // and hygiene prefix.
+    const adapterProject = loadAdapter(ctx.cwd).adapter !== undefined;
+    const risk = adapterProject
+      ? undefined
+      : commandRisk(command, {
+          cwd: ctx.cwd,
+          writableRoots: [...writableRoots, ...tempRoots()],
+        });
+    const hygienic = adapterProject
+      ? `${cacheRedirectPrefix(privateCacheRoot())}${command}`
+      : `${hygienePrefix(privateCacheRoot(), ATTENDED_ENV_EXTRA)}${command}`;
     if (risk) {
       const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {

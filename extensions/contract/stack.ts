@@ -10,6 +10,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import type { Adapter, AdapterReport } from "./adapter.ts";
 import { PYTHON_VENV_DIRS, isVenvDir, poetryVenvRootFor, shellQuote, venvRootRels } from "./git.ts";
 
 export interface StackCommands {
@@ -27,6 +28,10 @@ export interface DetectedStack {
   /** Human label for gate narration (the subpackage path, else the kind). */
   label: string;
   commands: StackCommands;
+  /** Adapter-declared test globs for this stack; absent on the legacy starter path. */
+  tests?: string[];
+  /** Adapter-declared structured report emitted by this stack's test command. */
+  report?: AdapterReport;
 }
 
 function readJson(file: string): Record<string, unknown> | undefined {
@@ -536,14 +541,40 @@ function nestedGoModules(cwd: string): string[] {
  * first stack that defines it (or the first stack).
  */
 /** detectStacks plus whether any bounded discovery walk hit its cap (an undiscovered subpackage's tests then never run — the gate must name it, not pass silently). */
-export function detectStacksEx(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = []): { stacks: DetectedStack[]; truncated: boolean } {
+export function detectStacksEx(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = [], adapter?: Adapter): { stacks: DetectedStack[]; truncated: boolean } {
   discoveryTruncatedFlag = false;
-  const stacks = detectStacks(cwd, overrides, changedPaths);
+  const stacks = detectStacks(cwd, overrides, changedPaths, adapter);
   return { stacks, truncated: discoveryTruncatedFlag };
 }
 
-export function detectStacks(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = []): DetectedStack[] {
+function applyOverrides(stacks: DetectedStack[], overrides: CommandOverrides): void {
+  for (const key of ["format", "build", "test", "lint"] as const) {
+    const override = overrides[key];
+    if (override === null) {
+      for (const s of stacks) delete s.commands[key];
+    } else if (override !== undefined) {
+      const target = stacks.find((s) => s.commands[key]) ?? stacks[0];
+      if (target) target.commands[key] = override;
+      else stacks.push({ kind: "override", label: "override", commands: { [key]: override } });
+    }
+  }
+}
+
+export function detectStacks(cwd: string, overrides: CommandOverrides = {}, changedPaths: readonly string[] = [], adapter?: Adapter): DetectedStack[] {
   const stacks: DetectedStack[] = [];
+  if (adapter) {
+    for (const declared of adapter.stacks) {
+      stacks.push({
+        kind: declared.kind,
+        label: declared.label,
+        commands: { ...declared.commands },
+        ...(declared.tests ? { tests: declared.tests } : {}),
+        ...(declared.report ? { report: declared.report } : {}),
+      });
+    }
+    applyOverrides(stacks, overrides);
+    return stacks.filter((s) => Object.values(s.commands).some(Boolean));
+  }
   const has = (file: string) => fs.existsSync(path.join(cwd, file));
   const push = (kind: string, label: string, commands: StackCommands): void => {
     if (Object.values(commands).some(Boolean)) stacks.push({ kind, label, commands });
@@ -720,15 +751,6 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     push("make", "make", commands);
   }
 
-  for (const key of ["format", "build", "test", "lint"] as const) {
-    const override = overrides[key];
-    if (override === null) {
-      for (const s of stacks) delete s.commands[key];
-    } else if (override !== undefined) {
-      const target = stacks.find((s) => s.commands[key]) ?? stacks[0];
-      if (target) target.commands[key] = override;
-      else stacks.push({ kind: "override", label: "override", commands: { [key]: override } });
-    }
-  }
+  applyOverrides(stacks, overrides);
   return stacks.filter((s) => Object.values(s.commands).some(Boolean));
 }

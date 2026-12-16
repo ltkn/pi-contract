@@ -109,6 +109,37 @@ deliberately no OS sandbox (see Known gaps).
 | `gateEnv` | [] | extra environment variable names passed to gate commands beyond the toolchain allowlist (e.g. a test `DATABASE_URL`) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
+**Project adapter (`contract.adapter.json`, recommended):** commit one file
+at the repository root to replace auto-detection and name heuristics:
+
+```json
+{
+  "stacks": [
+    {
+      "kind": "node",
+      "label": "web",
+      "commands": {
+        "build": "npm run build",
+        "test": "npm test -- --reporter=junit --outputFile=$CONTRACT_REPORT"
+      },
+      "tests": ["test/**/*.test.*"],
+      "report": { "format": "junit", "path": ".contract/report.xml" }
+    }
+  ],
+  "harness": ["test/**", "**/*.config.*"],
+  "instruments": ["package.json", "package-lock.json", "**/*.config.*"]
+}
+```
+
+`report.format` is `junit`, `json` (`{tests:[{file,name,status}]}`),
+`vitest-json` or `jest-json`; the test command writes the report to
+`$CONTRACT_REPORT` (the gate also sets `CONTRACT_REPORT_FORMAT` and
+`CONTRACT_REPORT_PATH`). Fail-before compares failed identities from those
+reports only — no stdout parsing and no source-text test names; a stack
+without a report cannot prove fail-before. Adapter projects also skip the
+shell-risk dialog/env scrub in plan and builder shells. Without an adapter
+the legacy starter detection and stdout-proof fallback remain.
+
 **Config trust:** execution/security keys (`gateEnv`, `commands`, `extra`, `workspace`) — and the effort knobs that bound the judge (`gateTimeoutSec`, `gateDeadlineSec`, `subagentTimeoutSec`, step budgets, `maxAttempts`) — are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a repo-delivered config (tracked, or under a gitlink/symlink ancestor such as a `.pi` submodule — provenance is judged on the resolved path, fail-closed on any git error) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets, inject prompt text, or disable its own timeouts. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config. **Keep `.pi/` in `.gitignore`** — Contract state is machine-local (session ids, verdicts); the git objects the gate relies on (base snapshots) live in `.git/`, unaffected by gitignore.
 
 Detection reads the project's own manifests, per stack — a hybrid repo
