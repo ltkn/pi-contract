@@ -53,9 +53,10 @@ programmatic gate decide "done" (`ct_done`).
   config/hooks, failing the gate if judged code wrote them; Contract's
   state is not tripwired because other Contract commands write it
   concurrently); frozen instruments
-  (`isInstrument`: manifests, runner/build config names (`*.config.*`,
-  `tsconfig*`), lockfiles, runner rc files — never ordinary source such as
-  `src/config.ts`; changed-vs-base instruments fail the gate unless pinned
+  (`isInstrument`: manifests, tool-prefixed runner/build config names
+  (`jest.config.*`, `runner-config.json`, `tooling.config.*`, `tsconfig*`),
+  lockfiles, runner rc files — never ordinary source such as
+  `src/config.ts` or `src/app.config.ts`; changed-vs-base instruments fail the gate unless pinned
   by hash via `/c:approve-instruments`, approvals in `instruments.json`
   reset at freeze; ephemeral checks only name them); hygiene
   (oversize harness files are named failures; a reported test using

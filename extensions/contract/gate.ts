@@ -1415,9 +1415,11 @@ export function isConfigLike(rel: string): boolean {
   return (
     CONFIG_MANIFESTS.has(base) ||
     CONFIG_MANIFESTS_LOWER.has(lower) ||
-    // Runner/build config by filename shape, never any source whose stem
-    // merely contains "config" (`src/config.ts` is application code).
-    lower.includes(".config.") ||
+    // Runner/build config by tool-prefixed filename shape, never any
+    // source whose stem merely contains "config" (`src/config.ts`,
+    // `src/app.config.ts` are application code; `runner-config.json`,
+    // `tooling.config.mjs` and `jest.config.ts` are instruments).
+    /(?:^|[._-])(?:jest|vitest|vite|webpack|rollup|babel|eslint|prettier|playwright|cypress|karma|ava|mocha|next|nuxt|svelte|astro|tailwind|postcss|storybook|gatsby|remix|tooling|runner|test|tests|build|dev|release|semantic|commitlint|lint-?staged|stylelint|biome|oxlint|esbuild|swc|rspack|turbo|lerna|nx|tsup|unbuild|electron|drizzle|prisma|wrangler|wdio)[._-]config(?:[._-]|$)/.test(lower) ||
     /^(?:ts|js)config(?:\.[^/]+)?\.json$/.test(lower) ||
     segments.some((s) => s === "tsconfig" || s === "tsconfigs") ||
     /\.(toml|ini)$/.test(lower) ||

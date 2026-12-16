@@ -611,8 +611,11 @@ test("isConfigLike covers canonical runner hooks and lockfiles, not source files
   for (const rel of ["src/app.ts", "test/app.test.ts", "src/renderer.ts", "README.md", "src/config.ts", "src/app-config.ts", "src/config/index.ts", "src/config.json"]) {
     assert.equal(isConfigLike(rel), false, rel);
   }
-  for (const rel of ["tsconfig.json", "tsconfig.base.json", "jest.config.js", "vite.config.mjs", "src/tooling.config.mjs"]) {
+  for (const rel of ["tsconfig.json", "tsconfig.base.json", "jest.config.js", "vite.config.mjs", "src/tooling.config.mjs", "runner-config.json", "electron.vite.config.ts"]) {
     assert.equal(isConfigLike(rel), true, rel);
+  }
+  for (const rel of ["src/app.config.ts", "src/server.config.ts", "src/user-config.ts"]) {
+    assert.equal(isConfigLike(rel), false, rel);
   }
 });
 
