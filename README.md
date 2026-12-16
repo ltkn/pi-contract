@@ -44,7 +44,7 @@ parts that actually buy quality and drops the ceremony:
    a file, export or symbol this change itself provides — the only proof a
    genuinely new entry point can offer there — and proves nothing when the
    missing surface is not part of the change.) A reported file that already
-   existed at the base, declares no new test name, and passes there is
+   existed at the base, declares no more test names than its base, and passes there is
    *preservation* proof — recorded weak and named at commit, so a refactor
    reports its existing suite and passes on it staying green without
    pretending it proved new behaviour. A new test added to an existing file

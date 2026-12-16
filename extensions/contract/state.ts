@@ -100,11 +100,13 @@ function assertStateContained(cwd: string, target: string = path.join(cwd, STATE
       } catch {
         stat = undefined;
       }
+      let linked = false;
       if (!stat) {
         // Missing component: the rest is lexical; it can only be under
         // the existing prefix, never through a link.
         current = next;
       } else if (stat.isSymbolicLink()) {
+        linked = true;
         const link = fs.readlinkSync(next);
         const resolved = path.resolve(path.dirname(next), link);
         try {
@@ -119,7 +121,12 @@ function assertStateContained(cwd: string, target: string = path.join(cwd, STATE
           current = next;
         }
       }
-      if (!contained(current)) {
+      // A real directory may be an ancestor of `.pi/contract` while the
+      // path is being built; a symlink must land inside it, never on an
+      // ancestor (`.pi/contract -> ..` would otherwise pass the ancestor
+      // check and still escape).
+      const inside = current === expected || current.startsWith(`${expected}${path.sep}`);
+      if (!contained(current) || (linked && !inside)) {
         throw new Error(
           `Contract state escapes the project: ${abs} resolves to ${current}, outside ${realCwd} — refusing to read or write another project's Contract state (remove the symlink).`,
         );

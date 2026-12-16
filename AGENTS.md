@@ -61,19 +61,22 @@ programmatic gate decide "done" (`ct_done`).
   (oversize harness files are named failures; a reported test using
   `.only`/skip-focus fails by name), format would-change files named (`formatChanged`), and
   per-file fail-before proof (every reported test file is resolved to a
-  declared repo and must exist in the copy — a missing or undeclared path
-  fails by name; every reported test file owes proof —
-  byte-identical moves excepted; present-at-base files with no new
-  declared test name that pass or fail only with baseline failures are
-  weak preservation proofs, so refactors pass on the existing suite
-  without pretending new behaviour; a new test added to an existing file
-  must fail on the base, never convert to preservation; each obligated test
+  declared repo and must exist in the copy (a base file deleted by a
+  rename/removal is tolerated; a path never at the base or an undeclared
+  one fails by name); every reported test file owes proof —
+  byte-identical moves excepted; present-at-base files with no growth in
+  declared test names (renames and consolidations stay weak) that pass or
+  fail only with baseline failures are weak preservation proofs, so
+  refactors pass on the existing suite without pretending new
+  behaviour; a file declaring more tests than its base must fail the new
+  ones on the base, never convert to preservation; each obligated test
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
   and rebuilt after overlay, today's harness (runner config, test files,
   and support files under test roots / test-only name patterns — one
   `isHarnessLike` predicate, proved files excluded; ordinary
-  `src/support`, `src/helpers`, `src/testing` are source) overlaid, each
+  `src/support`, `src/helpers`, `src/testing` are source, `setup.*`
+  stays the test bootstrap shape) overlaid, each
   file alone over that, and a genuine
   no-overlay baseline whose failing identities subtract by file+leaf
   (`failBeforeVerdict`: an attributable failing identity whose name the file

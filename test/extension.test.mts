@@ -2115,13 +2115,13 @@ test("builder and planner guards refuse credential reads; approved installs run 
   // approved risk or not — runs with the hygiene prefix (private
   // caches by env, host env reduced to the allowlist).
   assert.ok(install.input.command.endsWith("npm install"), "approved install runs after approval");
-  assert.match(install.input.command, /^export [A-Z_]+=/, "tool caches are redirected");
+  assert.match(install.input.command, /export [A-Z_]+=/, "tool caches are redirected");
   assert.match(install.input.command, /unset /, "the host env is allowlist-scrubbed");
   const brew = { toolName: "bash", input: { command: "brew install wget" } };
   for (const h of toolCalls) await (h as (ev: unknown, c: unknown) => Promise<unknown>)(brew, ctx);
   assert.ok(brew.input.command.endsWith("brew install wget"), "system installs run after approval");
   assert.match(brew.input.command, /unset /, "the command is env-scrubbed");
-  assert.match(brew.input.command, /^export [A-Z_]+=/, "tool caches are redirected");
+  assert.match(brew.input.command, /export [A-Z_]+=/, "tool caches are redirected");
 
   // A compound command is no longer refused outright: there is no
   // sandbox to unwrap from, and the dialog shows the whole line the

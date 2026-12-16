@@ -1534,8 +1534,8 @@ export function isHarnessLike(rel: string): boolean {
     /^testsupport\./.test(base) ||
     /(^|[-_.])testing[-_]?library(\.|[-_]|$)/.test(base) ||
     /^global[-_]?setup\./.test(base) ||
-    (segments.length === 1 && /^(?:helpers?|testing)\./.test(base)) ||
-    (inTestTree && /^setup\./.test(base))
+    /^setup\./.test(base) ||
+    (segments.length === 1 && /^(?:helpers?|testing)\./.test(base))
   );
 }
 
@@ -1842,10 +1842,21 @@ async function runGateInner(
   // command; format-created files are judged and named below. An
   // ephemeral check formats nothing: it
   // must not mutate the tree it only came to measure.
+  // Base file listings, also reused by the fail-before loop: a reported
+  // path missing now but present at the base is a deletion/rename (visible
+  // in the commit list), not a typo; a path never at the base is a named
+  // failure.
+  const baseFilesByRepo = new Map<string, Set<string>>();
+  for (const repo of repos) {
+    if (badRepos.has(repo.rel)) continue;
+    const sha = validSha(baseFor(repo.rel));
+    if (sha) baseFilesByRepo.set(repo.rel, await filesAt(repo.root, sha));
+  }
   // Builder-reported tests resolved once against the contract's repos:
   // every reported path must map to a declared repository, exist in the
-  // judged tree, and be in its listed set. A missing or undeclared
-  // path is a failure by name, never silently dropped from the proof.
+  // judged tree (or be a deletion of a base file), and be in its listed
+  // set. A missing or undeclared path is a failure by name, never silently
+  // dropped from the proof.
   const reportedByRepo = new Map<string, string[]>();
   const reportedSeen = new Set<string>();
   for (const raw of options.reportedTests ?? []) {
@@ -1875,6 +1886,10 @@ async function runGateInner(
     if (badRepos.has(hit.repo.rel)) continue;
     const shownPath = shownRepoPath(hit.repo.rel, rel);
     if (!fs.existsSync(path.join(hit.repo.root, rel))) {
+      // A reported file deleted against the base (a rename or removal) is
+      // visible as a deletion in the commit list; only a path that never
+      // existed at the base is a report typo and fails by name.
+      if (baseFilesByRepo.get(hit.repo.rel)?.has(rel)) continue;
       failures.push(`${shownPath}: reported test does not exist in the tree — report a test file that exists`);
       continue;
     }
@@ -2299,7 +2314,7 @@ async function runGateInner(
       // Every reported path was resolved, existence-checked and
       // listed-checked above; a bad path already failed by name.
       const reportedHere = reportedByRepo.get(repo.rel) ?? [];
-      const baseFiles = baseSha ? await filesAt(repo.root, baseSha) : new Set<string>();
+      const baseFiles = baseFilesByRepo.get(repo.rel) ?? new Set<string>();
       // Obligation (simplified): every reported test file owes fail-before
       // proof — no case counting, no corpus deltas. Verdicts below:
       // strong (fails on base by a new identity), weak (missing-surface,
@@ -2734,10 +2749,16 @@ async function runGateInner(
                     // deadlocking against an impossible obligation.
                     // (Absent-at-base files never convert.)
                     const newDeclared = [...todayNames].filter((name) => !baseNames.has(name));
+                    // Count growth is the line: a pure refactor may rename
+                    // or consolidate tests (same or fewer declared names,
+                    // weak evidence named at commit), but a file declaring
+                    // more tests than its base must fail on the base for
+                    // the new ones.
+                    const grew = todayNames.size > baseNames.size;
                     if (
                       !outcome.proved &&
                       baseFiles.has(rel) &&
-                      newDeclared.length === 0 &&
+                      !grew &&
                       (verdictReason === "passes-on-base" || verdictReason === "unattributed")
                     ) {
                       outcome = {
@@ -2749,7 +2770,7 @@ async function runGateInner(
                     } else if (
                       !outcome.proved &&
                       baseFiles.has(rel) &&
-                      newDeclared.length > 0 &&
+                      grew &&
                       (verdictReason === "passes-on-base" || verdictReason === "unattributed")
                     ) {
                       outcome = {
