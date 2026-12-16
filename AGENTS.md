@@ -10,7 +10,7 @@ programmatic gate decide "done" (`ct_done`).
   command phase write, since commands run at idle with no turn_end redraw.
 - `plan.ts` — planning mode (per-session toggle, one recorded owner session
   at a time: takeover asks, only the owner's `ct_spec` freezes): planner
-  prompt section, write-block + sandboxed/asked shell (every dialog outcome
+  prompt section, write-block + asked, env-scrubbed shell (every dialog outcome
   remembered per session), changed-file naming over all measured roots by
   status + content fingerprint, taken before the dialog so approved
   commands are measured too, context watchdog, `ct_spec` freeze (refused
@@ -35,32 +35,33 @@ programmatic gate decide "done" (`ct_done`).
   calls record tests without gating; a red gate after PASS drops to
   paused; reported tests normalized/deduped, drops named; an aborted gate
   records nothing; PASS/pause ping via `notify.ts`; file guard also refuses
-  installed-dependency trees (`node_modules`/.venv/site-packages) the gate links
-  rather than copies), `/c:check`
+  installed-dependency trees (`node_modules`/.venv/site-packages) the gate clones
+  into its copies rather than judging in place), `/c:check`
   (asks before gating another session's build; verdict moves the phase
   both ways — paused↔done, and building→done only from the owning session —
   only for the exact record snapshot, narrating its effect (recorded /
   advisory-ephemeral / moved-during-gate) from one derivation).
-- `gate.ts` — per contract repository: format in the repo's gate mirror
-  (sandboxed, installs denied, read-confined, credential-scrubbed env;
-  formatted bytes applied back to the real tree and named; skipped on
-  ephemeral checks and refused copies),
-  then build/test/lint in a private copy with linked installs (every judged
-  command runs with per-run private tool caches — `caches: false` + env
-  redirection under the run's temp root, Cargo targets likewise — so judged
-  code can never poison the developer's real caches); frozen instruments
+- `gate.ts` — per contract repository: format check in a throwaway copy
+  (scrubbed env, private caches; check-only — the gate never writes the
+  real tree; would-change files fail by name; skipped on ephemeral
+  checks and refused copies),
+  then build/test/lint in a private copy with cloned installs (every judged
+  command runs env-scrubbed with per-run private tool caches redirected by
+  env under the run's temp root, Cargo targets likewise — judged code that
+  ignores the redirects can still write real caches: there is no OS
+  sandbox by design, and before/after tripwires hash each repo's git
+  config/hooks and Contract's state, failing the gate if judged code wrote
+  them); frozen instruments
   (`isInstrument`: manifests, every `*config*`, lockfiles, runner rc files —
   changed-vs-base instruments fail the gate unless pinned by hash via
   `/c:approve-instruments`, approvals in `instruments.json` reset at freeze;
-  ephemeral checks only name them); hygiene,
-  weakened-test detection (one net ledger across changed test files over
-  enabled, row-expanded case counts — `.only`/skip losers excluded, `.each`/
-  parametrize/`@RepeatedTest` rows counted; oversize test/harness files are
-  named failures), format re-listing so
-  format-created files are judged and named (`formatChanged`), and
-  per-file fail-before proof (delta-based obligation — a file owes proof only
-  where its case count grew, byte-identical moves excepted, so refactors pass
-  on the existing suite; each obligated test
+  ephemeral checks only name them); hygiene
+  (oversize harness files are named failures; a reported test using
+  `.only`/skip-focus fails by name), format would-change files named (`formatChanged`), and
+  per-file fail-before proof (every reported test file owes proof —
+  byte-identical moves excepted; present-at-base files that pass or fail
+  only with baseline failures are weak preservation proofs, so refactors
+  pass on the existing suite without pretending new behaviour; each obligated test
   file overlaid alone on the base tree extracted from that repo's frozen
   base — submodules materialised at their recorded commits — built first
   and rebuilt after overlay, today's harness (config,
@@ -80,8 +81,7 @@ programmatic gate decide "done" (`ct_done`).
   by hash of base + build/test commands + test and harness contents in
   `gate.json`; judged-bytes hashes are taken immediately before each repo's
   copy). One aggregate gate deadline (`gateDeadlineSec`) bounds the whole
-  run across per-command timeouts, and without a proven OS sandbox the gate
-  refuses by name unless `allowUnsandboxed`. One gate at a
+  run across per-command timeouts. One gate at a
   time (`gate.lock` claim). Every verdict carries `treeHash`, the hash of
   the changed files it judged — mode and link target included
   (`computeTreeHash` re-derives it; commit compares).
@@ -89,10 +89,9 @@ programmatic gate decide "done" (`ct_done`).
   scratch copy mirroring the real layout (project and siblings keep their
   basenames under one parent, so `../<sibling>` references resolve; absolute
   install links/.pth files remapped to the mirrors); an inline guard
-  extension refuses `commandRisk` hits and wraps bash in the OS sandbox
-  (private build-tool caches under the temp root via env redirection — the
-  real ones are never granted; scratch `.git` unprotected since the copy is
-  disposable, so git works in scratch). Refuses by name up front when a
+  extension refuses `commandRisk` hits and prepends the env scrub +
+  private-cache exports to bash (no OS sandbox by design; scratch `.git`
+  usable since the copy is disposable, so git works in scratch). Refuses by name up front when a
   root `repoProblem` (missing / not a git work tree) would copy empty.
   Fresh sessions go through one helper (`createFreshSession`): Pi
   does not reload a caller-supplied loader, so it reloads and proves the
@@ -102,7 +101,8 @@ programmatic gate decide "done" (`ct_done`).
   (Esc still stops them, races the prompt, and salvages partial answers);
   at most two scratch copies run at once; the guard defaults every bash
   call's timeout (600s) so one hung step cannot hold the asking turn. Known
-  gap: no env scrub (shared process).
+  gap: no OS sandbox (shared process) — script-file writes outside the
+  copy are not kernel-contained.
 - `explore.ts` — `ct_explore`: read-only SDK session in the real project
   (tools `read/grep/find/ls` only, reads guarded to the contract's repos —
   shared temp excluded). Both fresh tools run through the one
@@ -110,31 +110,36 @@ programmatic gate decide "done" (`ct_done`).
   recorded with `pi.appendUsage` for both).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
-- `report.ts` — structured runner reports (JUnit XML + TAP parsers): executed
-  identities/counts from the runner verbatim; gate execution evidence reads
-  JUnit testcases first when present.
-- `risk.ts` — the one command-risk rule, a shell lexer (quote removal and
-  concatenation, `${IFS}`, wrapper peeling with elevation recorded, fd
-  redirects, heredoc bodies as data unless fed to a shell, substitutions
-  judged recursively, per-verb destination operands, assignment-tracked
-  env printing, mutating-git verbs askable even sandboxed — exempt only in
-  a disposable temp copy; sandbox-first policy: where a sandbox wraps the
-  command it is the write boundary, unsandboxed write judging is frozen
-  degraded mode, and the lexer grows only for risks a sandbox cannot
-  contain); `dialog.ts` — the one shell-dialog policy shared by plan/build
-  (hard classes remembered per exact command, mutating git/installs per kind
-  when the human picks "Always this kind this session" — kind grants apply
+- `report.ts` — structured runner reports (JUnit XML + TAP parsers),
+  re-exported by gate.ts for callers; the gate's verdict no longer reads
+  executed-evidence from runner output (deleted — fail-before obligation
+  is the evidence).
+- `risk.ts` — the one command-risk rule, a short hard-class table over a
+  simple shell lexer (quote removal/concatenation, `${IFS}`, basic wrapper
+  peeling with elevation recorded, shell-keyword prefixes, fd redirects,
+  heredoc-to-executor, substitutions judged recursively, literal write
+  destinations landed via symlink resolution, credential paths judged at
+  the landing path like the read tools, pipes from a fetch into an
+  executor, inline-code payloads, mutating-git verbs askable everywhere —
+  exempt only in a disposable temp copy, keyed on the *effective* repo dir
+  so `-C`/`--git-dir` redirections out of scratch are judged); deliberately
+  NOT a shell-safety proof: script files and unlisted shapes run unasked
+  on the trusted dev machine (the previous full-parity judge was deleted —
+  adjacent ordinary spellings bypassed every sub-mechanism while selling
+  reassurance; see CHANGELOG). `dialog.ts` — the one shell-dialog policy shared by plan/build
+  (hard classes remembered per exact command, mutating git per kind
+  when the human picks "Always this kind this session" — installs are
+  never kind-eligible, their package identity is the risk; kind grants apply
   to single simple commands only (`Risk.simple`), compounds always decide
-  exactly and are never kind-approved or unwrapped as a compound; every
+  exactly and are never kind-approved as a compound; every
   decision is appended to `.pi/contract/audit.jsonl`; model bash timeouts
-  clamp to 600s); `sandbox.ts` —
-  proven OS sandbox (seatbelt/bwrap
-  probe; `.git`/`.pi` denied whether or not they exist yet, env-derived
-  cache roots incl. lock files, `unprotectTemp` for disposable copies;
-  `restrictReads` now enforced on bwrap too (tmpfs `$HOME` + allowlisted
-  rebinds) and on attended shells; env scrubbing is the one allowlist
-  (`envNameAllowed`, attended extras `ATTENDED_ENV_EXTRA`) — the
-  credential-name denylist is gone);
+  clamp to 600s); `execenv.ts` —
+  execution hygiene, deliberately no sandbox: the one exact-name env
+  allowlist (`envNameAllowed` — secret-shaped names always stripped,
+  attended extras `ATTENDED_ENV_EXTRA`, the credential-name denylist
+  gone), `cacheEnvFor`/`cacheRedirectPrefix` private-cache redirection
+  shared by gate/ct_try/attended shells, private temp/cache roots, and
+  the temp-sibling-checkout derivation (`inSiblingCheckout`);
   `git.ts` — git listing/copying (`repoProblem` names missing/non-git roots
   for every entry point; submodule and
   symlinked-dir aware, links recreated, every entry containment-checked;
@@ -167,10 +172,9 @@ programmatic gate decide "done" (`ct_done`).
   schema-validated on read (unknown phase/malformed verdict reads as
   absent), and every write plus the CAS sections (builder claim,
   conditional close, freeze block) runs under one cross-process
-  O_EXCL state lock (`withStateLockSync`). Sandbox containment now also
-  denies credential-store reads and (gate/ct_try) network egress with
-  loopback kept, scrubs/allow-lists gate environments, and the sandbox
-  probe is empirical (write-deny verified, fail-closed otherwise).
+  O_EXCL state lock (`withStateLockSync`). Gate environments are
+  scrubbed/allow-listed at spawn (`gateCommandEnv`); there is no sandbox
+  probe — execution is unsandboxed by design (see execenv.ts).
 - `prompts.ts` — every prompt Contract sends.
 
 Tests: `npm run check` (strict typecheck + `node --test`). `test/fake-sdk.mjs`

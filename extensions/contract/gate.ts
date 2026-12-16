@@ -2,7 +2,7 @@
  * The gate: Contract's programmatic verdict on a build — the bouncer that
  * decides "done" so the builder's word doesn't have to. Formatting runs in
  * each real tree; build, tests and lint run in a private copy per repository
- * with installed dependencies linked in; changed files are checked for
+ * with installed dependencies cloned in; changed files are checked for
  * secrets and conflict markers and for weakened tests; and every new test
  * must prove itself sensitive by failing against the code as it was before
  * the change (the fail-before proof, cached per test-file hash so a builder
@@ -24,10 +24,11 @@ import {
   changedFiles,
   copyWorktree,
   filesAt,
+  git,
   hashFileContent,
   headSha,
   initSnapshotRepo,
-  linkInstalls,
+  mirrorInstalls,
   listedFiles,
   materialiseSubmodulesAt,
   readAt,
@@ -37,7 +38,7 @@ import {
   type ShellResult,
   worktreeBytes,
 } from "./git.ts";
-import { cacheRedirectPrefix, envNameAllowed, privateTempRoot, sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
+import { cacheRedirectPrefix, envNameAllowed, privateTempRoot, shellQuote } from "./execenv.ts";
 import { parseJUnitReport } from "./report.ts";
 export { parseJUnitReport };
 export { parseTapReport } from "./report.ts";
@@ -123,7 +124,7 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   const checks = gate.checks.map((c) => `${c.check}${multiStack && c.stack ? ` (${c.stack})` : ""}: ${c.status}`).join(" · ");
   const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
   if (gate.formatChanged?.length) {
-    lines.push(`Format changed: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
+    lines.push(`Format would change: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
   }
   if (gate.instrumentChanged?.length) {
     lines.push(`Measurement changed vs base: ${gate.instrumentChanged.slice(0, 20).join(", ")}${gate.instrumentChanged.length > 20 ? ` and ${gate.instrumentChanged.length - 20} more` : ""} (test/build scripts or runner config differ from the contract base)`);
@@ -272,43 +273,6 @@ export function stripRustTestRegions(text: string): string {
   return out + text.slice(at);
 }
 
-const SECRET_PATTERNS: { label: string; pattern: RegExp; testExempt?: boolean }[] = [
-  { label: "a private key", pattern: /BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/ },
-  { label: "an AWS access key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
-  { label: "a GitHub token", pattern: /\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
-  // The assignment shape cannot tell a fixture's dummy credential from a
-  // real one, and fake credentials are the idiom in tests — so it never
-  // judges test files. The format-shaped patterns above (a real key's
-  // shape) still do.
-  { label: "an API key assignment", pattern: /\b(api[_-]?key|secret|password|passwd)\s*[:=]\s*['"][^'"\s]{8,}['"]/i, testExempt: true },
-];
-
-/** Secrets and conflict markers in changed files, named by file — never echoed. Pure over the given contents. */
-export function hygieneIssues(files: { rel: string; content: string }[]): string[] {
-  const issues: string[] = [];
-  for (const { rel, content } of files) {
-    if (content.includes("\0")) continue;
-    if (/^<{7} /m.test(content) || /^>{7} /m.test(content) || /^={7}$/m.test(content)) {
-      issues.push(`${rel}: merge conflict marker`);
-    }
-    for (const { label, pattern, testExempt } of SECRET_PATTERNS) {
-      if (testExempt && isTestPath(rel)) continue;
-      if (pattern.test(content)) issues.push(`${rel}: looks like ${label}`);
-    }
-  }
-  return issues;
-}
-
-function countMatches(text: string, pattern: RegExp): number {
-  return [...text.matchAll(pattern)].length;
-}
-
-/**
- * Comments carry no cases or assertions: block comments anywhere, and
- * whole-line `//`/`#` comments (the padding a weakened file hides behind).
- * Trailing comments stay — a `//` inside a string on a code line (a URL)
- * must not eat the rest of the line.
- */
 function stripComments(text: string): string {
   // Whole-line `#` comments go, but `#[...]` attributes (Rust) are code.
   return text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*(?:\/\/|#(?!\s*\[)).*$/gm, "");
@@ -370,358 +334,35 @@ function topLevelParts(inner: string): string[] {
   return parts.filter((p) => p.trim() !== "");
 }
 
-/** JS/TS (and Ruby `it … do`) cases: `.skip` and `describe.skip` blocks excluded, `.only` filters the file, `.each` counts rows. */
-function countJsCases(src: string): number {
-  const disabled: [number, number][] = [];
-  for (const m of src.matchAll(/\b(?:describe|context)\s*\.\s*skip\s*\(|\bxdescribe\s*\(/g)) {
-    disabled.push([m.index, balancedEnd(src, m.index + m[0].length - 1)]);
-  }
-  const inDisabled = (i: number) => disabled.some(([a, b]) => i >= a && i < b);
-  const decls: { only: boolean; rows: number }[] = [];
-  for (const m of src.matchAll(/\b(?:test|it|specify)((?:\s*\.\s*\w+\s*)*)\s*\(/g)) {
-    if (inDisabled(m.index)) continue;
-    const mods = m[1];
-    if (/\.skip\b/.test(mods)) continue;
-    let rows = 1;
-    if (/\.each\b/.test(mods)) {
-      const open = m.index + m[0].length - 1;
-      const args = src.slice(open + 1, balancedEnd(src, open) - 1).trim();
-      if (args.startsWith("[")) rows = topLevelParts(args.slice(1, balancedEnd(args, 0) - 1)).length;
-      else {
-        // `.each(variable)`: resolve a same-file literal array bound before
-        // the declaration — the idiomatic table shape must not count as 1.
-        const ident = /^([A-Za-z_$][\w$]*)$/.exec(args)?.[1];
-        if (ident) {
-          let assign: RegExpExecArray | null = null;
-          for (const m2 of src.slice(0, m.index).matchAll(new RegExp(`\\b(?:const|let|var)\\s+${ident}\\s*=\\s*\\[`, "g"))) assign = m2;
-          if (assign) {
-            const openAt = assign.index + assign[0].length - 1;
-            rows = Math.max(1, topLevelParts(src.slice(openAt + 1, balancedEnd(src, openAt) - 1)).length);
-          }
-        }
-      }
-    }
-    decls.push({ only: /\.only\b/.test(mods), rows });
-  }
-  for (const m of src.matchAll(/\b(?:test|it)((?:\s*\.\s*\w+\s*)*)\s*`([^`]*)`/g)) {
-    if (!/\.each\b/.test(m[1]) || inDisabled(m.index)) continue;
-    if (/\.skip\b/.test(m[1])) continue;
-    const lines = m[2].split("\n").filter((l) => l.trim() !== "").length;
-    decls.push({ only: /\.only\b/.test(m[1]), rows: Math.max(1, lines - 1) });
-  }
-  for (const m of src.matchAll(/\bit\s+(?:"[^"\n]*"|'[^'\n]*')\s+do\b/g)) {
-    if (!inDisabled(m.index)) decls.push({ only: false, rows: 1 });
-  }
-  const only = decls.filter((d) => d.only);
-  return (only.length > 0 ? only : decls).reduce((sum, d) => sum + d.rows, 0);
-}
+const SECRET_PATTERNS: { label: string; pattern: RegExp; testExempt?: boolean }[] = [
+  { label: "a private key", pattern: /BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/ },
+  { label: "an AWS access key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: "a GitHub token", pattern: /\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  // The assignment shape cannot tell a fixture's dummy credential from a
+  // real one, and fake credentials are the idiom in tests — so it never
+  // judges test files. The format-shaped patterns above (a real key's
+  // shape) still do.
+  { label: "an API key assignment", pattern: /\b(api[_-]?key|secret|password|passwd)\s*[:=]\s*['"][^'"\s]{8,}['"]/i, testExempt: true },
+];
 
-/** Python cases: `mark.skip` (function or class) excluded, each `parametrize` multiplies by its rows. */
-function countPyCases(src: string): number {
-  const lines = src.split("\n");
-  const starts: number[] = [0];
-  for (let i = 0; i < src.length; i++) if (src[i] === "\n") starts.push(i + 1);
-  const lineOf = (idx: number) => {
-    let lo = 0;
-    while (lo + 1 < starts.length && starts[lo + 1] <= idx) lo++;
-    return lo;
-  };
-  // Decorator spans by bracket balance, not contiguous `@` lines: a
-  // formatter wraps a long parametrize/skip across lines, and the
-  // one-line reading counted it as a single case (rows deleted inside
-  // the wrap then netted zero in the weakening ledger).
-  const spans: { start: number; end: number; text: string }[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\s*@/.test(lines[i])) continue;
-    const lineStart = starts[i];
-    const lineEnd = starts[i + 1] ?? src.length;
-    const head = src.slice(lineStart, lineEnd);
-    const at = head.indexOf("@");
-    const openRel = head.slice(at).search(/[([]/);
-    let end = i;
-    if (openRel >= 0) end = lineOf(Math.max(lineStart, balancedEnd(src, lineStart + at + openRel) - 1));
-    spans.push({ start: i, end, text: lines.slice(i, end + 1).join("\n") });
-  }
-  const decoratorBlock = (li: number): string => {
-    const parts: string[] = [];
-    let cursor = li - 1;
-    for (;;) {
-      const span = spans.find((s) => s.end === cursor);
-      if (!span) break;
-      parts.unshift(span.text);
-      cursor = span.start - 1;
+/** Secrets and conflict markers in changed files, named by file — never echoed. Pure over the given contents. */
+export function hygieneIssues(files: { rel: string; content: string }[]): string[] {
+  const issues: string[] = [];
+  for (const { rel, content: raw } of files) {
+    // Lossy-decode NULs away instead of skipping the file: one NUL byte
+    // must not blind the secret/marker scan for the whole file.
+    const content = raw.includes("\0") ? raw.replace(/\0/g, " ") : raw;
+    if (/^<{7} /m.test(content) || /^>{7} /m.test(content) || /^={7}$/m.test(content)) {
+      issues.push(`${rel}: merge conflict marker`);
     }
-    return parts.join("\n");
-  };
-  const skipped = (block: string) => /@\s*(?:pytest\.)?mark\.skip\b|@\s*(?:unittest\.)?skip(?:If|Unless)?\b/.test(block);
-  let total = 0;
-  for (const m of src.matchAll(/^\s*def\s+test_\w+\s*\(/gm)) {
-    const li = lineOf(m.index);
-    const block = decoratorBlock(li);
-    if (skipped(block)) continue;
-    // A skipped class skips its (indented) methods.
-    let classSkipped = false;
-    for (let i = li - 1; i >= 0 && !classSkipped; i--) {
-      const cm = /^(\s*)class\s/.exec(lines[i]);
-      if (cm && lines[li].length - lines[li].trimStart().length > cm[1].length) classSkipped = skipped(decoratorBlock(i));
-      if (cm) break;
-    }
-    if (classSkipped) continue;
-    let rows = 1;
-    for (const pm of block.matchAll(/parametrize\s*\(/g)) {
-      const open = pm.index + pm[0].length - 1;
-      const args = topLevelParts(block.slice(open + 1, balancedEnd(block, open) - 1));
-      const values = args[1]?.trim();
-      if (values?.startsWith("[")) rows *= Math.max(1, topLevelParts(values.slice(1, balancedEnd(values, 0) - 1)).length);
-      else if (values?.startsWith("(")) rows *= Math.max(1, topLevelParts(values.slice(1, balancedEnd(values, 0) - 1)).length);
-      else {
-        // `parametrize("x", CASES)`: a same-file literal bound above the test.
-        const ident = /^([A-Za-z_][\w]*)$/.exec(values ?? "")?.[1];
-        if (ident) {
-          let found: RegExpExecArray | null = null;
-          for (const am of src.slice(0, m.index).matchAll(new RegExp(`\\b${ident}\\s*=\\s*[[(]`, "g"))) found = am;
-          if (found) {
-            const openAt = found.index + found[0].length - 1;
-            rows *= Math.max(1, topLevelParts(src.slice(openAt + 1, balancedEnd(src, openAt) - 1)).length);
-          }
-        }
-      }
-    }
-    total += rows;
-  }
-  return total;
-}
-
-/** Element count of the composite literal starting at/after `from` (skipping a `struct{…}`/`map[…]` type's own braces). */
-function goLiteralRows(src: string, from: number): number {
-  let open = src.indexOf("{", from);
-  if (open < 0) return 1;
-  if (src.slice(from, open).includes("struct")) {
-    const typeEnd = braceBlockEnd(src, open);
-    if (typeEnd < 0) return 1;
-    open = src.indexOf("{", typeEnd);
-    if (open < 0) return 1;
-  }
-  const end = braceBlockEnd(src, open);
-  if (end < 0) return 1;
-  return topLevelParts(src.slice(open + 1, end - 1)).length;
-}
-
-/** Go cases: `func Test…` (an immediate `t.Skip(` disables it) plus each `t.Run`, expanded by the rows of any literal table its enclosing `range` iterates — the idiomatic Go test shape. */
-function countGoCases(src: string): number {
-  let total = 0;
-  for (const m of src.matchAll(/^\s*func\s+Test\w+\s*\(/gm)) {
-    if (!/t\.Skip\(/.test(src.slice(m.index, m.index + 400))) total++;
-  }
-  const ranges: { start: number; end: number; expr: string; exprAt: number }[] = [];
-  for (const m of src.matchAll(/\bfor\s+([^;{}]*?)\brange\s+([^{]+)\{/g)) {
-    const blockStart = m.index + m[0].length - 1;
-    ranges.push({ start: blockStart, end: braceBlockEnd(src, blockStart), expr: m[2].trim(), exprAt: m.index + m[0].lastIndexOf(m[2]) });
-  }
-  const rowsForRun = (site: number): number => {
-    let enclosing: (typeof ranges)[number] | undefined;
-    for (const r of ranges) if (site > r.start && site < r.end && (!enclosing || r.start > enclosing.start)) enclosing = r;
-    if (!enclosing) return 1;
-    const ident = /^([A-Za-z_][\w]*)$/.exec(enclosing.expr)?.[1];
-    if (ident) {
-      let from = -1;
-      for (const am of src.slice(0, enclosing.exprAt).matchAll(new RegExp(`\\b${ident}\\s*(?::=|=)\\s*`, "g"))) from = am.index + am[0].length;
-      return from >= 0 ? goLiteralRows(src, from) : 1;
-    }
-    if (enclosing.expr.startsWith("[") || enclosing.expr.startsWith("map[")) return goLiteralRows(src, enclosing.exprAt);
-    return 1;
-  };
-  for (const m of src.matchAll(/\bt\s*\.\s*Run\s*\(/g)) total += rowsForRun(m.index);
-  return total;
-}
-
-/** The annotation/signature text around a match, back to the previous method boundary. */
-function headerAround(src: string, index: number, forward: number): string {
-  const back = src.slice(Math.max(0, index - 200), index);
-  const cut = Math.max(back.lastIndexOf("}"), back.lastIndexOf(";"));
-  return back.slice(cut + 1) + src.slice(index, index + forward).split("{")[0];
-}
-
-/** The annotation block around a Java annotation: preceding annotations plus everything up to the method body (annotation braces at paren depth >0 don't end it). */
-function javaAnnotationSegment(src: string, index: number): string {
-  const back = headerAround(src, index, 0);
-  let depth = 0;
-  let i = index;
-  while (i < src.length && i < index + 1200) {
-    const c = src[i];
-    if (c === "(") depth++;
-    else if (c === ")") depth--;
-    else if (c === "{" && depth === 0) break;
-    i++;
-  }
-  return back + src.slice(index, i);
-}
-
-/** Executed rows of a `@ParameterizedTest`: `@CsvSource` rows, `@ValueSource` elements, or a same-file `@MethodSource` provider's literal elements. */
-function javaParamRows(src: string, segment: string): number {
-  const csv = /@CsvSource\s*\(/.exec(segment);
-  if (csv) {
-    const open = csv.index + csv[0].length - 1;
-    const inner = segment.slice(open + 1, balancedEnd(segment, open) - 1);
-    const brace = inner.indexOf("{");
-    if (brace >= 0) {
-      const body = inner.slice(brace + 1, balancedEnd(inner, brace) - 1);
-      return Math.max(1, body.match(/"([^"\\]|\\.)*"/g)?.length ?? 1);
-    }
-    return 1;
-  }
-  const val = /@(?:ValueSource|EnumSource)\s*\(/.exec(segment);
-  if (val) {
-    const open = val.index + val[0].length - 1;
-    const inner = segment.slice(open + 1, balancedEnd(segment, open) - 1);
-    const brace = inner.indexOf("{");
-    if (brace >= 0) return Math.max(1, topLevelParts(inner.slice(brace + 1, balancedEnd(inner, brace) - 1)).length);
-    return 1;
-  }
-  const ms = /@MethodSource\s*\(\s*(?:value\s*=\s*)?(?:\{\s*)?"(\w+)"/.exec(segment);
-  if (ms) {
-    const name = ms[1];
-    for (const mm of src.matchAll(new RegExp(`\\b${name}\\s*\\([^)]*\\)\\s*(?:throws[^{]*)?\\{`, "g"))) {
-      const body = src.slice(mm.index, mm.index + 2000);
-      const of = /\.(?:of|asList)\s*\(/.exec(body);
-      if (of) {
-        const open = of.index + of[0].length - 1;
-        return Math.max(1, topLevelParts(body.slice(open + 1, balancedEnd(body, open) - 1)).length);
-      }
-      const arr = /\{\s*$/.exec(body.slice(0, body.indexOf(";") >= 0 ? body.indexOf(";") : body.length));
-      if (arr) return Math.max(1, topLevelParts(body.slice(arr.index + 1, balancedEnd(body, arr.index) - 1)).length);
+    for (const { label, pattern, testExempt } of SECRET_PATTERNS) {
+      if (testExempt && isTestPath(rel)) continue;
+      if (pattern.test(content)) issues.push(`${rel}: looks like ${label}`);
     }
   }
-  return 1;
+  return issues;
 }
 
-/** JUnit cases: `@Disabled`/`@Ignore` excluded, `@RepeatedTest(n)` counts n, `@ParameterizedTest` counts its rows. */
-function countJavaCases(src: string): number {
-  let total = 0;
-  for (const m of src.matchAll(/@(?:Test|ParameterizedTest|RepeatedTest)\b\s*(\([^)]*\))?/g)) {
-    // Swift Testing disables by trait (@Test(.disabled(...))), not annotation.
-    if (/@(?:Disabled|Ignore)\b|\.disabled\s*\(/.test(headerAround(src, m.index, 400))) continue;
-    if (m[0].startsWith("@RepeatedTest")) {
-      const n = /(\d+)/.exec(m[1] ?? "");
-      total += n ? Number.parseInt(n[1], 10) : 1;
-    } else if (m[0].startsWith("@ParameterizedTest")) {
-      total += javaParamRows(src, javaAnnotationSegment(src, m.index));
-    } else total++;
-  }
-  return total;
-}
-
-/** Rust cases: any `#[…test…]` attribute (incl. `#[tokio::test]`), `#[ignore]` excluded. */
-function countRustCases(src: string): number {
-  let total = 0;
-  for (const m of src.matchAll(/#\s*\[\s*(?:[\w:]+\s*::\s*)?\w*test\w*\s*(?:\([^\]]*\))?\]/g)) {
-    const seg = src.slice(m.index, m.index + 300);
-    const fnAt = seg.search(/\bfn\s+\w+\s*\(/);
-    const header = headerAround(src, m.index, fnAt >= 0 ? fnAt : 300);
-    if (/#\s*\[\s*ignore\b/.test(header)) continue;
-    total++;
-  }
-  return total;
-}
-
-/**
- * Swift cases: XCTest `func test…()` (an `XCTSkip` in the body disables
- * it), plus Swift Testing `@Test` functions the Java counter already
- * counts — each `@Test` here is skipped so the sum never doubles.
- */
-function countSwiftCases(src: string): number {
-  let total = 0;
-  // XCTest discovers only zero-argument `func test…()` methods — a
-  // `func testHelper(x:)` is a helper the runner never executes.
-  for (const m of src.matchAll(/\bfunc\s+test\w+\s*\(\s*\)/g)) {
-    const before = src.slice(Math.max(0, m.index - 200), m.index);
-    if (/@Test\b/.test(before.slice(before.lastIndexOf("}")))) continue;
-    // Skip scoped to this function's own brace span: a following
-    // test's XCTSkip must not bleed backwards over an enabled one.
-    const end = braceBlockEnd(src, m.index);
-    if (/XCTSkip/.test(src.slice(m.index, end > 0 ? end : m.index + 400))) continue;
-    total++;
-  }
-  // `@Test(arguments: [..])` executes per literal row; the Java counter
-  // counted the declaration once, so add the remaining rows (a `zip(...)`
-  // or range form stays 1 — its rows are not literal in the text). The
-  // attribute span is balanced-scanned: a trait before `arguments:`
-  // (`@Test(.tags(.critical), arguments: [...])`) contains its own
-  // parens, and a [^)]* span stops at the first one.
-  for (const m of src.matchAll(/@Test\b/g)) {
-    const open = src.indexOf("(", m.index);
-    if (open < 0 || open - m.index > 40) continue;
-    const attrEnd = balancedEnd(src, open);
-    const attr = src.slice(m.index, attrEnd);
-    if (attr.includes(".disabled")) continue;
-    const am = /arguments\s*:\s*\[/.exec(attr);
-    if (!am) continue;
-    const bracket = m.index + am.index + am[0].length - 1;
-    const rows = topLevelParts(src.slice(bracket + 1, balancedEnd(src, bracket) - 1)).length;
-    if (rows > 1) total += rows - 1;
-  }
-  return total;
-}
-
-/** xUnit cases: `[Ignore]`/`Skip=` excluded, a `[Theory]` counts its `[InlineData]` rows (either side of the attribute). */
-function countCSharpCases(src: string): number {
-  let total = 0;
-  for (const m of src.matchAll(/\[(Fact|Theory)\b([^\]]*)\]/g)) {
-    const header = headerAround(src, m.index, 400).split(/\{|=>/)[0];
-    const disabledCase = /\[Ignore\b/.test(header) || /Skip\s*=/.test(m[2]);
-    if (disabledCase) continue;
-    if (m[1] === "Theory") {
-      const back = src.slice(src.lastIndexOf("}", m.index) + 1, m.index);
-      const fwd = src.slice(m.index, m.index + 600).split(/\{|=>/)[0];
-      total += Math.max(1, countMatches(back + fwd, /\[InlineData\b/g));
-    } else total++;
-  }
-  return total;
-}
-
-/**
- * Enabled test cases in one test file's text, comments excluded: cases a
- * runner would skip (`.skip`, `.only` losers, `@Disabled`, `#[ignore]`,
- * `mark.skip`, an immediate `t.Skip`) do not count, and forms that execute
- * per row (`.each` tables, `parametrize`, `@RepeatedTest(n)`, `[Theory]`
- * rows) count their rows. Summed across stacks; a file is one stack. Pure.
- */
-export function countTestCases(text: string): number {
-  const src = stripComments(text);
-  return countJsCases(src) + countPyCases(src) + countGoCases(src) + countJavaCases(src) + countRustCases(src) + countCSharpCases(src) + countSwiftCases(src);
-}
-
-/**
- * Cases for obligation/coverage purposes: a declaration-free plain assert
- * script executes its assertions as its cases, so where no framework
- * declaration counts, assertions are the floor. (Weakening keeps the two
- * counts separate, above.)
- */
-/**
- * Whether the file parametrizes cases from an *imported* table
- * (`test.each(CASES)`, `parametrize(..., CASES)`): static counters see
- * one call site for N executed rows, so a case-count delta against such
- * a file (either side) is noise, not weakening. The weakening ledger
- * ignores the delta for those files; executed counts still govern.
- */
-export function hasImportedCaseTable(text: string): boolean {
-  return (
-    /\.(?:only\s*\.\s*)?each\s*\(\s*[A-Za-z_$]/.test(text) ||
-    /\bparametrize\s*\([^,]+,\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\)/.test(text)
-  );
-}
-
-export function effectiveCaseCount(text: string): number {
-  const cases = countTestCases(text);
-  return cases > 0 ? cases : countAssertions(text);
-}
-
-const ASSERT_PATTERN = /\b(assert|expect|should)\b|assert(Array|Equals|True|False|That|Null|NotNull)\b|assert!\s*\(|assert_eq!\s*\(|\bAssert\.\w+|XCTAssert\w*|\#expect\b/g;
-
-/** Assertions declared in one test file's text, comments excluded. Pure. */
-export function countAssertions(text: string): number {
-  return countMatches(stripComments(text), ASSERT_PATTERN);
-}
 
 const LOAD_FAILURE = /cannot find module|module not found|no module named|err_module_not_found|cannot find package|no required module provides package|failed to load|importerror|modulenotfounderror/i;
 
@@ -1249,337 +890,6 @@ export function declaredSetParams(text: string): Set<string> {
   return labels;
 }
 
-/**
- * Execution evidence from runner output — the participation half of the
- * verdict the static case count cannot supply. A test command that exits
- * 0 having executed nothing (`"test": "true"`, `--passWithNoTests`,
- * `Ran 0 tests`, make's "Nothing to be done") once counted as "tests ran"
- * and PASSed on deliberately broken code. Zero-exec outputs veto; known
- * runner summaries yield an executed count; anything else with output
- * counts as ran (a custom runner's output is its evidence).
- */
-export function zeroExecOutput(output: string): boolean {
-  if (/\bRan 0 tests\b/.test(output)) return true;
-  if (/NO TESTS RAN/.test(output)) return true;
-  if (/Nothing to be done/.test(output)) return true;
-  if (/No test files? found/i.test(output)) return true;
-  if (/\bno tests? (?:ran|executed|were executed|found)\b/i.test(output)) return true;
-  if (/\[no test files\]/.test(output) && !/^ok\s/m.test(output)) return true;
-  // Mocha: "0 passing" (its zero case) — with tests failing, "0 passing,
-  // 2 failing" still executed, so only the no-failing shape is zero-exec.
-  if (/^\s*0 passing\b/.test(output) && !/\b\d+ failing\b/.test(output)) return true;
-  // AVA's zero case prints no "tests passed" line at all, but a literal
-  // "0 tests passed" (custom reporters) executed nothing.
-  if (/^0 tests? passed\b/m.test(output)) return true;
-  return false;
-}
-
-/** Executed-test count parsed from a known runner's summary, or undefined when the output carries no recognisable count. */
-export function executedTestCount(output: string): number | undefined {
-  let m: RegExpExecArray | null;
-  // Structured reports first: a JUnit XML document's testcase elements are
-  // the executed set verbatim, whatever its human-readable text contains.
-  const junit = parseJUnitReport(output);
-  if (junit) return junit.executed;
-  if ((m = /Ran (\d+) tests?/.exec(output))) return Number(m[1]);
-  if ((m = /# tests (\d+)/.exec(output))) return Number(m[1]);
-  if ((m = /ℹ tests (\d+)/.exec(output))) return Number(m[1]);
-  // Mocha: "N passing" plus an optional "N failing" line.
-  if ((m = /(\d+) passing\b/.exec(output))) return Number(m[1]) + Number(/(\d+) failing\b/.exec(output)?.[1] ?? 0);
-  // AVA: "N tests passed" / "N tests failed" (also "N test passed").
-  const avaPassed = /(\d+) tests? passed\b/.exec(output)?.[1];
-  const avaFailed = /(\d+) tests? failed\b/.exec(output)?.[1];
-  if (avaPassed !== undefined || avaFailed !== undefined) return Number(avaPassed ?? 0) + Number(avaFailed ?? 0);
-  // Jest/Vitest summary lines: "Tests: 3 passed, 1 total" / "Tests  3 passed | 1 skipped (4)".
-  const summaryLine = /(?:^|\n)\s*Tests?:?\s+([^\n]*(?:passed|failed)[^\n]*)/.exec(output);
-  if (summaryLine) {
-    const passed = Number(/(\d+) passed/.exec(summaryLine[1])?.[1] ?? 0);
-    const failed = Number(/(\d+) failed/.exec(summaryLine[1])?.[1] ?? 0);
-    return passed + failed;
-  }
-  // pytest's closing line carries per-outcome counts.
-  let pytest = 0;
-  let pytestSeen = false;
-  for (const mm of output.matchAll(/(\d+) (passed|failed|errors?|xfailed)\b/g)) {
-    pytest += Number(mm[1]);
-    pytestSeen = true;
-  }
-  if (pytestSeen) return pytest;
-  // Cargo prints one "test result:" line per crate; executed sums them.
-  let cargo = 0;
-  let cargoSeen = false;
-  for (const mm of output.matchAll(/test result:.*?= (\d+) passed; (\d+) failed/g)) {
-    cargo += Number(mm[1]) + Number(mm[2]);
-    cargoSeen = true;
-  }
-  if (cargoSeen) return cargo;
-  // Swift prints per-suite counts and a final total: the last is the run's.
-  const swift = [...output.matchAll(/Executed (\d+) tests/g)];
-  if (swift.length > 0) return Number(swift[swift.length - 1][1]);
-  // VSTest summary: "Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3".
-  if ((m = /Failed:\s+(\d+),\s+Passed:\s+(\d+)/.exec(output))) return Number(m[1]) + Number(m[2]);
-  // `go test -v` names every test it runs.
-  const goRuns = output.match(/^=== RUN\s+/gm);
-  if (goRuns) return goRuns.length;
-  return undefined;
-}
-
-/**
- * Executed count from runner-written JUnit report files inside the judged
- * copy (Gradle/Maven `test-results`/`surefire-reports` and kin) — the
- * structured alternative to stdout grammar: a runner that writes no
- * report (or writes one with zero executed cases) proves nothing by
- * banner text. Bounded walk; unreadable/oversize reports are ignored and
- * the caller falls back to output evidence.
- */
-export function executedFromReportFiles(copyRoot: string): number | undefined {
-  const REPORT_DIRS = new Set(["test-results", "surefire-reports", "failsafe-reports", "test-reports"]);
-  let total = 0;
-  let seen = false;
-  let files = 0;
-  const walk = (dir: string, rel: string, depth: number): void => {
-    if (depth > 5 || files > 200) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (files > 200) return;
-      const childRel = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        if (e.name === "node_modules" || e.name === ".git") continue;
-        walk(path.join(dir, e.name), childRel, depth + 1);
-      } else if (/\.xml$/i.test(e.name) && childRel.split("/").some((s) => REPORT_DIRS.has(s))) {
-        files++;
-        try {
-          const at = path.join(dir, e.name);
-          if (fs.statSync(at).size > 4 * 1024 * 1024) continue;
-          const summary = parseJUnitReport(fs.readFileSync(at, "utf8"));
-          if (summary) {
-            seen = true;
-            total += summary.executed;
-          }
-        } catch {
-          /* unreadable report: output evidence decides */
-        }
-      }
-    }
-  };
-  walk(copyRoot, "", 0);
-  return seen ? total : undefined;
-}
-
-export function testsRanEvidence(output: string): boolean {
-  if (zeroExecOutput(output)) return false;
-  const count = executedTestCount(output);
-  if (count !== undefined) return count > 0;
-  // Unrecognised runner: its own output is the evidence — but npm's
-  // banner (the `> pkg test` / `> true` echo lines and notices) is not
-  // output, it is npm announcing a silent script. Strip it before
-  // judging emptiness, or `"test": "true"` reads as a suite that ran.
-  const own = output
-    .split("\n")
-    .filter((line) => line.trim() !== "" && !/^npm (?:notice|warn|error)/.test(line) && !/^> /.test(line))
-    .join("\n");
-  return own.trim().length > 0;
-}
-
-/**
- * A test file's normalised assertion corpus: every assertion call
- * (balanced-paren slice, whitespace collapsed, quotes unified) plus
- * Python bare `assert` statements, sorted. A formatter's rewrapping or
- * quote flip leaves the corpus identical (exempt, as a refactor must
- * be); rewriting `assert.equal(x, 3)` to `assert.ok(x > 0)` changes it —
- * same case/assert counts, so the weakening ledger saw no delta and the
- * file owed no fail-before proof. Corpus-changed files owe proof now.
- */
-export function assertionCorpus(text: string): string[] {
-  const unified = stripComments(text).replace(/'([^'\n]*)'/g, '"$1"');
-  // Whitespace-presence-insensitive outside string literals: a
-  // formatter inserting the space after a comma (`add(1,2)` →
-  // `add(1, 2)`) must not read as an assertion change, while spacing
-  // inside a string literal is content and stays.
-  const squash = (s: string): string => {
-    let out = "";
-    let quote: string | undefined;
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      if (quote) {
-        out += ch;
-        if (ch === "\\") out += s[++i] ?? "";
-        else if (ch === quote) quote = undefined;
-        continue;
-      }
-      if (ch === "'" || ch === '"' || ch === "`") quote = ch;
-      else if (/\s/.test(ch)) continue;
-      out += ch;
-    }
-    return out;
-  };
-  // Simple literal bindings (`const expected = 2`) substituted into
-  // assertion slices (outside string literals): tampering the expected
-  // constant to match buggy output then changes the corpus — the classic
-  // weaken-in-place the call text alone cannot see — while renaming the
-  // constant (same literal) leaves the corpus identical.
-  const literals = new Map<string, string>();
-  for (const lm of unified.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(-?(?:0x[\da-fA-F]+|\d+(?:\.\d+)?)|"(?:[^"\\]|\\.)*"|true|false)\s*(?:;|\n)/gm)) {
-    literals.set(lm[1], lm[2]);
-  }
-  const substituteLiterals = (slice: string): string => {
-    if (literals.size === 0) return slice;
-    let outText = "";
-    let quote: string | undefined;
-    for (let i = 0; i < slice.length; i++) {
-      const ch = slice[i];
-      if (quote) {
-        outText += ch;
-        if (ch === "\\") outText += slice[++i] ?? "";
-        else if (ch === quote) quote = undefined;
-        continue;
-      }
-      if (ch === "'" || ch === '"' || ch === "`") {
-        quote = ch;
-        outText += ch;
-        continue;
-      }
-      if (/[A-Za-z_$]/.test(ch)) {
-        let j = i + 1;
-        while (j < slice.length && /[\w$]/.test(slice[j])) j++;
-        const word = slice.slice(i, j);
-        outText += literals.get(word) ?? word;
-        i = j - 1;
-        continue;
-      }
-      outText += ch;
-    }
-    return outText;
-  };
-  const out: string[] = [];
-  const re = /(?:\bassert(?:\.\w+|\w)*|\bexpect|#expect\b|\bAssert\.\w+|\brequire\.\w+|\bverify)\s*\(/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(unified))) {
-    const open = unified.indexOf("(", m.index);
-    const end = balancedEnd(unified, open);
-    if (end < 0) continue;
-    out.push(squash(substituteLiterals(unified.slice(m.index, end))));
-  }
-  for (const line of unified.split("\n")) {
-    const mm = /^\s*assert\s+(.+)$/.exec(line);
-    if (mm && !/^\s*assert\s*\(/.test(line)) out.push(`assert${squash(mm[1])}`);
-  }
-  return out.sort();
-}
-
-/** Whether the assertion corpus differs in either direction (multiset): additions, removals, or rewrites at equal counts. */
-export function corpusChanged(curText: string, baseText: string): boolean {
-  const a = assertionCorpus(curText);
-  const b = assertionCorpus(baseText);
-  if (a.length !== b.length) return true;
-  return a.some((c, i) => c !== b[i]);
-}
-
-/** Whether today's corpus adds an assertion expression the base corpus lacks (multiset difference). Pure removals/moves are the ledger's business, not new proof obligations. */
-export function corpusAddsAssertion(curText: string, baseText: string): boolean {
-  const counts = new Map<string, number>();
-  for (const c of assertionCorpus(baseText)) counts.set(c, (counts.get(c) ?? 0) + 1);
-  for (const c of assertionCorpus(curText)) {
-    const n = counts.get(c) ?? 0;
-    if (n === 0) return true;
-    counts.set(c, n - 1);
-  }
-  return false;
-}
-
-/**
- * Harness classification beyond name patterns: a changed file that
- * existed at the base, carries a support name (a test/mock/fake/stub
- * token — `src/testClient.mjs`, `src/mockServer.mjs`), and whose
- * importers today are only tests (or already-classified harness) is
- * harness: such stubs defeated both the base overlay (today's harness
- * is overlaid so the proof runs under it) and the proof cache (a stub
- * turned canned between gates rode a cached proof earned under the
- * delegating helper). The support-name requirement is load-bearing:
- * importers-only-tests alone would classify the module under test
- * itself, whose only importers are usually its tests. Textual import
- * scan over the listed tree, resolved the way the importers spell it
- * (relative specs against the importer, Python dotted modules). Pure
- * given `readText`.
- */
-export function classifyHarnessRels(args: {
-  changed: readonly string[];
-  baseFiles: ReadonlySet<string>;
-  listed: readonly string[];
-  readText: (rel: string) => string | undefined;
-}): Set<string> {
-  const harness = new Set(args.changed.filter((rel) => isHarnessLike(rel)));
-  const relOf = (rel: string): string => rel.replace(/\.[^./]+$/, "");
-  const moduleOf = (rel: string): string => relOf(rel).replace(/\//g, ".");
-  const importersOf = new Map<string, Set<string>>();
-  const link = (cand: string, importer: string): void => {
-    if (!importersOf.has(cand)) importersOf.set(cand, new Set());
-    importersOf.get(cand)?.add(importer);
-  };
-  for (const imp of args.listed) {
-    const text = args.readText(imp);
-    if (text === undefined) continue;
-    const targets = new Set<string>();
-    for (const m of text.matchAll(/(?:from\s+|import\s+|require\s*\(|import\s*\(|export\s+(?:\*|\w+\s*,\s*\w+|\w+)\s+from\s+)['"]([^'"]+)['"]/g)) {
-      const spec = m[1];
-      targets.add(
-        spec.startsWith(".") ? path.posix.normalize(path.posix.join(path.posix.dirname(imp), spec)) : spec,
-      );
-    }
-    for (const m of text.matchAll(/^\s*(?:from|import)\s+([\w.]+)/gm)) targets.add(m[1]);
-    for (const cand of args.changed) {
-      if (cand === imp) continue;
-      if (targets.has(cand) || targets.has(relOf(cand)) || targets.has(moduleOf(cand))) link(cand, imp);
-    }
-  }
-  // Importers-only-tests alone would classify the implementation under
-  // test itself: a leaf module's only importers are its tests, and
-  // overlaying today's implementation onto the base destroys the proof.
-  // Classification additionally requires a support *name* — a
-  // test/mock/fake/stub/… token in the basename or a path segment
-  // (`src/testClient.mjs`, `src/mockServer.mjs`) — the shape of the
-  // stubbing helpers this exists to catch, and never a module-under-
-  // test name.
-  const SUPPORT_TOKENS = new Set([
-    "test", "tests", "mock", "mocks", "fake", "fakes", "stub", "stubs", "spy", "dummy", "fixture", "fixtures", "double", "doubles", "helper", "helpers", "support",
-  ]);
-  const supportNamed = (rel: string): boolean => {
-    const tokens = rel
-      .split("/")
-      .flatMap((seg) => seg.replace(/\.[^./]+$/, "").split(/[^A-Za-z]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
-      .map((t) => t.toLowerCase())
-      .filter(Boolean);
-    return tokens.some((t) => SUPPORT_TOKENS.has(t));
-  };
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const cand of args.changed) {
-      if (harness.has(cand) || isTestPath(cand) || !args.baseFiles.has(cand)) continue;
-      if (!supportNamed(cand)) continue;
-      const imps = importersOf.get(cand);
-      if (!imps || imps.size === 0) continue;
-      if ([...imps].every((i) => isTestPath(i) || harness.has(i))) {
-        harness.add(cand);
-        grew = true;
-      }
-    }
-  }
-  return harness;
-}
-
-/**
- * The parsed failures belonging to one test file: named by the output itself
- * (path or basename), by a test name the file declares, or by the class its
- * filename names (JUnit). When the output *does* attribute a failure to a
- * file, that attribution is authoritative — a failure named for another
- * file is never re-attributed by a coincidentally shared test name. Pure.
- */
 export function failingForFile(
   failures: readonly FailingTest[],
   rel: string,
@@ -1736,17 +1046,6 @@ export function failBeforeVerdict(args: {
     : { proved: false, reason: "unattributed" };
 }
 
-/** Whether `current` carries fewer test cases or assertions than the `base`. Pure. */
-export function weakeningIssue(rel: string, base: string, current: string): string | undefined {
-  const baseCases = countTestCases(base);
-  const curCases = countTestCases(current);
-  const baseAsserts = countAssertions(base);
-  const curAsserts = countAssertions(current);
-  if (curCases < baseCases) return `${rel}: fewer test cases than before (${curCases} < ${baseCases})`;
-  if (curAsserts < baseAsserts) return `${rel}: fewer assertions than before (${curAsserts} < ${baseAsserts})`;
-  return undefined;
-}
-
 function tail(text: string, chars = 1_500): string {
   const trimmed = text.trim();
   return trimmed.length <= chars ? trimmed : `…\n${trimmed.slice(-chars)}`;
@@ -1779,63 +1078,149 @@ function savePathState(target: string): PathState {
 }
 
 /**
- * Apply formatted bytes from a gate mirror back to the real tree, one
- * listed path at a time (deletions included). A submodule root in the
- * real tree is never replaced wholesale — its working files arrive as
- * individual paths; a gitlink path itself cannot be applied and is
- * named instead. Returns an error string, or undefined on success.
+ * The deepest-existing-prefix resolution of `p`: symlinks in the
+ * existing prefix resolve, the missing tail is appended lexically.
+ * `realpathSync` alone fails outright on a missing tail and a lexical
+ * fallback would leave a planted symlink prefix unresolved — the
+ * exact shape a hostile parent symlink takes.
  */
-function applyFormattedFiles(copyRoot: string, realRoot: string, rels: readonly string[]): string | undefined {
-  for (const rel of rels) {
-    const src = path.join(copyRoot, rel);
-    const dst = path.join(realRoot, rel);
-    let srcStat: fs.Stats;
+function resolvedPath(p: string): string {
+  const rest: string[] = [];
+  let cur = p;
+  for (;;) {
     try {
-      srcStat = fs.lstatSync(src);
+      return path.join(fs.realpathSync(cur), ...rest.reverse());
     } catch {
-      // Deleted by the formatter: delete in the real tree too.
-      try {
-        fs.rmSync(dst, { recursive: true, force: true });
-      } catch (err) {
-        return `${rel}: ${err instanceof Error ? err.message : String(err)}`;
-      }
-      continue;
-    }
-    try {
-      let dstStat: fs.Stats | undefined;
-      try {
-        dstStat = fs.lstatSync(dst);
-      } catch {
-        dstStat = undefined;
-      }
-      if (dstStat?.isDirectory() && fs.existsSync(path.join(dst, ".git"))) {
-        return `formatter touched submodule ${rel}, which Contract cannot apply back safely — format it inside the submodule`;
-      }
-      if (srcStat.isDirectory()) {
-        fs.mkdirSync(dst, { recursive: true });
-        continue;
-      }
-      fs.rmSync(dst, { recursive: true, force: true });
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      if (srcStat.isSymbolicLink()) {
-        fs.symlinkSync(fs.readlinkSync(src), dst);
-      } else if (srcStat.isFile()) {
-        fs.copyFileSync(src, dst);
-        fs.chmodSync(dst, srcStat.mode & 0o777);
-      }
-    } catch (err) {
-      return `${rel}: ${err instanceof Error ? err.message : String(err)}`;
+      const parent = path.dirname(cur);
+      if (parent === cur) return p;
+      rest.push(path.basename(cur));
+      cur = parent;
     }
   }
-  return undefined;
 }
 
-function restorePathState(target: string, saved: PathState): void {
+/**
+ * Whether writing to `target` would land outside `boundary` once
+ * symlinks are followed — judged where bytes land, like every other
+ * containment check in Contract. Host-side writes into judged trees
+ * (apply-back, base overlays, restores) go through this: a parent
+ * symlink planted by judged code (or shipped in a base tree) must
+ * never let the host write through it to the real filesystem.
+ */
+function parentEscapesBoundary(boundary: string, target: string): boolean {
+  const realBoundary = realPathOrSelf(boundary);
+  const landedParent = resolvedPath(path.dirname(target));
+  return !(landedParent === realBoundary || landedParent.startsWith(`${realBoundary}${path.sep}`));
+}
+
+/**
+ * Tripwire snapshot of the real-tree files judged code must never
+ * write: each repo's git config and hooks (wherever `core.hooksPath`
+ * points them), and Contract's own state dir. Gate scripts run
+ * unsandboxed in copies; reaching back into the real `.git/hooks`,
+ * `.git/config` or `.pi/contract/` plants execution or forges state.
+ * Detection by content diff replaces the kernel deny that used to
+ * promise prevention — stated plainly, never as confinement.
+ */
+interface CriticalSnapshot {
+  files: Map<string, string>;
+  dirs: string[];
+}
+
+async function snapshotCriticalFiles(cwd: string, repos: { rel: string; root: string }[]): Promise<CriticalSnapshot> {
+  const files = new Map<string, string>();
+  const dirs: string[] = [];
+  const addFile = async (file: string): Promise<void> => {
+    files.set(file, await hashFileContent(file));
+  };
+  const walk = async (dir: string): Promise<void> => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name === "gate.lock" || e.name === "audit.jsonl" || e.name.endsWith(".tmp")) continue;
+      const at = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(at);
+      else if (e.isFile() || e.isSymbolicLink()) await addFile(at);
+    }
+  };
+  for (const repo of repos) {
+    try {
+      const common = (await git(repo.root, ["rev-parse", "--git-common-dir"], { allowFail: true })).stdout.trim();
+      if (common) {
+        const gitCommon = path.resolve(repo.root, common);
+        await addFile(path.join(gitCommon, "config")).catch(() => undefined);
+        const hooksOut = (await git(repo.root, ["rev-parse", "--git-path", "hooks"], { allowFail: true })).stdout.trim();
+        const hooksDir = hooksOut ? path.resolve(repo.root, hooksOut) : path.join(gitCommon, "hooks");
+        dirs.push(hooksDir);
+        await walk(hooksDir);
+        const hooksPath = (await git(repo.root, ["config", "--get", "core.hooksPath"], { allowFail: true })).stdout.trim();
+        if (hooksPath) {
+          const custom = path.resolve(repo.root, hooksPath);
+          if (custom !== hooksDir) {
+            dirs.push(custom);
+            await walk(custom);
+          }
+        }
+      }
+    } catch {
+      /* not a repo: nothing to tripwire (named elsewhere) */
+    }
+  }
+  try {
+    const stateDir = stateRoot(cwd);
+    dirs.push(stateDir);
+    await walk(stateDir);
+  } catch {
+    /* state dir unusable: named elsewhere */
+  }
+  return { files, dirs };
+}
+
+/** Paths whose bytes moved, vanished, or appeared under the snapshotted dirs since the snapshot. */
+async function criticalDrift(snap: CriticalSnapshot): Promise<string[]> {
+  const drift: string[] = [];
+  for (const [file, hash] of snap.files) {
+    if ((await hashFileContent(file)) !== hash) drift.push(file);
+  }
+  const now = new Set<string>();
+  const walk = async (dir: string): Promise<void> => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name === "gate.lock" || e.name === "audit.jsonl" || e.name.endsWith(".tmp")) continue;
+      const at = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(at);
+      else if (e.isFile() || e.isSymbolicLink()) now.add(at);
+    }
+  };
+  for (const dir of snap.dirs) await walk(dir);
+  for (const file of now) if (!snap.files.has(file)) drift.push(file);
+  return drift;
+}
+
+function restorePathState(boundary: string, target: string, saved: PathState): void {
+  // Judged suite code may have replaced a parent component with a
+  // symlink since the save; restoring through it would write the
+  // saved bytes outside the disposable copy. Skip the restore then —
+  // a later proof in this run reads an unrestored base and fails
+  // safe (unproved) rather than the host writing through the link.
+  if (parentEscapesBoundary(boundary, target)) return;
   try {
     if (saved.kind === "absent") {
       fs.rmSync(target, { force: true });
     } else if (saved.kind === "file") {
       fs.mkdirSync(path.dirname(target), { recursive: true });
+      // Unlink first: writing onto a destination symlink (planted by the
+      // suite between save and restore) would follow it outside the copy.
+      fs.rmSync(target, { force: true });
       fs.writeFileSync(target, saved.content);
     } else if (saved.kind === "link") {
       fs.rmSync(target, { force: true });
@@ -1869,7 +1254,7 @@ function repoEnv(root: string, keySuffix = "", targetBase?: string): NodeJS.Proc
   return { ...process.env, CARGO_TARGET_DIR: targetDir };
 }
 
-/** The one env allowlist lives in sandbox.ts (`envNameAllowed`): gate commands inherit toolchain/locale plumbing only, plus config `gateEnv` names. */
+/** The one env allowlist lives in execenv.ts (`envNameAllowed`): gate commands inherit toolchain/locale plumbing only, plus config `gateEnv` names. */
 
 /**
  * The environment gate commands run with: an allowlist (above) plus any
@@ -1907,6 +1292,8 @@ const CONFIG_MANIFESTS = new Set([
   "CMakeLists.txt",
   "meson.build",
 ]);
+/** Case-insensitive manifest spellings (APFS finds `jest.config.*`-style variants detection also finds). */
+const CONFIG_MANIFESTS_LOWER = new Set([...CONFIG_MANIFESTS].map((m) => m.toLowerCase()));
 
 const LOCKFILES = new Set([
   "package-lock.json",
@@ -1936,28 +1323,15 @@ const LOCKFILES = new Set([
  * under an old proof.
  */
 /**
- * The measurement surface of a manifest file: for `package.json` its
- * scripts object (dependency edits are not instrument changes), for a
- * Makefile its recipe lines, for everything else the whole text.
+ * Instrument comparison is whole-file, deliberately: the previous
+ * "surface" comparison (package.json scripts only, Makefile recipes only)
+ * let runner config inside package.json (`jest.testPathIgnorePatterns`)
+ * and Makefile variables/includes redefine measurement invisibly. Whole-
+ * file text equality is the simple predicate with no exempt decisive
+ * corner; dependency-only edits to a manifest therefore also name as
+ * instrument changes — being asked once (/c:approve-instruments) is the
+ * cost, and it is the honest one.
  */
-function instrumentSurfaceOf(rel: string, text: string): string {
-  const base = rel.split("/").pop() ?? rel;
-  if (base === "package.json") {
-    try {
-      const parsed = JSON.parse(text) as { scripts?: unknown };
-      return JSON.stringify(parsed.scripts ?? {});
-    } catch {
-      return text;
-    }
-  }
-  if (/^(makefile|gnumakefile)$/i.test(base)) {
-    return text
-      .split("\n")
-      .filter((l) => l.startsWith("\t"))
-      .join("\n");
-  }
-  return text;
-}
 
 /**
  * Whether a changed manifest's test/build definitions differ from the
@@ -1965,7 +1339,19 @@ function instrumentSurfaceOf(rel: string, text: string): string {
  * a PASS earned under rewritten scripts must be named, never silent —
  * commit downgrades it to an explicit commit-anyway.
  */
-const INSTRUMENT_EXTRA_NAMES = new Set(["angular.json", "deno.json", "deno.jsonc", "composer.json", "Gemfile", "flake.nix"]);
+const INSTRUMENT_EXTRA_NAMES = new Set([
+  "angular.json",
+  "deno.json",
+  "deno.jsonc",
+  "composer.json",
+  "Gemfile",
+  "flake.nix",
+  "package.swift",
+  "vitest.workspace.ts",
+  "vitest.workspace.mts",
+  "vitest.workspace.js",
+  "vitest.workspace.mjs",
+]);
 
 /**
  * Whether a changed file can decide which tests run or which dependency
@@ -1978,14 +1364,21 @@ const INSTRUMENT_EXTRA_NAMES = new Set(["angular.json", "deno.json", "deno.jsonc
  */
 export function isInstrument(rel: string): boolean {
   const base = rel.split("/").pop() ?? rel;
-  return isConfigLike(rel) || INSTRUMENT_EXTRA_NAMES.has(base) || /\.csproj$/i.test(base) || /\.sln$/i.test(base);
+  const lower = base.toLowerCase();
+  return (
+    isConfigLike(rel) ||
+    INSTRUMENT_EXTRA_NAMES.has(lower) ||
+    /\.csproj$/i.test(base) ||
+    /\.sln$/i.test(base) ||
+    /\.runsettings$/i.test(base)
+  );
 }
 
 export function instrumentDiffers(rel: string, baseText: string | null, curText: string | undefined): boolean {
   if (!isInstrument(rel)) return false;
   if (curText === undefined) return baseText !== null;
   if (baseText === null) return true;
-  return instrumentSurfaceOf(rel, baseText) !== instrumentSurfaceOf(rel, curText);
+  return baseText !== curText;
 }
 
 export function isConfigLike(rel: string): boolean {
@@ -1993,7 +1386,8 @@ export function isConfigLike(rel: string): boolean {
   const lower = base.toLowerCase();
   return (
     CONFIG_MANIFESTS.has(base) ||
-    base.includes("config") ||
+    CONFIG_MANIFESTS_LOWER.has(lower) ||
+    lower.includes("config") ||
     /\.(toml|ini)$/.test(lower) ||
     lower === "conftest.py" ||
     // requirements files pin the executed dependency bytes exactly like
@@ -2324,47 +1718,19 @@ async function runGateInner(
   if (!options.ephemeral && contractText === undefined) {
     failures.push("contract file is missing or unreadable; there is no spec to prove this build against");
   }
-  // Fail closed without a proven OS sandbox: gate scripts are unattended
-  // project text, and text-judging cannot see code in files. The escape
-  // hatch is explicit config, so the degradation is the human's named choice.
-  if (!config.allowUnsandboxed && workingSandbox() === undefined) {
-    failures.push(
-      "no working OS sandbox on this machine (the sandbox-exec/bwrap probe failed), so gate/build/test scripts cannot run confined — refusing to execute them unconfined. Install bwrap (Linux) or set allowUnsandboxed: true in .pi/contract/config.json to accept text-judged execution",
-    );
-    return {
-      at: Date.now(),
-      ok: false,
-      checks: [{ check: "build", repo: ".", status: "skipped", detail: "no OS sandbox" }],
-      failures,
-      changedFiles: [],
-      hygiene,
-      weakening,
-      failBefore,
-      failBeforeProofKeys: proofKeys,
-      treeHash: hashTreeParts([]),
-    };
-  }
-  let totalTestCases = 0;
-  // Execution evidence: at least one repo's test command actually ran —
-  // pass OR fail (a failed suite ran; reporting it as never-executed
-  // double-reports one cause and misdirects the builder to detection).
-  // Static case counts alone prove nothing about the tree judged.
-  let anyTestsRan = false;
-  // Parsed execution evidence, summed over every stack/repo whose runner
-  // summary carries a count: behaviours must be at least covered by
-  // tests that demonstrably executed, not merely by files that exist.
-  let executedKnown = false;
-  let totalExecuted = 0;
+  // No OS sandbox by design (execenv.ts): gate scripts are unattended
+  // project text running as the user, in the private copies below,
+  // with the allowlisted env and private caches. What keeps judged
+  // code honest is copy semantics plus the tripwires further down
+  // (real `.git`/state/installs verified untouched at the end) —
+  // stated plainly in the README rather than promised as confinement.
+  let totalReportedTests = 0;
   // The judged-bytes record for the end-of-gate re-hash (P1-9): hashing
   // the real tree before the copy and never rechecking let a save landing
   // mid-gate leave a PASS bound to bytes it never judged.
   const treeCheck: { root: string; rel: string; shown: string; hash: string }[] = [];
-  // Tests were skipped for a cause the verdict already names (the build
-  // failed, the copy was refused): the never-executed line must not
-  // also blame detection/config for those.
-  let testsBlocked = false;
   // Case counting actually happened for every repository: a refused or
-  // aborted-away repository leaves totalTestCases partial, and the
+  // aborted-away repository leaves totalReportedTests partial, and the
   // coverage floor must not report its own skipped counting as missing
   // tests.
   let countingComplete = true;
@@ -2407,7 +1773,6 @@ async function runGateInner(
     const problem = await repoProblem(repo.root);
     if (problem) {
       badRepos.add(repo.rel);
-      testsBlocked = true;
       countingComplete = false;
       failures.push(`${label(repo.rel)}${problem} — restore the repository or fix the contract's repositories; the gate cannot run without it`);
       continue;
@@ -2416,12 +1781,18 @@ async function runGateInner(
     listedByRepo.set(repo.rel, { listed, bytes: await worktreeBytes(repo.root, listed, copyCap) });
   }
 
+  // Tripwire baseline, taken before any judged script runs (format
+  // first): the real .git config/hooks and Contract state are re-proved
+  // untouched at the end (see snapshotCriticalFiles).
+  const criticalSnap = signal?.aborted ? undefined : await snapshotCriticalFiles(cwd, repos);
+
   // Format first, so copies judge (and ship) formatted bytes — but in
   // each repo's gate mirror, never the real tree: the format script is
   // unattended builder-edited project text, and the real tree holds the
   // human's uncommitted work. Formatted bytes are applied back and
-  // named. Sandboxed like every other gate command, installs denied,
-  // credential-scrubbed env. An ephemeral check formats nothing: it
+  // named. Scrubbed-env and private caches like every other gate
+  // command; format-created files are judged and named below. An
+  // ephemeral check formats nothing: it
   // must not mutate the tree it only came to measure.
   // Builder-reported tests as repo-relative paths for one repo (spellings
   // normalised so a file is never counted/proved twice under two names).
@@ -2434,14 +1805,9 @@ async function runGateInner(
         return rel ? path.posix.normalize(rel) : undefined;
       })
       .filter((t): t is string => Boolean(t));
-  const changedHashes = async (root: string, sha: string | null): Promise<Map<string, string>> => {
-    const map = new Map<string, string>();
-    for (const rel of await changedFiles(root, sha)) map.set(rel, await hashFileContent(path.join(root, rel)));
-    return map;
-  };
-  // Sibling-mirror infrastructure, created up front so the format step
-  // can run in a repo's mirror copy (never the real tree — see below)
-  // and the mirror loop further down reuses it.
+  // Sibling-mirror infrastructure, created up front so the format check
+  // can run in a throwaway copy and the mirror loop further down reuses
+  // the same parent layout.
   const gateParent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-"));
   // Per-run private build-tool caches for every judged command in this
   // gate: unattended repo code must never write the developer's real
@@ -2494,29 +1860,29 @@ async function runGateInner(
       continue;
     }
     // Detection is change-aware (a monorepo root runs the touched
-    // subpackage's suite), here against the pre-format tree. Every stack's
-    // formatter runs in the repo's gate mirror below; the formatted bytes
-    // are then applied back to the real tree and named.
+    // subpackage's suite), here against the pre-format tree. Format is
+    // CHECK-ONLY: formatters run in a throwaway copy and any file they
+    // would change fails the gate by name. Nothing is ever written back
+    // to the real tree by the gate (the previous apply-back wrote
+    // formatter-created paths — `.pi/extensions/*` included — into the
+    // real tree through the host; a check has no deputy surface). The
+    // builder runs the formatter attended, then re-gates.
     const preChanged = await changedFiles(repo.root, validSha(baseFor(repo.rel)));
     // Overrides describe the project repository (config lives there);
     // siblings always auto-detect from their own manifests.
     const stacks = detectStacks(repo.root, repo.rel === "." ? config.commands : {}, [...preChanged, ...reportedFor(repo.rel)]);
     const formatStacks = stacks.filter((s) => s.commands.format);
     if (formatStacks.length > 0) {
-      const beforeHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
-      // Format in this repo's gate mirror, never the real tree: the
-      // format script is builder-edited project text executing
-      // unattended, and the real tree holds the human's uncommitted
-      // work (and the installs the gate links into its copy). Formatted
-      // bytes are applied back below, then named.
-      const mirrorRoot = mirrorDestFor(repo.root);
-      let formatCopyOk = copiedMirrors.has(realPathOrSelf(repo.root));
-      if (!formatCopyOk && !signal?.aborted) {
+      // Format check in a throwaway copy (never the judged mirror, never
+      // the real tree): the format script is builder-edited project text
+      // executing unattended, and the real tree holds the human's
+      // uncommitted work. The copy is deleted after the diff is named.
+      const mirrorRoot = fs.mkdtempSync(path.join(gateParent, "format-"));
+      let formatCopyOk = !signal?.aborted;
+      if (formatCopyOk) {
         try {
           await copyWorktree(repo.root, mirrorRoot, listedByRepo.get(repo.rel)?.listed ?? [], 0, { signal, remap: gateRemap });
           await initSnapshotRepo(mirrorRoot, signal);
-          copiedMirrors.add(realPathOrSelf(repo.root));
-          formatCopyOk = true;
         } catch {
           formatCopyOk = false;
         }
@@ -2541,23 +1907,16 @@ async function runGateInner(
         for (const stack of uniqueFormats) {
           const cmd = stack.commands.format!;
           progress?.(`gate: formatting ${repo.rel === "." ? "the project" : repo.rel}…`);
-          // A formatter is builder-authored text: its temp grant is a
-          // private per-run dir, never the shared scratch beside other
-          // runs' copies; installs stay read-only (the mirror links the
-          // real ones, and a formatter must never patch what ships).
+          // A formatter is builder-authored text running in the mirror
+          // copy with a scrubbed env and a private per-run cache dir.
+          // There is no OS sandbox: real-tree protection is the copy
+          // itself (bytes apply back below through contained paths)
+          // plus the .git/state tripwires — not kernel confinement.
           const fmtTmp = fs.mkdtempSync(path.join(os.tmpdir(), "contract-fmt-"));
           let r: Awaited<ReturnType<typeof runShell>>;
           try {
             r = await runBudgeted(
-              sandboxCommand(`${cacheRedirectPrefix(fmtTmp)}${cmd}`, mirrorRoot, [mirrorRoot], undefined, {
-                caches: false,
-                tempRoot: fmtTmp,
-                denyCredentialReads: true,
-                denyNetwork: !config.gateNetwork,
-                denyInstalls: true,
-                restrictReads: true,
-                readableRoots: [gateParent],
-              }),
+              `${cacheRedirectPrefix(fmtTmp)}${cmd}`,
               mirrorRoot,
               {
                 timeoutSec,
@@ -2584,29 +1943,22 @@ async function runGateInner(
           });
           if (!ok && !r.aborted) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
         }
-        // Apply the formatted bytes back to the real tree: the touched
-        // set is everything already changed vs base plus everything the
-        // mirror snapshot now differs on (formatter-created files).
+        // Check-only verdict: everything the formatter changed in the
+        // throwaway copy, named; nothing written back, ever.
         if (!formatAborted && !signal?.aborted) {
           const mirrorHead = await headSha(mirrorRoot);
           const touchedByFormatter = mirrorHead ? await changedFiles(mirrorRoot, mirrorHead).catch(() => [] as string[]) : [];
-          const touched = new Set([...beforeHashes.keys(), ...touchedByFormatter]);
-          const applyError = applyFormattedFiles(mirrorRoot, repo.root, [...touched]);
-          if (applyError) failures.push(`${label(repo.rel)}formatter changes could not be applied back to the real tree: ${applyError}`);
+          for (const rel of touchedByFormatter) formatChanged.push(shownRepoPath(repo.rel, rel));
+          if (touchedByFormatter.length > 0) {
+            failures.push(
+              `${label(repo.rel)}format check: the formatter would change ${touchedByFormatter.length} file(s) (${touchedByFormatter
+                .slice(0, 20)
+                .join(", ")}${touchedByFormatter.length > 20 ? ` and ${touchedByFormatter.length - 20} more` : ""}) — the gate is check-only for format; run the formatter in the builder session, then re-gate`,
+            );
+          }
         }
       }
-      // The copy must judge the formatted tree: re-list and re-measure after
-      // format (a formatter can create files and can blow the cap that the
-      // pre-format measurement settled), and name what it changed.
-      const afterList = await listedFiles(repo.root);
-      listedByRepo.set(repo.rel, { listed: afterList, bytes: await worktreeBytes(repo.root, afterList, copyCap) });
-      const afterHashes = await changedHashes(repo.root, validSha(baseFor(repo.rel)));
-      for (const [rel, hash] of afterHashes) {
-        if (beforeHashes.get(rel) !== hash) formatChanged.push(shownRepoPath(repo.rel, rel));
-      }
-      for (const rel of beforeHashes.keys()) {
-        if (!afterHashes.has(rel)) formatChanged.push(shownRepoPath(repo.rel, rel));
-      }
+      fs.rmSync(mirrorRoot, { recursive: true, force: true });
     } else {
       checks.push({ check: "format", repo: repo.rel, status: "not configured" });
     }
@@ -2752,102 +2104,24 @@ async function runGateInner(
       try {
         if (fs.statSync(path.join(repo.root, rel)).size > MAX_FILE_BYTES) {
           failures.push(
-            `${label(repo.rel)}${shownRepoPath(repo.rel, rel)} is over ${MAX_FILE_BYTES} bytes — too large for Contract to verify (weakening, hygiene and proof need its text); split it`,
+            `${label(repo.rel)}${shownRepoPath(repo.rel, rel)} is over ${MAX_FILE_BYTES} bytes — too large for Contract to verify (hygiene and proof need its text); split it`,
           );
         }
       } catch {
         /* deleted: the ledger below judges it */
       }
     }
-    // Test-bearing files: test paths, plus non-test files carrying colocated
-    // tests today or at the base (Rust `#[cfg(test)]` in src/lib.rs is the
-    // canonical shape — path classification alone deadlocks those contracts:
-    // reported, they owe a whole-file overlay of the fix; unreported, they
-    // count nothing).
-    const testBearingRels: string[] = changed.filter(isTestPath);
-    {
-      const byRelAll = new Map(contents.map((c) => [c.rel, c.content]));
-      for (const rel of changed) {
-        if (isTestPath(rel) || !/\.rs$/i.test(rel)) continue;
-        const cur = byRelAll.get(shownRepoPath(repo.rel, rel)) ?? "";
-        const atBase = baseSha ? await readAt(repo.root, baseSha, rel) : null;
-        if (hasRustInlineTests(cur) || hasRustInlineTests(atBase ?? "")) testBearingRels.push(rel);
-      }
-    }
-    if (baseSha) {
-      const byRel = new Map(contents.map((c) => [c.rel, c.content]));
-      // One ledger across all changed test files: cases/assertions moved
-      // between files (consolidation, split, rename) net out, deletions
-      // enter as negative deltas, and only a net loss is weakening.
-      let dCases = 0;
-      let dAsserts = 0;
-      const shrank: string[] = [];
-      const deletedNames: string[] = [];
-      // Set-based assertion loss: distinct assertion expressions present
-      // at the base but nowhere today. A pure deletion (no added
-      // expressions anywhere) is weakening even when the raw count drops
-      // by one of many; folding asserts into a loop/row adds an
-      // expression, and deleting a duplicate changes no set member.
-      const baseCorpusSet = new Set<string>();
-      const curCorpusSet = new Set<string>();
-      let anyCorpusAdds = false;
-      for (const rel of testBearingRels) {
-        const base = await readAt(repo.root, baseSha, rel);
-        const shown = shownRepoPath(repo.rel, rel);
-        const current = byRel.get(shown);
-        const exists = fs.existsSync(path.join(repo.root, rel));
-        if (base === null) {
-          if (current !== undefined) {
-            dCases += countTestCases(current);
-            dAsserts += countAssertions(current);
-            for (const expr of assertionCorpus(current)) curCorpusSet.add(expr);
-          }
-          continue;
-        }
-        if (current === undefined) {
-          // Absent on disk is a deletion; present but unreadable (oversize)
-          // is already named above and contributes no delta.
-          if (!exists) {
-            dCases -= countTestCases(base);
-            dAsserts -= countAssertions(base);
-            for (const expr of assertionCorpus(base)) baseCorpusSet.add(expr);
-            deletedNames.push(shown);
-            shrank.push(shown);
-          }
-          continue;
-        }
-        for (const expr of assertionCorpus(base)) baseCorpusSet.add(expr);
-        for (const expr of assertionCorpus(current)) curCorpusSet.add(expr);
-        if (corpusAddsAssertion(current, base)) anyCorpusAdds = true;
-        let dc = countTestCases(current) - countTestCases(base);
-        const da = countAssertions(current) - countAssertions(base);
-        // Imported case tables: the counter sees one call site either
-        // way, so a negative delta against such a file is not evidence.
-        if (dc < 0 && (hasImportedCaseTable(current) || hasImportedCaseTable(base))) dc = 0;
-        dCases += dc;
-        dAsserts += da;
-        if (dc < 0 || da < 0) shrank.push(shown);
-      }
-      // Hard-fail on case loss, or on distinct assertions deleted with
-      // no added expression and no net case growth (pure gutting in
-      // place). Consolidation shapes — asserts folded into a proving
-      // sibling file while cases grow, or a surviving assert inside a
-      // row/loop body — stay advisory here; the fail-before delta and
-      // the prompt carry the rest.
-      const lostAssertions = [...baseCorpusSet].filter((expr) => !curCorpusSet.has(expr));
-      if (dCases < 0 || (lostAssertions.length > 0 && dAsserts < 0 && !anyCorpusAdds && dCases === 0)) {
-        const issue = `test cases/assertions fell across changed test files (${deletedNames.length ? `deleted: ${deletedNames.join(", ")}; ` : ""}net ${dCases} case(s), ${dAsserts} assertion(s)${lostAssertions.length ? `, ${lostAssertions.length} distinct assertion(s) deleted` : ""}; shrank: ${[...new Set(shrank)].join(", ")})`;
-        weakening.push(issue);
-        failures.push(`weakened test: ${issue}`);
-      }
-    }
+    // Weakening by counting is deleted (see header): per-language case
+    // counters + assertion corpus + net ledger were reproduced bypassed in
+    // ordinary TS/Python styles and cost ~900 lines of parity machinery.
+    // The fail-before obligation below (every reported test file proves,
+    // strong/weak/unproved) is the weakening defence that remains.
 
     const { listed, bytes: copyBytes } = listedByRepo.get(repo.rel) ?? { listed: [] as string[], bytes: 0 };
     if (copyBytes > copyCap) {
       failures.push(
         `${label(repo.rel)}copy refused: listed worktree is ${copyBytes} bytes (cap ${copyCap}); narrow workspace or .gitignore the bulk`,
       );
-      testsBlocked = true;
       countingComplete = false;
       checks.push({ check: "build", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
       checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail: "copy refused: worktree too large" });
@@ -2884,19 +2158,11 @@ async function runGateInner(
         const stackBit = stacks.length > 1 ? { stack: stackLabel } : {};
         if (!command) {
           checks.push({ check, repo: repo.rel, ...stackBit, status: "not configured" });
-          return { ok: true, ran: false, timedOut: false, aborted: false, executed: undefined as number | undefined };
+          return { ok: true, aborted: false };
         }
         progress?.(`gate: ${check} in ${repo.rel === "." ? "the project" : repo.rel}${stacks.length > 1 ? ` (${stackLabel})` : ""}…`);
         const r = await runBudgeted(
-          sandboxCommand(`${gateCachePrefix}${command}`, copyRoot, [copyRoot], undefined, {
-            caches: false,
-            tempRoot: gateCacheRoot,
-            denyInstalls: true,
-            denyCredentialReads: true,
-            denyNetwork: !config.gateNetwork,
-            restrictReads: true,
-            readableRoots: [path.dirname(copyRoot)],
-          }),
+          `${gateCachePrefix}${command}`,
           copyRoot,
           { timeoutSec, signal, env },
         );
@@ -2912,17 +2178,10 @@ async function runGateInner(
           ...(r.aborted ? { detail: "aborted" } : {}),
         });
         if (!ok && !r.aborted) failures.push(`${label(repo.rel)}${check}${stacks.length > 1 ? ` [${stackLabel}]` : ""} (${command}) failed:\n${detail}`);
-        // "Ran" is execution evidence, not exit status: a zero-exec
-        // summary (or silent `true`) ran nothing whatever its exit code.
-        // A timed-out/aborted run did execute — it was killed, not absent.
-        // Runner-written report files in the copy outrank stdout grammar.
-        const fileExecuted = check === "tests" ? executedFromReportFiles(copyRoot) : undefined;
-        const executed = check === "tests" ? (fileExecuted ?? executedTestCount(r.output)) : undefined;
-        const ran =
-          check === "tests"
-            ? (executed !== undefined ? executed > 0 : testsRanEvidence(r.output)) || r.timedOut === true || r.aborted === true
-            : true;
-        return { ok, ran, timedOut: r.timedOut ?? false, aborted: r.aborted ?? false, executed };
+        // Exit status is the evidence (previous executed-count grammars
+        // were reproduced fakeable and are deleted): whether the reported
+        // tests actually executed is proven — or not — by fail-before.
+        return { ok, aborted: r.aborted ?? false };
       };
       // Every detected stack builds/tests/lints on its own account; a repo
       // with no detected stack at all keeps the single not-configured pass.
@@ -2931,26 +2190,10 @@ async function runGateInner(
         const built = await runInCopy("build", stack.label, stack.commands.build);
         if (built.ok) {
           if (stack.commands.test) {
-            const tested = await runInCopy("tests", stack.label, stack.commands.test);
-            if (tested.ran) anyTestsRan = true;
-            if (tested.executed !== undefined) {
-              executedKnown = true;
-              totalExecuted += tested.executed;
-            }
-            // Per-stack participation: the floors below are aggregate, so
-            // one green stack used to satisfy them while a second stack's
-            // suite never ran (undetected-by-name scripts, silent
-            // runners). Each detected stack with a test command must
-            // produce its own execution evidence.
-            if (!tested.ran && !tested.aborted) {
-              failures.push(
-                `${label(repo.rel)}${stacks.length > 1 ? `[${stack.label}] ` : ""}test command (${stack.commands.test}) produced no evidence that any test executed — this stack's suite may not have run at all`,
-              );
-            }
+            await runInCopy("tests", stack.label, stack.commands.test);
           }
           await runInCopy("lint", stack.label, stack.commands.lint);
         } else {
-          testsBlocked = true;
           const blockedDetail = built.aborted ? "aborted" : "the build failed";
           checks.push({ check: "tests", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: blockedDetail });
           checks.push({ check: "lint", repo: repo.rel, ...(stacks.length > 1 ? { stack: stack.label } : {}), status: "skipped", detail: blockedDetail });
@@ -2989,63 +2232,50 @@ async function runGateInner(
           );
         }
       }
-      const counted = [...new Set([...testBearingRels, ...reportedHere])]
+      // Obligation (simplified): every *reported* test file that exists in
+      // the judged copy owes fail-before proof — no case counting, no
+      // corpus deltas. Verdicts below: strong (fails on base by a new
+      // identity), weak (passes on base = preservation for a file that
+      // existed at base, or missing-surface), unproved (everything else);
+      // a file absent at base that passes on base is unproved, never
+      // weak — that is vacuous-by-construction. Coverage floor = reported
+      // files, not parsed cases.
+      const counted = [...new Set(reportedHere)]
         .filter((rel) => fs.existsSync(path.join(repo.root, rel)) && inListedSet(rel))
         .sort();
-      for (const rel of counted) totalTestCases += effectiveCaseCount(readTextFile(repo.root, rel) ?? "");
+      totalReportedTests += counted.length;
+      // Cheap textual guard replacing part of the deleted counters/
+      // ledger: a `.only` leftover shadows every other case in its file
+      // (none of them executed or proved). (Deleted test files are not
+      // guarded: a deletion is visible in the commit list for human
+      // review, and counting-based shrink detection was deleted with
+      // the ledger — a renamed-and-stripped file's remaining cases still
+      // owe strong proof.)
+      for (const rel of counted) {
+        const text = readTextFile(repo.root, rel);
+        if (text !== undefined && /\b(?:test|it|describe|specify)\.only\b|\bxit\(|\bxtest\(|\bxdescribe\(/.test(text)) {
+          failures.push(
+            `${label(repo.rel)}reported test ${shownRepoPath(repo.rel, rel)} uses .only/.skip-focus — every other case in the file is shadowed and never executes or proves; remove it`,
+          );
+        }
+      }
+      // Byte-identical move exception: a reported file whose exact text
+      // was deleted from another test path is a move, not new behaviour.
       const deletedBaseTexts = new Set<string>();
       if (baseSha) {
-        for (const rel of testBearingRels) {
-          if (!fs.existsSync(path.join(repo.root, rel))) {
-            const gone = await readAt(repo.root, baseSha, rel);
-            if (gone !== null) deletedBaseTexts.add(gone);
-          }
+        for (const rel of baseFiles) {
+          if (!isTestPath(rel) || fs.existsSync(path.join(repo.root, rel))) continue;
+          const gone = await readAt(repo.root, baseSha, rel);
+          if (gone !== null) deletedBaseTexts.add(gone);
         }
       }
       const toProve: string[] = [];
-      // Files obligated only by a corpus-shape change (no case growth):
-      // if they pass on the base they are preservation-shaped, not
-      // unprovable — see the conversion at the verdict below.
-      const corpusOnlyRels = new Set<string>();
       for (const rel of counted) {
         if (!baseFiles.has(rel)) {
           const text = readTextFile(repo.root, rel);
           if (text !== undefined && deletedBaseTexts.has(text)) continue; // a move, not new behaviour
-          // Only a file carrying cases owes proof: a new helper/support
-          // file under a test path is harness (overlaid for every proof),
-          // not a behaviour to prove.
-          if (text !== undefined && effectiveCaseCount(text) > 0) toProve.push(rel);
-          continue;
         }
-        if (!baseSha) {
-          toProve.push(rel);
-          continue;
-        }
-        const baseText = await readAt(repo.root, baseSha, rel);
-        const curText = readTextFile(repo.root, rel) ?? "";
-        // Case growth owes proof (the delta rule). So does weaken-in-place
-        // at equal counts via an *added* assertion expression:
-        // assert.equal→assert.ok, or a tampered expected constant — corpus
-        // literals are substituted, so `expected = 2 → 3` makes the
-        // substituted expression an addition the base corpus lacks.
-        // Pure corpus subtractions stay ledger-judged: assertions folded
-        // into a proving sibling file are consolidation, and obligating
-        // the source file made every consolidation unprovable (its
-        // remaining cases pass on the base by construction).
-        const grew = effectiveCaseCount(curText) > effectiveCaseCount(baseText ?? "");
-        if (grew || corpusAddsAssertion(curText, baseText ?? "")) {
-          toProve.push(rel);
-          // Preservation conversion (below) applies only to pure
-          // additions: no distinct base assertion expression lost. A
-          // substitution (`assert.equal` → `assert.ok`) loses one and
-          // gains one — that is weaken-in-place's shape, and its
-          // obligation stays hard.
-          if (!grew) {
-            const curCorpus = new Set(assertionCorpus(curText));
-            const lostAny = assertionCorpus(baseText ?? "").some((expr) => !curCorpus.has(expr));
-            if (!lostAny) corpusOnlyRels.add(rel);
-          }
-        }
+        toProve.push(rel);
       }
       // Fail-before proof, grouped by the stack that owns each file. Every
       // group proves on its own base copy: today's harness (config, setup,
@@ -3057,16 +2287,12 @@ async function runGateInner(
       // base run that never builds would die loading build output. Keys are
       // per file: base + build/test commands + this file's and every
       // harness file's contents today.
-      // Harness = name patterns ∪ base-existing changed files only
-      // tests import (classifyHarnessRels): an unclassified stub helper
-      // (`src/testClient.mjs`) otherwise escapes both overlay and proof
-      // key, and a stubbing turn between gates rides a cached proof.
-      const harnessSet = classifyHarnessRels({
-        changed,
-        baseFiles,
-        listed,
-        readText: (rel) => readTextFile(repo.root, rel),
-      });
+      // Harness = name-pattern support files only (importer classification
+      // deleted: its exact-string import linking missed Go/Rust/TS-alias/
+      // Python-relative imports wholesale). A stub helper outside the name
+      // patterns escapes overlay — accepted residual of the simplification;
+      // helpers under test/support-shaped paths are covered.
+      const harnessSet = new Set(changed.filter((rel) => isHarnessLike(rel)));
       const harnessRels = changed.filter((rel) => harnessSet.has(rel) && !toProve.includes(rel)).sort();
       // Missing-surface credit excludes harness files: today's harness is
       // overlaid on the base below, so a base run dying on a missing
@@ -3075,11 +2301,11 @@ async function runGateInner(
       const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
       // Proof-key inputs beyond this repo: workspace-sibling mirrors are
       // copied at their *current* contents (no recorded base), and
-      // gateEnv/gateNetwork change what the base suite sees — all belong
+      // gateEnv changes what the base suite sees — all belong
       // in the key, or a cached proof rides a sibling that has moved.
       // A sibling's digest is its HEAD plus the content of whatever
       // `git status` reports dirty (clean tracked content is HEAD's).
-      const proofExtraParts: string[] = [`env:${[...config.gateEnv].sort().join(",")}`, `net:${config.gateNetwork ? "1" : "0"}`];
+      const proofExtraParts: string[] = [`env:${[...config.gateEnv].sort().join(",")}`];
       for (const m of mirrorSpecs) {
         if (declaredRealRoots.has(realPathOrSelf(m.root))) continue;
         const head = (await headSha(m.root)) ?? "<none>";
@@ -3138,8 +2364,10 @@ async function runGateInner(
           // classified harness set (test-only importers overlay and key
           // beside name-pattern harness) and are never reused under it;
           // v8 keys also cover workspace-sibling contents and the
-          // gateEnv/gateNetwork flags the base runs execute under.
-          hash.update("fail-before-per-file-v8\n");
+          // gateEnv the base runs execute under; v9 keys are earned under
+          // the reported-files obligation with name-pattern harness only
+          // (importer classification deleted) and are never reused from v8.
+          hash.update("fail-before-per-file-v9\n");
           hash.update(proofExtra);
           hash.update(baseSha);
           hash.update(buildCommand ?? "");
@@ -3247,6 +2475,10 @@ async function runGateInner(
               // Deleted harness files are deleted here too.
               for (const rel of configRels) {
                 const target = path.join(baseRoot, rel);
+                // A symlinked parent in the extracted base must never
+                // let this host copy/delete escape the disposable
+                // copies; skipped harness just leaves proofs unrun.
+                if (parentEscapesBoundary(baseParent, target)) continue;
                 if (!fs.existsSync(path.join(repo.root, rel))) {
                   fs.rmSync(target, { force: true });
                   continue;
@@ -3255,9 +2487,12 @@ async function runGateInner(
                 // fixtures (U+FFFD replacements) into false proofs, and
                 // text harness copies identically by bytes anyway.
                 fs.mkdirSync(path.dirname(target), { recursive: true });
+                // Unlink first: a destination symlink in the extracted
+                // base must never be followed outside the copies.
+                fs.rmSync(target, { force: true });
                 fs.copyFileSync(path.join(repo.root, rel), target);
               }
-              linkInstalls(repo.root, baseRoot, baseRemap);
+              mirrorInstalls(repo.root, baseRoot, baseRemap);
               await initSnapshotRepo(baseRoot, signal);
               // Files this change adds (not present at the base, and not
               // themselves overlaid as proved tests): a base run that dies
@@ -3283,15 +2518,7 @@ async function runGateInner(
               const runBuild = async (): Promise<{ ok: boolean; output: string }> => {
                 if (!buildCommand) return { ok: true, output: "" };
                 const r = await runBudgeted(
-                  sandboxCommand(`${baseCachePrefix}${buildCommand}`, baseRoot, [baseRoot], undefined, {
-                    caches: false,
-                    tempRoot: baseCacheRoot,
-                    denyInstalls: true,
-                    denyCredentialReads: true,
-                    denyNetwork: !config.gateNetwork,
-                    restrictReads: true,
-                    readableRoots: [path.dirname(baseRoot)],
-                  }),
+                  `${baseCachePrefix}${buildCommand}`,
                   baseRoot,
                   { timeoutSec, signal, env: baseEnv },
                 );
@@ -3299,15 +2526,7 @@ async function runGateInner(
               };
               const runSuite = () =>
                 runBudgeted(
-                  sandboxCommand(`${baseCachePrefix}${testCommand}`, baseRoot, [baseRoot], undefined, {
-                    caches: false,
-                    tempRoot: baseCacheRoot,
-                    denyInstalls: true,
-                    denyCredentialReads: true,
-                    denyNetwork: !config.gateNetwork,
-                    restrictReads: true,
-                    readableRoots: [path.dirname(baseRoot)],
-                  }),
+                  `${baseCachePrefix}${testCommand}`,
                   baseRoot,
                   { timeoutSec, signal, env: baseEnv },
                 );
@@ -3350,11 +2569,24 @@ async function runGateInner(
                   let outcome: { proved: boolean; detail?: string; weak?: boolean };
                   let verdictReason: string | undefined;
                   try {
+                    if (parentEscapesBoundary(baseParent, target)) {
+                      // A parent symlink planted in the base copy (by an
+                      // earlier proof's suite or shipped in the base
+                      // tree) must never let the host overlay write
+                      // through it outside the disposable copies.
+                      outcome = {
+                        proved: false,
+                        detail: `${shown}: the overlay path escapes the disposable base copy through a symlink, so no proof was run`,
+                      };
+                    } else {
                     fs.mkdirSync(path.dirname(target), { recursive: true });
                     // Mixed source/test files (colocated Rust tests): overlay
                     // only today's test regions onto the base implementation.
                     const baseText0 = /\.rs$/i.test(rel) ? await readAt(repo.root, baseSha, rel) : null;
                     const overlayText = baseText0 !== null && hasRustInlineTests(content) ? transplantRustTests(baseText0, content) : content;
+                    // Unlink first: never write through a destination
+                    // symlink preserved from the extracted base.
+                    fs.rmSync(target, { force: true });
                     fs.writeFileSync(target, overlayText);
                     // Rebuild so build→test pipelines judge the overlaid test.
                     const rebuilt = await runBuild();
@@ -3420,20 +2652,26 @@ async function runGateInner(
                                           : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
                           };
                     }
-                    // Preservation-shaped corpus change: obligated only by
-                    // corpus shape, and the file passes on the base — that
-                    // is preservation observed, not a proof owed. Recorded
-                    // weak (named at commit), so legit test refactors stop
-                    // deadlocking against an impossible obligation.
-                    if (!outcome.proved && verdictReason === "passes-on-base" && corpusOnlyRels.has(rel)) {
+                    // Preservation: a file that existed at the base and
+                    // either passes there or fails only with the base's own
+                    // baseline failures proves preservation, not new
+                    // behaviour. Recorded weak (named at commit), so legit
+                    // test refactors stop deadlocking against an impossible
+                    // obligation. (Absent-at-base files never convert.)
+                    if (
+                      !outcome.proved &&
+                      baseFiles.has(rel) &&
+                      (verdictReason === "passes-on-base" || verdictReason === "unattributed")
+                    ) {
                       outcome = {
                         proved: true,
                         weak: true,
-                        detail: `${shown}: preservation-shaped change — this file passes on the base code, so it owes no fail-before proof (its assertion corpus changed shape); weak evidence, not a behaviour proof`,
+                        detail: `${shown}: preservation — this file existed at the base and passes there, so it proves preservation, not new behaviour; weak evidence, named at commit`,
                       };
                     }
+                    } // else: overlay and suite ran contained in the base copy
                   } finally {
-                    restorePathState(target, saved);
+                    restorePathState(baseParent, target, saved);
                   }
                   results.set(rel, outcome);
                   if (outcome.proved) proofKeys[keyOf(rel)] = `${await proofKeyFor(rel)}${outcome.weak ? ":weak" : ""}`;
@@ -3478,33 +2716,23 @@ async function runGateInner(
     failures.push("contract has no Done-when lines; there are no behaviours to prove");
   }
   const behaviours = behaviourCount ?? 0;
-  // Fail-closed on missing execution evidence: a contract with behaviours
-  // is not proved by a suite that never ran (undetected stack, a workspace
-  // command that matched no package, tests disabled by config).
-  if (behaviours > 0 && !anyTestsRan && !testsBlocked && !signal?.aborted) {
-    failures.push("unproven: no test command executed in any repository — Contract could not prove the behaviours without running tests (configure commands.test, or fix stack detection for this project)");
-  }
-  if (behaviours > 0 && countingComplete && !signal?.aborted && totalTestCases < behaviours) {
+  // Coverage floor (simplified): at least one reported test file must
+  // stand in the judged copies. (Per-behaviour counting was deleted with
+  // the case counters; whether reported files executed is fail-before's
+  // question — a suite that never runs them produces no failing
+  // identity ⇒ unproved — not a parsed-count question.)
+  if (behaviours > 0 && countingComplete && !signal?.aborted && totalReportedTests === 0) {
     failures.push(
-      `coverage: contract has ${behaviours} Done-when behaviour(s) but only ${totalTestCases} test case(s) in the new/changed tests`,
+      `coverage: contract has ${behaviours} Done-when behaviour(s) but no reported test files in the judged copies — report your test files via ct_done (one per behaviour)`,
     );
   }
 
   for (const f of failBefore) if (!f.proved && !signal?.aborted) failures.push(`fail-before: ${f.detail ?? f.test}`);
 
-  // Participation floors: the three evidence sets — coverage counts,
-  // fail-before obligation, executed tests — must intersect. An empty
-  // changed set proves nothing however green the legacy suite is, and
-  // a recognisable executed count below the behaviour count means the
-  // counted cases never ran.
+  // An empty changed set proves nothing however green the legacy suite is.
   if (behaviours > 0 && changedShown.length === 0 && !signal?.aborted) {
     failures.push(
       "no changes against the contract base: nothing was built, so no Done-when behaviour is proved (a PASS here would rest entirely on pre-existing tests encoding the old behaviour)",
-    );
-  }
-  if (behaviours > 0 && anyTestsRan && executedKnown && !signal?.aborted && totalExecuted < behaviours) {
-    failures.push(
-      `coverage: contract has ${behaviours} Done-when behaviour(s) but only ${totalExecuted} test(s) executed in the judged copies`,
     );
   }
   // The verdict binds the bytes it judged: re-hash the real tree now
@@ -3519,6 +2747,12 @@ async function runGateInner(
         );
         break;
       }
+    }
+  }
+
+  if (!signal?.aborted && criticalSnap) {
+    for (const drifted of await criticalDrift(criticalSnap)) {
+      failures.push(`judged code changed ${drifted} in the real tree during the gate — gate scripts must never write the real .git, hooks or Contract state; inspect it and rerun the gate`);
     }
   }
 

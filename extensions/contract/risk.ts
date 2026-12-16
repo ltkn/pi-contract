@@ -1,76 +1,41 @@
 /**
- * The one rule for which shell commands need a human (or are refused in a
- * scratch run): a remote write, a tool acting with the user's logins,
- * privilege elevation, a script piped into a shell, an install, a credential
- * file, hidden characters, printing the environment, or a literal write
- * target outside the writable roots. A write target spelled with a variable,
- * glob, `~`, or brace expansion is also named — its landing place cannot be
- * read from the text.
+ * Which shell commands need a human (or are refused in a scratch run): a
+ * short hard-class table, deliberately not a shell-safety proof.
  *
- * The command is lexed as shell, not matched as raw text: quotes are removed
- * and concatenated (`g''it` is `git`), `${IFS}` separates words, wrapper
- * verbs (`env`, `timeout`, `sudo`, `xargs`, …) peel to the real verb,
- * redirects include fd forms (`2>file`), heredoc bodies are data unless fed
- * to a shell, and `$(…)`/backtick/process substitutions are judged as
- * commands of their own. This is still a heuristic over shell text, never a
- * sandbox; where an OS sandbox wraps the command, only what a sandbox
- * cannot contain is named.
- *
- * Sandbox-first policy: where a sandbox wraps the command it is the write
- * boundary, and this module judges only the non-write risks above. The
- * write-target judging below is the frozen, degraded unsandboxed mode —
- * new shell spellings there are wontfix by policy (an unreadable write
- * target simply asks). Extend the lexer for risks a sandbox cannot
- * contain, never for unsandboxed write variants.
+ * Contract runs on the developer's trusted machine, attended shells with a
+ * scrubbed environment (execenv.ts). This judge names the irreversible /
+ * outside-this-machine classes a human would want to see — privilege
+ * elevation, remote writes, installs, mutating git, credential paths,
+ * literal writes into .git/.pi or outside the writable roots, code piped
+ * or spelled into an executor, hidden characters — and stays silent on
+ * everything else, script files included. That residual is accepted and
+ * documented: a builder shell is the user's own terminal-speed tool, the
+ * workspace is git-recoverable, and the human watches the builder tab.
+ * (The previous 2,000-line parity judge — full bash/BSD-env/wrapper
+ * emulation — was deleted: adjacent ordinary spellings bypassed every
+ * sub-mechanism, so it cost complexity to sell reassurance it did not
+ * provide. See CHANGELOG.)
  */
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { hasInstallSegment, hasProtectedSegment, landingPath, realPathOrSelf } from "./git.ts";
-import { inSiblingCheckout, tempRoots } from "./sandbox.ts";
+import { inSiblingCheckout, tempRoots } from "./execenv.ts";
 
 export interface Risk {
   reason: string;
-  /**
-   * Every distinct reason across the command's segments, in order
-   * (a compound command aggregates; a single-risk command carries just
-   * its own). Consumers that need per-class judgement — ct_try's
-   * self-sandboxing pass above all — read this, never the joined
-   * headline: judging only the first segment let later segments
-   * (a push, a sudo) ride through unnamed behind a benign first risk.
-   */
+  /** Every distinct reason across the command's segments, in order. */
   reasons?: string[];
-  /**
-   * The OS sandbox cannot contain this command's legitimate work (it must
-   * write a repository's `.git`, install system-wide, elevate, or runs a
-   * toolchain that sandboxes itself): an approved command runs unwrapped
-   * rather than denied by the sandbox. Everything else an approver allows
-   * stays wrapped — approval is consent to the judged risk, not a sandbox
-   * holiday.
-   */
-  sandboxIncompatible?: boolean;
-  /**
-   * Typed scope of the risk, for dialog kind-memory: "local" vs "global"
-   * vs "system" installs must never share an "always this kind" grant
-   * (they previously collided on one reason string). Absent = unscoped.
-   */
+  /** Typed scope for dialog kind-memory (install local/global/system, git destructive/normal). */
   scope?: string;
-  /** Every distinct scope across a compound command's segments (judgeList). */
+  /** Every distinct scope across a compound command's segments. */
   scopes?: string[];
-  /**
-   * The whole command line is one simple command: a single segment, no
-   * pipe, no heredoc, no command/process substitution, and no nested
-   * `bash -c` payload risks. Guards use this as the only shape eligible
-   * for kind-approval and for unwrapped (sandbox-incompatible) execution:
-   * a compound's unjudged tail (a script file) must never inherit either.
-   */
+  /** One simple command: single segment, no pipe/heredoc/substitution/payload. Kind-grant eligible shape. */
   simple?: boolean;
 }
 
-/** The dialog kind key's scope part: every segment's scope plus the wrap dimension, so a kind grant can never resurrect a differently-scoped tail. */
+/** The dialog kind key's scope part: every segment's scope, sorted. */
 export function riskKindScope(risk: Risk): string {
   const scopes = [...new Set(risk.scopes ?? (risk.scope ? [risk.scope] : []))].sort();
-  return `${scopes.join(",") || "plain"}|${risk.sandboxIncompatible ? "unwrapped" : "wrapped"}`;
+  return scopes.join(",") || "plain";
 }
 
 const HIDDEN_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
@@ -83,834 +48,10 @@ export interface RiskOptions {
   cwd: string;
   /** Roots a literal write target may land in. */
   writableRoots: readonly string[];
-  /** True when an OS sandbox already bounds writes: write targets are not re-read from text. */
-  sandboxed?: boolean;
 }
 
-/* ================================ lexer ================================ */
+/* ============================ credential naming ============================ */
 
-interface Segment {
-  words: string[];
-  redirects: { op: string; target?: string }[];
-  heredoc: boolean;
-  pipeToNext: boolean;
-  subs: Segment[][];
-  raw: string;
-}
-
-/**
- * Scan `input` into simple commands. Substitutions (`$(…)`, backticks,
- * `<(…)`) are parsed recursively and attached to the segment whose word
- * contained them; heredoc bodies are skipped as data (the segment records
- * that it had one). Quotes are removed with concatenation, backslash escapes
- * resolved, and unquoted `${IFS}`/`$IFS` treated as whitespace.
- */
-function parseSegments(input: string): Segment[] {
-  const segments: Segment[] = [];
-  const n = input.length;
-  let i = 0;
-  let word = "";
-  let wordStarted = false;
-  let words: string[] = [];
-  let redirects: Segment["redirects"] = [];
-  let heredoc = false;
-  let subs: Segment[][] = [];
-  let segStart = 0;
-  let pendingRedirect: string | undefined;
-  let afterRedirect = false;
-  const heredocs: { delim: string; stripTabs: boolean }[] = [];
-  let heredocDelimFor: { stripTabs: boolean } | undefined;
-
-  const flushWord = (): void => {
-    if (!wordStarted) return;
-    const value = word;
-    word = "";
-    wordStarted = false;
-    afterRedirect = false;
-    if (pendingRedirect !== undefined) {
-      redirects.push({ op: pendingRedirect, target: value });
-      if (pendingRedirect === "<<" || pendingRedirect === "<<-") {
-        heredoc = true;
-        if (heredocDelimFor) heredocs.push({ delim: value, stripTabs: heredocDelimFor.stripTabs });
-        heredocDelimFor = undefined;
-      }
-      pendingRedirect = undefined;
-    } else {
-      words.push(value);
-    }
-  };
-  const finishSegment = (pipeToNext: boolean): void => {
-    flushWord();
-    if (words.length > 0 || redirects.length > 0) {
-      segments.push({ words, redirects, heredoc, pipeToNext, subs, raw: input.slice(segStart, i) });
-    }
-    words = [];
-    redirects = [];
-    heredoc = false;
-    subs = [];
-    pendingRedirect = undefined;
-    afterRedirect = false;
-  };
-  /** Capture a parenthesised span starting just after the opening `(` at `from`; returns inner text and the index past `)`. */
-  const captureParens = (from: number): { inner: string; end: number } => {
-    let depth = 1;
-    let j = from;
-    let quote: string | undefined;
-    while (j < n) {
-      const c = input[j];
-      if (quote) {
-        if (c === "\\") {
-          j += 2;
-          continue;
-        }
-        if (c === quote) quote = undefined;
-        j++;
-        continue;
-      }
-      if (c === "'" || c === '"') {
-        quote = c;
-        j++;
-        continue;
-      }
-      if (c === "\\") {
-        j += 2;
-        continue;
-      }
-      if (c === "(") depth++;
-      else if (c === ")") {
-        depth--;
-        if (depth === 0) break;
-      }
-      j++;
-    }
-    return { inner: input.slice(from, j), end: Math.min(j + 1, n) };
-  };
-  const captureSubstitution = (openLen: number): void => {
-    const { inner, end } = captureParens(i + openLen);
-    subs.push(parseSegments(inner));
-    word += input.slice(i, end);
-    wordStarted = true;
-    i = end;
-  };
-  const skipHeredocBodies = (): void => {
-    for (const hd of heredocs.splice(0)) {
-      while (i < n) {
-        const nl = input.indexOf("\n", i);
-        const lineEnd = nl < 0 ? n : nl;
-        let line = input.slice(i, lineEnd);
-        if (hd.stripTabs) line = line.replace(/^\t+/, "");
-        i = nl < 0 ? n : nl + 1;
-        if (line.replace(/\r$/, "") === hd.delim) break;
-      }
-    }
-  };
-
-  while (i < n) {
-    const ch = input[i];
-    // Unquoted ${IFS}/$IFS is whitespace to the shell.
-    if (ch === "$" && (input.startsWith("${IFS}", i) || (input.startsWith("$IFS", i) && !/[A-Za-z0-9_]/.test(input[i + 4] ?? "")))) {
-      flushWord();
-      i += input.startsWith("${IFS}", i) ? 6 : 4;
-      continue;
-    }
-    if (ch === "$" && input[i + 1] === "(") {
-      captureSubstitution(2);
-      continue;
-    }
-    if (ch === "$" && input[i + 1] === "'") {
-      wordStarted = true;
-      i += 2;
-      while (i < n && input[i] !== "'") {
-        if (input[i] === "\\" && i + 1 < n) {
-          const esc = input[i + 1];
-          word += esc === "n" ? "\n" : esc === "t" ? "\t" : esc;
-          i += 2;
-        } else {
-          word += input[i];
-          i++;
-        }
-      }
-      i++;
-      continue;
-    }
-    if (ch === "`") {
-      const close = input.indexOf("`", i + 1);
-      const end = close < 0 ? n : close + 1;
-      subs.push(parseSegments(input.slice(i + 1, close < 0 ? n : close)));
-      word += input.slice(i, end);
-      wordStarted = true;
-      i = end;
-      continue;
-    }
-    if (ch === "'") {
-      wordStarted = true;
-      i++;
-      while (i < n && input[i] !== "'") {
-        word += input[i];
-        i++;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      wordStarted = true;
-      i++;
-      while (i < n && input[i] !== '"') {
-        const c = input[i];
-        if (c === "\\" && i + 1 < n && ['"', "\\", "$", "`", "\n"].includes(input[i + 1])) {
-          if (input[i + 1] !== "\n") word += input[i + 1];
-          i += 2;
-          continue;
-        }
-        if (c === "$" && input[i + 1] === "(") {
-          const { inner, end } = captureParens(i + 2);
-          subs.push(parseSegments(inner));
-          word += input.slice(i, end);
-          i = end;
-          continue;
-        }
-        if (c === "`") {
-          const close = input.indexOf("`", i + 1);
-          const end = close < 0 ? n : close + 1;
-          subs.push(parseSegments(input.slice(i + 1, close < 0 ? n : close)));
-          word += input.slice(i, end);
-          i = end;
-          continue;
-        }
-        word += c;
-        i++;
-      }
-      i++;
-      continue;
-    }
-    if (ch === "\\") {
-      if (i + 1 < n) {
-        if (input[i + 1] !== "\n") {
-          word += input[i + 1];
-          wordStarted = true;
-        }
-        i += 2;
-      } else {
-        i++;
-      }
-      continue;
-    }
-    if (ch === "#" && !wordStarted) {
-      while (i < n && input[i] !== "\n") i++;
-      continue;
-    }
-    if (ch === " " || ch === "\t" || ch === "\r") {
-      flushWord();
-      i++;
-      continue;
-    }
-    if (ch === "\n") {
-      finishSegment(false);
-      i++;
-      skipHeredocBodies();
-      segStart = i;
-      continue;
-    }
-    if (ch === ";") {
-      finishSegment(false);
-      i++;
-      segStart = i;
-      continue;
-    }
-    if (ch === "(" || ch === ")") {
-      finishSegment(false);
-      i++;
-      segStart = i;
-      continue;
-    }
-    if (ch === "&") {
-      if (afterRedirect && /[\d-]/.test(input[i + 1] ?? "")) {
-        word += "&";
-        wordStarted = true;
-        i++;
-        continue;
-      }
-      if (input[i + 1] === "&") {
-        finishSegment(false);
-        i += 2;
-        segStart = i;
-        continue;
-      }
-      if (input[i + 1] === ">") {
-        if (/^\d+$/.test(word)) {
-          word = "";
-          wordStarted = false;
-        } else {
-          flushWord();
-        }
-        pendingRedirect = input[i + 2] === ">" ? "&>>" : "&>";
-        afterRedirect = true;
-        i += pendingRedirect.length;
-        continue;
-      }
-      finishSegment(false);
-      i++;
-      segStart = i;
-      continue;
-    }
-    if (ch === "|") {
-      const dbl = input[i + 1] === "|";
-      finishSegment(!dbl);
-      i += dbl ? 2 : 1;
-      segStart = i;
-      continue;
-    }
-    if (ch === ">") {
-      if (/^\d+$/.test(word)) {
-        word = "";
-        wordStarted = false;
-      } else {
-        flushWord();
-      }
-      pendingRedirect = input[i + 1] === ">" ? ">>" : ">";
-      afterRedirect = true;
-      i += pendingRedirect.length;
-      continue;
-    }
-    if (ch === "<") {
-      if (input[i + 1] === "(") {
-        captureSubstitution(2);
-        continue;
-      }
-      if (/^\d+$/.test(word)) {
-        word = "";
-        wordStarted = false;
-      } else {
-        flushWord();
-      }
-      if (input[i + 1] === "<" && input[i + 2] === "<") {
-        pendingRedirect = "<<<";
-        i += 3;
-      } else if (input[i + 1] === "<") {
-        pendingRedirect = input[i + 2] === "-" ? "<<-" : "<<";
-        heredocDelimFor = { stripTabs: pendingRedirect === "<<-" };
-        i += pendingRedirect.length;
-      } else {
-        pendingRedirect = "<";
-        i++;
-      }
-      afterRedirect = true;
-      continue;
-    }
-    word += ch;
-    wordStarted = true;
-    i++;
-  }
-  finishSegment(false);
-  return segments;
-}
-
-/* ============================ verb peeling ============================ */
-
-const basenameOf = (word: string): string => word.split("/").pop() ?? word;
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-/**
- * Split an `env -S` string into shell words: quotes group, backslash
- * escapes outside single quotes. BSD env -S splits this way (verified:
- * `-S'bash -c "git push"'` runs bash with the quoted payload intact);
- * whitespace splitting truncates quoted payloads into harmless words
- * and lets the command behind them sail through unjudged.
- */
-/**
- * BSD env -S grammar (verified against /usr/bin/env): quotes group;
- * `\n \t \r \f \v` become control characters and `\\ \' \" \$ \` \<space>`
- * become the literal char — outside single quotes, double quotes
- * included; any other escape sequence, a trailing backslash, or an
- * unterminated quote is an invalid invocation (null: env errors before
- * anything runs). `#` at a word boundary comments out the rest.
- */
-function splitShellWords(text: string): string[] | null {
-  // Complete BSD table (verified exhaustively, 190 cells): escapes are
-  // processed outside single quotes, double quotes included; `\_` is a
-  // word separator unquoted and a literal space in double quotes; `\c`
-  // truncates the string unquoted and is invalid inside double quotes;
-  // `\#` is a literal #; `` \` `` is invalid. Only `${VAR}` expands —
-  // bare `$` forms are errors — and `\$` becomes an inert placeholder
-  // so downstream varRefs never sees the literal dollar as a reference.
-  const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", f: "\f", v: "\v", "\\": "\\", "'": "'", '"': '"', " ": " ", "#": "#" };
-  const DOLLAR = "\uE000";
-  const words: string[] = [];
-  let cur = "";
-  let quote: string | undefined;
-  let has = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote === "'") {
-      if (ch === "\\" && (text[i + 1] === "'" || text[i + 1] === "\\")) {
-        // Pair-consumed escapes inside single quotes: \' is a literal
-        // quote (string continues), \\ collapses to one backslash and
-        // the following char is read fresh (`'A\\'B'` unterminates in
-        // real env — pair consumption is what makes that an error).
-        cur += text[i + 1];
-        has = true;
-        i++;
-      } else if (ch === "'") quote = undefined;
-      else if (ch === "$" && text[i + 1] !== "{") {
-        // Bare $VAR in single quotes is literal text in real env -S
-        // (only ${VAR} expands, everywhere) — inert placeholder so
-        // downstream varRefs does not read it as a live reference.
-        cur += DOLLAR;
-        has = true;
-      } else if (ch === "$" && !text.slice(i).includes("}")) return null;
-      else cur += ch;
-      continue;
-    }
-    if (ch === "\\") {
-      const next = text[i + 1];
-      if (next === undefined) return null;
-      if (next === "$") {
-        cur += DOLLAR;
-        has = true;
-        i++;
-        continue;
-      }
-      if (next === "c") {
-        if (quote === '"') return null;
-        break;
-      }
-      if (next === "_") {
-        if (quote === '"') {
-          cur += " ";
-          has = true;
-        } else if (has) {
-          words.push(cur);
-          cur = "";
-          has = false;
-        }
-        i++;
-        continue;
-      }
-      if (/\s/.test(next)) {
-        // Backslash + an ACTUAL whitespace character passes through as
-        // that character (line continuation semantics in real env -S).
-        cur += next;
-        has = true;
-        i++;
-        continue;
-      }
-      const rep = ESCAPES[next];
-      if (rep === undefined) return null;
-      cur += rep;
-      has = true;
-      i++;
-      continue;
-    }
-    if (ch === "$") {
-      // Only the exact `${VARNAME}` form expands in BSD env -S; every
-      // operator form (${VAR:-x}…) and bare form is a hard error.
-      const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(text.slice(i));
-      if (!m) return null;
-      cur += m[0];
-      has = true;
-      i += m[0].length - 1;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = undefined;
-      else cur += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      has = true;
-      continue;
-    }
-    if (ch === "#" && !has) break;
-    if (/\s/.test(ch)) {
-      if (has) {
-        words.push(cur);
-        cur = "";
-        has = false;
-      }
-      continue;
-    }
-    cur += ch;
-    has = true;
-  }
-  if (quote) return null;
-  if (has) words.push(cur);
-  return words;
-}
-
-/** Advance past a wrapper option at index `i`, plus its separate value word when it is not attached with `=`. */
-function skipValue(_words: string[], i: number, attached: boolean): number {
-  return attached ? i + 1 : i + 2;
-}
-
-interface Peeled {
-  verb: string;
-  verbWord: string;
-  args: string[];
-  elevation: boolean;
-  chdir: boolean;
-  unreadableVerb: boolean;
-  /**
-   * `env` assignments/unsets the peel consumed, in source order. They
-   * apply as a segment-local overlay (the shell expands their values in
-   * the caller, before any of them is set): recording them into the
-   * persistent state laundered derived credentials across segments in
-   * both directions (`env K=hello true` hid an exported credential from
-   * a later `printenv K`; applied-before-unsets flipped `-u` + assign).
-   */
-  envOps?: Array<{ set: string } | { unset: string } | { clear: true }>;
-  /** The invocation cannot run at all (`env -0 <cmd>` errors before anything executes) — nothing behind it is judged because nothing runs. */
-  invalid?: boolean;
-}
-
-const VALUE_OPTS = new Set(["-u", "-g", "-h", "-p", "-C", "-T", "-n", "-c", "-k", "-s", "-E", "-w", "-I", "-j", "-a", "-d", "-L", "-m", "-t", "-P", "--user", "--group", "--host", "--prompt", "--signal", "--kill-after"]);
-
-/**
- * Reduce a segment's words to the command that will actually run: leading
- * assignments aside, wrappers peel (`env`, `timeout`, `nice`, `stdbuf`,
- * `flock`, `ionice`, `taskset`, `setsid`, `nohup`, `xargs`, `command`,
- * `exec`, `builtin`, `time`) and `sudo`/`doas` record elevation while
- * peeling past it, so the run checks see the command under the wrapper too.
- */
-function peelVerb(rawWords: string[]): Peeled {
-  let words = rawWords;
-  let i = 0;
-  let elevation = false;
-  let chdir = false;
-  let envOps: Array<{ set: string } | { unset: string } | { clear: true }> = [];
-  let envInvalid = false;
-  // Hoisted across splice re-peels: `-0S…` loses the cluster word to the
-  // splice, and with it any case-local sawZero — the re-peel must still
-  // know -0 was seen (real env errors on the combination).
-  let envSawZero = false;
-  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
-  for (let guard = 0; guard < 24; guard++) {
-    const w = words[i];
-    if (w === undefined) break;
-    const base = basenameOf(w);
-    const rest = words.slice(i + 1);
-    switch (base) {
-      case "sudo":
-      case "doas": {
-        elevation = true;
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
-          const opt = words[j];
-          j = skipValue(words, j, opt.includes("=") || (opt.length > 2 && !VALUE_OPTS.has(opt)));
-        }
-        if (words[j] === "--") j++;
-        i = j;
-        continue;
-      }
-      case "env": {
-        let j = i + 1;
-        let spliced = false;
-        let sawAssignment = false;
-        let optionsEnded = false;
-        while (j < words.length) {
-          const a = words[j];
-          if (ASSIGNMENT.test(a)) {
-            envOps.push({ set: a });
-            sawAssignment = true;
-            j++;
-          } else if ((sawAssignment || optionsEnded) && a.startsWith("-")) {
-            // Options precede assignments in env's grammar, and `--`
-            // ends them: a dash word after either IS the command (env
-            // then fails to exec it — `env K=hello -i …`, `env -- - …`
-            // and `env -- -i …` all run nothing on BSD env).
-            break;
-          } else if (a === "-") {
-            // Lone `-` before any assignment/`--` is skipped by BSD env
-            // (option parsing continues past it).
-            j++;
-          } else if (a === "--") {
-            optionsEnded = true;
-            j++;
-          } else if (process.platform === "darwin" && a.startsWith("--")) {
-            // BSD env has no long options (verified: --ignore-environment,
-            // --chdir=, --unset=, --split-string all reject): the invocation
-            // errors and nothing behind it runs. GNU spellings judge
-            // normally on Linux. Must precede the long-option branches below.
-            envInvalid = true;
-            break;
-          } else if (a === "-i" || a === "--ignore-environment") {
-            if (a === "-i") envOps.push({ clear: true });
-            j++;
-          } else if (a === "-0") {
-            envSawZero = true;
-            j++;
-          } else if (a.startsWith("-u") && a.length > 2 && !a.startsWith("--")) {
-            // Attached `-uNAME`: exact-match only left the verb at `-uK`
-            // and everything after it unrecorded.
-            envOps.push({ unset: a.slice(2) });
-            j++;
-          } else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
-            const unsetName = a.startsWith("--unset=") ? a.slice("--unset=".length) : words[j + 1];
-            if (unsetName) envOps.push({ unset: unsetName });
-            j = skipValue(words, j, a.includes("="));
-          } else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
-            chdir = true;
-            j = skipValue(words, j, a.includes("="));
-          } else if (a.startsWith("-C") && a.length > 2) {
-            chdir = true;
-            j++;
-          } else if (a.startsWith("-P") && a.length > 2) {
-            j++;
-          } else if (a === "-S" || a === "--split-string") {
-            const parts = splitShellWords(words[j + 1] ?? "");
-            if (parts === null) {
-              envInvalid = true;
-              break;
-            }
-            words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
-            spliced = true;
-            break;
-          } else if ((a.length > 1 && a[0] === "-" && a[1] !== "-" && /[a-zA-Z]/.test(a[1])) || /^-[0-9][a-zA-Z0-9]*$/.test(a)) {
-            // Short-option cluster (`-iu`, `-v`, `-P`): walk the chars;
-            // u/C/P consume the rest of the cluster or the next word,
-            // S splices like the standalone form. Stopping at the
-            // cluster made the option string the judged verb and hid
-            // everything behind it (sudo, a push, a derived printenv).
-            let consumedNext = false;
-            for (let k = 1; k < a.length; k++) {
-              const ch = a[k];
-              if (ch === "0") {
-                envSawZero = true;
-              } else if (ch === "i" || ch === "v") {
-                if (ch === "i") envOps.push({ clear: true });
-              } else if (ch === "u") {
-                const rest = a.slice(k + 1);
-                if (rest) envOps.push({ unset: rest });
-                else {
-                  const n = words[j + 1];
-                  if (n) envOps.push({ unset: n });
-                  consumedNext = true;
-                }
-                break;
-              } else if (ch === "C") {
-                chdir = true;
-                if (k === a.length - 1) consumedNext = true;
-                break;
-              } else if (ch === "P") {
-                if (k === a.length - 1) consumedNext = true;
-                break;
-              } else if (ch === "S") {
-                // `-S<rest>`: the rest of this word is the split string
-                // (`-Sgit` runs git); only a trailing bare S takes the
-                // next word as its string.
-                const rest = a.slice(k + 1);
-                const parts = splitShellWords(rest ? rest : (words[j + 1] ?? ""));
-                if (parts === null) {
-                  envInvalid = true;
-                  break;
-                }
-                words = [...words.slice(0, j), ...parts, ...(rest ? words.slice(j + 1) : words.slice(j + 2))];
-                spliced = true;
-                break;
-              } else {
-                // Unknown option char: real env rejects the whole
-                // invocation before anything runs (`env -ix sudo …`
-                // executes nothing) — consuming past it and judging the
-                // tail manufactured false asks. Same suppression as -0.
-                envInvalid = true;
-                break;
-              }
-            }
-            if (spliced) break;
-            if (envInvalid) break;
-            j += consumedNext ? 2 : 1;
-          } else {
-            break;
-          }
-        }
-        if (spliced) continue;
-        // BSD/GNU env refuse `-0` with a command: nothing runs, so
-        // nothing behind it is judged (and no false ask for the error).
-        if (envSawZero) envInvalid = j < words.length;
-        if (j >= words.length) return { verb: "env", verbWord: w, args: [], elevation, chdir, unreadableVerb: false, envOps };
-        i = j;
-        continue;
-      }
-      case "command": {
-        if (rest.some((a) => a === "-v" || a === "-V")) return { verb: "command", verbWord: w, args: rest, elevation, chdir, unreadableVerb: false };
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") j++;
-        if (words[j] === "--") j++;
-        i = j;
-        continue;
-      }
-      case "exec": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
-          j = words[j] === "-a" ? j + 2 : j + 1;
-        }
-        if (words[j] === "--") j++;
-        i = j;
-        continue;
-      }
-      case "timeout": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
-          j = skipValue(words, j, words[j].includes("=") || (words[j].length > 2 && !VALUE_OPTS.has(words[j])));
-        }
-        if (words[j] === "--") j++;
-        j++; // the duration
-        i = j;
-        continue;
-      }
-      case "nice": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-")) {
-          j = skipValue(words, j, words[j].includes("=") || words[j].length > 2);
-        }
-        i = j;
-        continue;
-      }
-      case "stdbuf": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-")) {
-          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
-        }
-        i = j;
-        continue;
-      }
-      case "ionice": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-")) {
-          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
-        }
-        i = j;
-        continue;
-      }
-      case "taskset": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-")) {
-          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
-        }
-        j++; // the cpu mask
-        i = j;
-        continue;
-      }
-      case "flock": {
-        if (rest.includes("-c")) return { verb: "flock", verbWord: w, args: rest, elevation, chdir, unreadableVerb: false };
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-")) {
-          j = skipValue(words, j, words[j].length > 2 || words[j].includes("="));
-        }
-        j++; // the lock file
-        i = j;
-        continue;
-      }
-      case "xargs": {
-        let j = i + 1;
-        while (j < words.length && words[j].startsWith("-")) {
-          const a = words[j];
-          j = VALUE_OPTS.has(a) || a === "-I" || a === "-n" || a === "-P" || a === "-s" || a === "-L" || a === "-E" || a === "-d" || a === "-a" ? j + 2 : j + 1;
-        }
-        i = j;
-        continue;
-      }
-      case "setsid":
-      case "nohup":
-      case "time": {
-        let j = i + 1;
-        if (base === "setsid") {
-          while (j < words.length && words[j].startsWith("-")) j++;
-          if (words[j] === "--") j++;
-        }
-        i = j;
-        continue;
-      }
-      case "builtin": {
-        i += 1;
-        continue;
-      }
-      default:
-        break;
-    }
-    break;
-  }
-  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
-  const verbWord = words[i] ?? "";
-  let verb = basenameOf(verbWord);
-  let verbArgs = words.slice(i + 1);
-  // `python -m pip install …` is pip: peel the module form like a wrapper.
-  if ((verb === "python" || verb === "python3" || verb === "python2" || verb === "py") && verbArgs[0] === "-m" && verbArgs[1]) {
-    verb = basenameOf(verbArgs[1]);
-    verbArgs = verbArgs.slice(2);
-  }
-  return {
-    verb,
-    verbWord,
-    args: verbArgs,
-    elevation,
-    chdir,
-    unreadableVerb: i < words.length && /[$`]/.test(verbWord),
-    envOps,
-    invalid: envInvalid,
-  };
-}
-
-/**
- * Option spellings that take the next word as their value, per tool family.
- * Canonical invocations put these before the subcommand (`kubectl -n prod
- * apply`, `npm --prefix ../sib install`, `terraform -chdir infra apply`) —
- * taking the first non-dash word as the verb mistook the value (`prod`)
- * for it and let the mutating forms sail past judging.
- */
-const VALUE_OPTION_WORDS = new Set([
-  "-n", "-C", "-c", "-H", "-F", "-w", "-u", "-g", "-p", "-k", "-s", "-a", "-d", "-L", "-m", "-t", "-P", "-I", "-j", "-E", "-T", "-e",
-  "--namespace", "--context", "--profile", "--region", "--prefix", "--filter", "--cwd", "--chdir", "--kubeconfig", "--host",
-  "--config", "--server", "--endpoint-url", "--token", "--user", "--cluster", "--registry", "--cache", "--dir", "--workspace",
-  "--output", "--git-dir", "--work-tree", "--super-prefix", "--unset", "--chdir", "-chdir",
-]);
-
-/** Index of the first non-option word in `args`, skipping options and their separate values (`--opt=value` counts as one). */
-export function subcommandIndex(args: readonly string[], valueOpts: ReadonlySet<string> = VALUE_OPTION_WORDS): number {
-  let i = 0;
-  while (i < args.length) {
-    const a = args[i];
-    if (a === "--") return i + 1;
-    if (!a.startsWith("-") || a === "-") break;
-    i += valueOpts.has(a) && !a.includes("=") ? 2 : 1;
-  }
-  return i;
-}
-
-/** The subcommand words of an invocation: everything from the first non-option word on. */
-export function subcommandWords(args: readonly string[], valueOpts?: ReadonlySet<string>): string[] {
-  return args.slice(subcommandIndex(args, valueOpts));
-}
-
-/** The subcommand of a `git` invocation, skipping global options (`-C path`, `-c k=v`, …). */
-function gitSubcommand(args: string[]): { sub: string; rest: string[] } {
-  const i = subcommandIndex(args, new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"]));
-  return { sub: args[i] ?? "", rest: args.slice(i + 1) };
-}
-
-/* ============================ judge helpers ============================ */
-
-const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|AUTH)/i;
-const CREDENTIAL_EXACT = new Set(["DATABASE_URL", "DATABASE_URI", "DB_URL", "DSN"]);
-
-function isCredentialVar(name: string): boolean {
-  return CREDENTIAL_NAME.test(name) || CREDENTIAL_EXACT.has(name.toUpperCase());
-}
-
-function varRefs(text: string): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(/\$\{!?([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)/g)) {
-    out.push(m[1] ?? m[2]);
-  }
-  return out;
-}
-
-/**
- * Whether a word (or one path segment of it) names a credential file.
- * Segment-wise and case-insensitive, so `~/.SSH/ID_RSA` matches while
- * `process.env.NODE_ENV` and `.env.example` do not.
- */
-/** Representative credential filenames a glob segment is tested against (see the glob branch in isCredentialWord). */
 const CREDENTIAL_GLOB_REPRESENTATIVES = [
   ".env",
   ".env.local",
@@ -930,19 +71,15 @@ const CREDENTIAL_GLOB_REPRESENTATIVES = [
   "id_dsa",
 ];
 
-/** A shell glob segment (`*.env`, `.*.npmrc`) as an anchored regex: `*`/`?` only, brackets literal. File-name position only — a bare `**` segment must not match. */
 function globSegmentMatchesCredential(segment: string): boolean {
   const re = new RegExp(`^${segment.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
   return CREDENTIAL_GLOB_REPRESENTATIVES.some((name) => re.test(name));
 }
 
+/** Whether a word (or one path segment of it) names a credential file. */
 export function isCredentialWord(word: string): boolean {
   const lower = word.toLowerCase();
   const segments = lower.split(/[/\s'";:]+/).filter(Boolean);
-  // Glob spellings (`cat ./*.env`, grep glob `*.env*`): segment-wise exact
-  // matching missed them, and the shell/grep tool expands the glob to the
-  // credential file anyway. Judge the final segment as a pattern against
-  // representative credential names.
   const last = segments[segments.length - 1] ?? "";
   if ((last.includes("*") || last.includes("?")) && globSegmentMatchesCredential(last)) return true;
   for (const s of segments) {
@@ -961,10 +98,8 @@ export function isCredentialWord(word: string): boolean {
 }
 
 /**
- * The read-guard credential rule, judged where bytes land: the raw
- * spelling OR its symlink-resolved landing path naming a credential file
- * blocks (a tracked `notes.txt -> ~/.aws/credentials` read by its innocent
- * name returned secret values under spelling-only checks at every site).
+ * The read-guard credential rule, judged where bytes land: the raw spelling
+ * OR its symlink-resolved landing path naming a credential file blocks.
  */
 export function namesCredentialFile(cwd: string, target: string): boolean {
   if (!target) return false;
@@ -982,733 +117,906 @@ export function globNamesCredential(glob: unknown): boolean {
   return parts.some((g) => typeof g === "string" && isCredentialWord(g));
 }
 
-const PRINT_VERBS = new Set(["echo", "printf", "cat", "head", "tail", "less", "more", "tee"]);
-const ENV_PRINT_WORD = /\b(print|echo|console|puts|pprint|log|write|stdout)\b/;
-/** Sending a value is printing it to the wire for leak purposes: a credential concatenated into a fetch/urlopen URL leaves the machine exactly as a console.log leaves it in the transcript. */
-const ENV_SEND_WORD = /\b(fetch\s*\(|urlopen\s*\(|urlretrieve\s*\(|requests?\s*\.\s*\w+\s*\(|axios\b|XMLHttpRequest|https?\s*\.\s*(?:get|request)\s*\(|urllib|websocket)/i;
+/* ================================ lexer ================================ */
+
+interface Segment {
+  words: string[];
+  redirects: { op: string; target?: string }[];
+  heredoc: boolean;
+  /** This segment pipes into the next (`|`, `|&`). */
+  pipeToNext: boolean;
+  /** Inner texts of `$(…)`, backticks, `<(…)`, `>(…)` found in this segment. */
+  subs: string[];
+}
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /**
- * Every env-access spelling in an interpreter payload, one extraction:
- * `os.environ['K']`, `os.environ.get('K')`, `environ['K']`,
- * `process.env['K']`/`process.env.K`, `env.K`/`env['K']`, Ruby
- * `ENV['K']`/`ENV.fetch('K')`, `getenv('K')`, PHP `$_ENV['K']`.
- * Idiomatic spellings (.get, brackets) were invisible to a dot-only
- * extractor, so the commonest ways to read a credential rode through
- * unjudged. Groups are the capture alternatives; exactly one matches.
+ * Scan `input` into simple commands. Quotes are removed/concatenated,
+ * `${IFS}` separates words, substitutions are captured (balanced) for
+ * recursive judging, heredoc bodies are skipped as data unless the segment
+ * itself is an executor (judged at the segment level). Delimiters are
+ * `;`, newline, `&`, `&&`, `||`, `|`.
  */
-const ENV_ACCESS_RE =
-  /(?:\benviron\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*get\s*\(\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*))|\bprocess\s*\.\s*env\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*)|\.\s*get\s*\(\s*['"]([A-Za-z_]\w*)['"])|(?:^|[^\w.])env\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*))|\bENV\s*(?:\[\s*['"]([A-Za-z_]\w*)['"]|\.\s*fetch\s*\(\s*['"]([A-Za-z_]\w*)['"]|\.\s*([A-Za-z_]\w*))|\bgetenv\s*\(\s*['"]([A-Za-z_]\w*)['"]|\$_ENV\s*\[\s*['"]([A-Za-z_]\w*)['"]|\$_SERVER\s*\[\s*['"]([A-Za-z_]\w*)['"])/g;
-
-function payloadEnvNames(payload: string): string[] {
-  const out: string[] = [];
-  for (const m of payload.matchAll(ENV_ACCESS_RE)) {
-    const name = m.slice(1).find((g) => g !== undefined);
-    if (name) out.push(name);
+function parseSegments(input: string): Segment[] {
+  const segments: Segment[] = [];
+  let words: string[] = [];
+  let redirects: Segment["redirects"] = [];
+  let subs: string[] = [];
+  let heredoc = false;
+  let word = "";
+  let wordStarted = false;
+  let pendingRedirect: string | undefined;
+  let heredocDelim: string | undefined;
+  let heredocStripTabs = false;
+  const flushWord = (): void => {
+    if (!wordStarted) return;
+    if (pendingRedirect !== undefined) {
+      redirects.push({ op: pendingRedirect, target: word });
+      pendingRedirect = undefined;
+    } else {
+      words.push(word);
+    }
+    word = "";
+    wordStarted = false;
+  };
+  const flushSegment = (pipeToNext: boolean): void => {
+    flushWord();
+    if (pendingRedirect !== undefined) {
+      redirects.push({ op: pendingRedirect });
+      pendingRedirect = undefined;
+    }
+    if (words.length > 0 || redirects.length > 0 || subs.length > 0 || heredoc) {
+      segments.push({ words, redirects, heredoc, pipeToNext, subs });
+    }
+    words = [];
+    redirects = [];
+    subs = [];
+    heredoc = false;
+  };
+  let i = 0;
+  const n = input.length;
+  const captureBalanced = (start: number, open: string, close: string): { text: string; next: number } => {
+    let depth = 0;
+    let j = start;
+    let quote = "";
+    while (j < n) {
+      const c = input[j];
+      if (quote) {
+        if (c === quote && input[j - 1] !== "\\") quote = "";
+      } else if (c === "'" || c === '"') quote = c;
+      else if (c === open) depth++;
+      else if (c === close) {
+        depth--;
+        if (depth === 0) return { text: input.slice(start + 1, j), next: j + 1 };
+      }
+      j++;
+    }
+    return { text: input.slice(start + 1), next: n };
+  };
+  while (i < n) {
+    const c = input[i];
+    // Heredoc body: consume lines until the delimiter line.
+    if (heredocDelim !== undefined && !wordStarted) {
+      let j = input.indexOf("\n", i);
+      if (j < 0) j = n;
+      const line = input.slice(i, j).replace(heredocStripTabs ? /^\t+/ : /^/, "");
+      i = j < n ? j + 1 : n;
+      if (line.trim() === heredocDelim) heredocDelim = undefined;
+      continue;
+    }
+    if (c === "'") {
+      const end = input.indexOf("'", i + 1);
+      word += end < 0 ? input.slice(i + 1) : input.slice(i + 1, end);
+      wordStarted = true;
+      i = end < 0 ? n : end + 1;
+      continue;
+    }
+    if (c === '"') {
+      i++;
+      while (i < n && input[i] !== '"') {
+        if (input[i] === "\\" && i + 1 < n && '"$`\\\n'.includes(input[i + 1])) {
+          if (input[i + 1] !== "\n") word += input[i + 1];
+          i += 2;
+        } else if (input[i] === "$" && input[i + 1] === "(") {
+          const cap = captureBalanced(i + 1, "(", ")");
+          subs.push(cap.text);
+          word += "$()";
+          i = cap.next;
+        } else {
+          word += input[i];
+          i++;
+        }
+      }
+      i++;
+      wordStarted = true;
+      continue;
+    }
+    if (c === "\\") {
+      if (i + 1 < n && input[i + 1] !== "\n") word += input[i + 1];
+      wordStarted = true;
+      i += 2;
+      continue;
+    }
+    if (c === "$" && input[i + 1] === "(") {
+      const cap = captureBalanced(i + 1, "(", ")");
+      subs.push(cap.text);
+      word += "$()";
+      wordStarted = true;
+      i = cap.next;
+      continue;
+    }
+    if (c === "`") {
+      const end = input.indexOf("`", i + 1);
+      subs.push(end < 0 ? input.slice(i + 1) : input.slice(i + 1, end));
+      word += "$()";
+      wordStarted = true;
+      i = end < 0 ? n : end + 1;
+      continue;
+    }
+    if ((c === "<" || c === ">") && input[i + 1] === "(") {
+      const cap = captureBalanced(i + 1, "(", ")");
+      subs.push(cap.text);
+      word += "$()";
+      wordStarted = true;
+      i = cap.next;
+      continue;
+    }
+    // Unquoted ${IFS} / $IFS separates words.
+    if (c === "$" && (input.startsWith("${IFS}", i) || input.startsWith("$IFS", i))) {
+      flushWord();
+      i += input.startsWith("${IFS}", i) ? 6 : 4;
+      continue;
+    }
+    // Comment to end of line.
+    if (c === "#" && !wordStarted) {
+      const end = input.indexOf("\n", i);
+      i = end < 0 ? n : end;
+      continue;
+    }
+    // Redirects: [fd]>, [fd]>>, [fd]<, <<[-]DELIM, <<<, >|, &>, [fd]<>.
+    if (c === "<" || c === ">" || (c === "&" && input[i + 1] === ">")) {
+      let op = "";
+      if (c === "&") {
+        op = "&>";
+        i += 2;
+        if (input[i] === ">") {
+          op = "&>>";
+          i++;
+        }
+      } else {
+        // A lone digit word immediately before is the fd — drop it.
+        if (wordStarted && /^\d+$/.test(word)) {
+          word = "";
+          wordStarted = false;
+        }
+        flushWord();
+        op = c;
+        i++;
+        if (input[i] === c) {
+          op += c;
+          i++;
+          if (c === "<" && input[i] === "<") {
+            op += "<";
+            i++;
+          }
+        } else if (input[i] === "|" || input[i] === "&") {
+          op += input[i];
+          i++;
+        }
+      }
+      if (op.startsWith("<<") && op !== "<<<") {
+        heredoc = true;
+        pendingRedirect = op;
+        // Delimiter is the next word; consume it here and arm line skipping.
+        let j = i;
+        while (j < n && (input[j] === " " || input[j] === "\t")) j++;
+        let delim = "";
+        if (input[j] === "'" || input[j] === '"') {
+          const q = input[j];
+          const end = input.indexOf(q, j + 1);
+          delim = end < 0 ? input.slice(j + 1) : input.slice(j + 1, end);
+          j = end < 0 ? n : end + 1;
+        } else {
+          while (j < n && !/[\s;&|<>]/.test(input[j])) {
+            delim += input[j];
+            j++;
+          }
+        }
+        heredocDelim = delim;
+        heredocStripTabs = op === "<<-";
+        redirects.push({ op, target: delim });
+        pendingRedirect = undefined;
+        i = j;
+        continue;
+      }
+      pendingRedirect = op;
+      continue;
+    }
+    if (c === ";" || c === "\n") {
+      flushSegment(false);
+      i++;
+      continue;
+    }
+    if (c === "&" || c === "|") {
+      const isPipe = c === "|";
+      i += input[i + 1] === c ? 2 : 1;
+      if (isPipe && input[i] === "&") i++;
+      flushSegment(isPipe);
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") {
+      flushWord();
+      i++;
+      continue;
+    }
+    if (c === "(" || c === ")") {
+      flushSegment(false);
+      i++;
+      continue;
+    }
+    word += c;
+    wordStarted = true;
+    i++;
   }
+  flushSegment(false);
+  return segments;
+}
+
+/* ================================ peel ================================ */
+
+interface Peeled {
+  verb: string;
+  verbWord: string;
+  args: string[];
+  elevation: boolean;
+  /** -C/--git-dir/--work-tree redirection seen while peeling `git` wrappers. */
+  chdirTo?: string;
+  /** `executable` payload text for `-c/-e/-r` interpreters and `bash -c`. */
+  payload?: string;
+  unreadableVerb: boolean;
+}
+
+const KEYWORDS = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "coproc"]);
+// `time` is peeled as a wrapper (below), not a keyword: `time -p sudo …`
+// must reach the sudo, not stop at `-p` as the judged verb.
+
+/** Skip one option's value when present (attached `=`/`-uNAME` forms never skip). */
+function skipOpt(words: string[], j: number, optsWithValue: ReadonlySet<string>): number {
+  const w = words[j];
+  if (w.includes("=")) return j + 1;
+  if (optsWithValue.has(w)) return j + 2;
+  if (w.length > 2 && w.startsWith("-") && !w.startsWith("--") && optsWithValue.has(w.slice(0, 2))) return j + 1;
+  return j + 1;
+}
+
+function splitWordsSimple(text: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let started = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"') {
+      const end = text.indexOf(c, i + 1);
+      cur += end < 0 ? text.slice(i + 1) : text.slice(i + 1, end);
+      started = true;
+      i = end < 0 ? text.length : end;
+    } else if (c === " " || c === "\t") {
+      if (started) {
+        out.push(cur);
+        cur = "";
+        started = false;
+      }
+    } else {
+      cur += c;
+      started = true;
+    }
+  }
+  if (started) out.push(cur);
   return out;
 }
 
-function payloadWholeEnv(payload: string): boolean {
-  return (
-    /(os\s*\.\s*environ|process\s*\.\s*env)(?![\w.\[])/.test(payload) ||
-    /\benviron(?=\s*[,)\]}])/.test(payload) ||
-    /\bENV\s*\.\s*(?:each|to_h|inspect)\b/.test(payload) ||
-    /\bENV(?=\s*[,)\]}.;]|$)/.test(payload)
-  );
-}
-
-interface JudgeState {
-  dirKnown: boolean;
-  /** Variable name → its value derives from a credential-named variable. */
-  env: Map<string, boolean>;
-  /**
-   * Variables the shell has exported (the `export` builtin). Prefix
-   * assignment expansion differs for them: real bash resolves a later
-   * prefix word's `$VAR` against the just-applied value only when VAR
-   * is exported; an unexported var expands from the pre-segment state.
-   * Verified against real bash 3.2 (`A=$API_KEY; A=hello B=$A …` leaks
-   * the old A; with `export A` it prints hello).
-   */
-  exported?: Set<string>;
-  /**
-   * Variables created by declare/typeset/local: like exported ones for
-   * prefix-expansion timing (sequential), unlike them in the child env.
-   * `readonly` is NOT in this set — real bash expands it snapshot-style.
-   */
-  declared?: Set<string>;
-  /**
-   * Variables a payload child imported from its environment. They are
-   * visible to external commands (printenv sees them) but NOT exported
-   * for derivation timing: prefix words in the child expand against the
-   * imported snapshot, not sequentially (verified against real bash —
-   * `export A=…; bash -c 'A=hello B=$A printenv B'` prints the sentinel,
-   * where the same-shell form prints hello).
-   */
-  imported?: Set<string>;
-  /** The segment's env overlay cleared the environment (`env -i`): names absent from `env` are unset for this segment, not unknown. */
-  envCleared?: boolean;
-  /** Names this segment's env overlay touched (set/unset/clear) — visible to the wrapped command's environment even when not exported. */
-  overlayTouched?: Set<string>;
-  /** Segment-local env overlays to restore after the segment (and its substitutions) are judged. */
-  envRestore?: Array<{ prior: Map<string, boolean | undefined>; cleared: boolean }>;
-}
-
-/** Undo the most recent segment-local env overlay (shared by the main judge and the env-leak walker). */
-function restoreOverlay(state: JudgeState): void {
-  const entry = state.envRestore?.pop();
-  if (!entry) return;
-  for (const [name, value] of entry.prior) {
-    if (value === undefined) state.env.delete(name);
-    else state.env.set(name, value);
-  }
-  state.envCleared = entry.cleared;
-}
-
-/** Record leading `NAME=value` assignments (and `export NAME=value` forms) into the tracked env. */
-function trackAssignments(seg: Segment, peeled: Peeled, state: JudgeState): void {
-  // Pre-segment snapshot: caller-expansion derivations (env ops and
-  // export-family arguments) judge against it — the shell expands every
-  // word of this segment before any of its assignments apply, so
-  // `K=hello env K2=$K …` sees the caller's K, not the just-set one,
-  // and `export K=hello K2=$K` likewise. The leading-assignment loop
-  // below is sequential ONLY for exported variables (bash resolves a
-  // later prefix word's $VAR against the just-applied value then);
-  // unexported names expand from this snapshot — `A=$API_KEY B=$A …`
-  // leaves B empty in a real shell, `export A=$API_KEY; A=hello B=$A …`
-  // gives B=hello.
-  const snapshot = new Map(state.env);
-  const snapshotCleared = state.envCleared ?? false;
-  state.overlayTouched = new Set();
-  // Derivation of one $NAME reference against a given state view: a
-  // tracked entry decides; an untracked name derives only when it is
-  // credential-named AND that view's environment was not cleared
-  // (`env -i K=$API_KEY …` expands from the caller — snapshot view —
-  // while inside a cleared payload the same reference expands empty).
-  const derivesFrom = (name: string, map: Map<string, boolean>, cleared: boolean): boolean =>
-    map.has(name) ? map.get(name) === true : !cleared && isCredentialVar(name);
-  const record = (word: string): void => {
-    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word);
-    if (!m) return;
-    const derived = varRefs(m[2]).some((name) =>
-      state.exported?.has(name) || state.declared?.has(name)
-        ? derivesFrom(name, state.env, state.envCleared ?? false)
-        : derivesFrom(name, snapshot, snapshotCleared),
-    );
-    state.env.set(m[1], derived);
-  };
-  for (const w of seg.words) {
-    if (!ASSIGNMENT.test(w)) break;
-    record(w);
-  }
-  if (["export", "declare", "local", "readonly", "typeset"].includes(peeled.verb)) {
-    const pending: Array<[string, boolean]> = [];
-    for (const a of peeled.args) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(a);
-      if (m) pending.push([m[1], varRefs(m[2]).some((n) => derivesFrom(n, snapshot, snapshotCleared))]);
-    }
-    for (const [name, derived] of pending) state.env.set(name, derived);
-    if (peeled.verb === "declare" || peeled.verb === "typeset" || peeled.verb === "local") {
-      // declare/typeset/local-created vars expand sequentially like
-      // exported ones (verified: `declare A=$API_KEY; A=hello B=$A …`
-      // prints hello); readonly does not join this set. `declare -x`
-      // additionally exports (and -x does not print — see the -p rule).
-      state.declared ??= new Set();
-      const marksExport = peeled.args.some((a) => /^-[a-z]*x/.test(a));
-      for (const a of peeled.args) {
-        const name = /^([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/.exec(a)?.[1];
-        if (name) {
-          state.declared.add(name);
-          if (marksExport) (state.exported ??= new Set()).add(name);
-        }
-      }
-    }
-    if (peeled.verb === "export") {
-      state.exported ??= new Set();
-      const unexport = peeled.args.some((a) => /^-[a-z]*n/.test(a));
-      for (const a of peeled.args) {
-        const name = /^([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/.exec(a)?.[1];
-        if (!name) continue;
-        if (unexport) state.exported.delete(name);
-        else state.exported.add(name);
-      }
-    }
-  }
-  if (peeled.verb === "unset") {
-    // Shell-variable unset: the name is tracked-unset from here on
-    // (explicit false, so name checks see "known unset" not "unknown"),
-    // and its export/declare attributes go with it.
-    for (const a of peeled.args) {
-      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(a)) {
-        state.env.set(a, false);
-        state.exported?.delete(a);
-        state.declared?.delete(a);
-      }
-    }
-  }
-  // `env` ops are a segment-local overlay in source order, derived-
-  // checked against the pre-segment snapshot (the caller expands the
-  // values before env sets anything): `env A=$API_KEY B=$A …` derives
-  // A only, and the overlay is restored after the segment so an
-  // `env K=hello true` cannot hide an exported credential from the
-  // next segment's `printenv K`. Unsets record an explicit false (not
-  // a delete) so same-segment name checks see "tracked, unset" rather
-  // than "unknown"; `-i` additionally marks the overlay cleared.
-  const ops = peeled.envOps ?? [];
-  if (ops.length === 0) return;
-  const prior = new Map<string, boolean | undefined>();
-  const clearedBefore = state.envCleared ?? false;
-  const touched = (name: string): void => {
-    if (!prior.has(name)) prior.set(name, state.env.get(name));
-    state.overlayTouched?.add(name);
-  };
-  for (const op of ops) {
-    if ("clear" in op) {
-      for (const key of [...state.env.keys()]) {
-        touched(key);
-        state.env.set(key, false);
-      }
-      state.envCleared = true;
-    } else if ("unset" in op) {
-      touched(op.unset);
-      state.env.set(op.unset, false);
-    } else {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(op.set);
-      if (!m) continue;
-      touched(m[1]);
-      state.env.set(
-        m[1],
-        varRefs(m[2]).some((n) => derivesFrom(n, snapshot, snapshotCleared)),
-      );
-    }
-  }
-  (state.envRestore ??= []).push({ prior, cleared: clearedBefore });
-}
-
 /**
- * Would this segment *print* the environment (or a credential value from
- * it) rather than merely use it? Using a key — `curl -H "Authorization:
- * Bearer $API_KEY"` — is allowed; `env`, `printenv`, `echo $API_KEY`,
- * `K=$API_KEY; echo $K`, `python -c "print(os.environ)"` are not. In a
- * shared process this is a speed bump, not a boundary: it keeps credential
- * values out of transcripts and answers without scrubbing the environment
- * commands legitimately use.
+ * Reduce a segment's words to the command that will actually run: leading
+ * assignments and shell keywords aside, common wrappers peel (`env`,
+ * `timeout`, `nice`, `stdbuf`, `nohup`, `setsid`, `command`, `exec`,
+ * `builtin`, `xargs`, `busybox`, `ionice`, `taskset`, `flock`), and
+ * `sudo`/`doas` record elevation. Unknown wrappers are *not* recursed —
+ * the residual is accepted (trusted machine), not chased.
  */
-function envLeakForSegment(seg: Segment, peeled: Peeled, state: JudgeState): string | undefined {
-  const { verb, args } = peeled;
-  // Stdout redirected to /dev/null reaches no transcript: print-class
-  // leaks below are suppressed for it (a later cat of a real file is
-  // still judged on its own segment).
-  const stdoutToNull = seg.redirects.some((r) => (r.op === ">" || r.op === ">>") && r.target === "/dev/null");
-  // `printenv` with only named, ordinary variables prints exactly those
-  // (`printenv PATH` is routine toolchain debugging, like reading
-  // process.env.NODE_ENV); bare or flag forms dump everything. A name
-  // whose tracked assignment derived from a credential (`K=$API_KEY`)
-  // prints the credential under an ordinary name — the same derived
-  // state the print-verb branch consults.
-  if (!stdoutToNull && verb === "printenv") {
-    // A named variable prints its credential value unless the tracked
-    // state says otherwise: derived-tracked, or credential-named and
-    // not explicitly unset/cleared (`env -u API_KEY …`, `env -i …` print
-    // nothing for it — verified against BSD env).
-    // Shell variables vs environment: printenv is an external command —
-    // it can only print variables in its environment: exported ones,
-    // plus this segment's own leading assignments and env-overlay sets
-    // (temporary assignments ARE in the child's env). A tracked shell
-    // variable from an earlier segment prints nothing (`K=$API_KEY;
-    // printenv K` rc=1 in real bash); an untracked credential-named one
-    // is assumed host-exported unless tracked state says unset/cleared.
-    const leadingAssigned = new Set<string>();
-    for (const w of seg.words) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(w);
-      if (!m || !ASSIGNMENT.test(w)) break;
-      leadingAssigned.add(m[1]);
+function peelVerb(rawWords: string[]): Peeled {
+  let words = rawWords;
+  let i = 0;
+  let elevation = false;
+  let chdirTo: string | undefined;
+  let payload: string | undefined;
+  const skipKeywords = (): void => {
+    for (;;) {
+      const w = words[i];
+      if (w === undefined) break;
+      if (KEYWORDS.has(w)) {
+        i++;
+        continue;
+      }
+      if (w === "function") {
+        i += 2;
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*\(\)$/.test(w)) {
+        i++;
+        continue;
+      }
+      break;
     }
-    const namedOnly =
-      args.length > 0 &&
-      args.every((a) => {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(a)) return false;
-        if (state.env.has(a)) {
-          const visible = state.exported?.has(a) || state.imported?.has(a) || leadingAssigned.has(a) || state.overlayTouched?.has(a);
-          return !(visible && state.env.get(a) === true);
+  };
+  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+  skipKeywords();
+  for (let guard = 0; guard < 24; guard++) {
+    const w = words[i];
+    if (w === undefined) break;
+    const base = w.split("/").pop() ?? w;
+    const rest = words.slice(i + 1);
+    switch (base) {
+      case "sudo":
+      case "doas": {
+        elevation = true;
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-u", "-g", "-h", "-p", "-C", "-T", "-n", "-c", "-k"]));
         }
-        if (state.envCleared) return true;
-        return !isCredentialVar(a);
-      });
-    if (!namedOnly) return "would print the environment (which may include credentials)";
-  }
-  if (!stdoutToNull && verb === "env" && args.every((a) => ASSIGNMENT.test(a) || a.startsWith("-"))) {
-    return "would print the environment (which may include credentials)";
-  }
-  if (verb === "set" && args.length === 0) return "would print shell variables";
-  if (
-    !stdoutToNull &&
-    (verb === "export" || verb === "declare" || verb === "typeset") &&
-    (args.length === 0 ||
-      args.some((w) => /^-[a-z]*p/.test(w)) ||
-      (args.every((w) => /^-[a-z]+$/.test(w)) && args.some((w) => /^-[a-z]*x/.test(w))))
-  ) {
-    return "would print exported shell variables";
-  }
-  if (verb === "compgen" && args.some((w) => /^-[a-z]+$/.test(w) && (w.includes("e") || w.includes("v")))) {
-    return "would list shell variable names";
-  }
-  // The env letter is platform-shaped: procps `ps` prints environments
-  // for a lowercase `e` in a cluster (`ps auxe`), BSD/macOS `ps` wants
-  // uppercase `-E` in a dashed cluster — there dashed `-e` means "all
-  // processes" (`ps -ef`, flagging it trains reflex approval of the
-  // real leak `ps -Eww`), but a bare BSD-style cluster keeps the
-  // lowercase spelling (`ps auxe` dumps environments on macOS too,
-  // verified against /bin/ps).
-  if (verb === "ps") {
-    const envCluster = (w: string): boolean => {
-      if (process.platform === "darwin") {
-        return w.startsWith("-") ? /^-?[A-Za-z]+$/.test(w) && w.includes("E") : /^[a-z]+$/.test(w) && w.includes("e");
+        if (words[j] === "--") j++;
+        i = j;
+        break;
       }
-      return /^-?[a-z]+$/.test(w) && w.replace("-", "").includes("e");
-    };
-    if (args.some(envCluster)) return "would print process environments (which may include credentials)";
-  }
-  if (seg.raw.includes("${!")) return "would expand variable names indirectly";
-  for (const w of [...seg.words, ...seg.redirects.map((r) => r.target ?? "")]) {
-    const parts = w.split("/");
-    if (parts.length > 1 && parts.includes("environ")) return "would read a process environment file";
-  }
-  if (!stdoutToNull && verb && PRINT_VERBS.has(verb)) {
-    for (const a of args) {
-      if (
-        varRefs(a).some((name) =>
-          state.env.has(name) ? state.env.get(name) === true : !state.envCleared && isCredentialVar(name),
-        )
-      ) {
-        return "would print a credential variable's value";
+      case "pkexec":
+      case "runuser": {
+        elevation = true;
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-u", "--user", "-g", "--group"]));
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "su":
+      case "sg": {
+        elevation = true;
+        const cAt = rest.findIndex((a) => a === "-c" || (a.startsWith("-") && !a.startsWith("--") && a.includes("c")));
+        if (cAt >= 0 && rest[cAt] === "-c") payload = rest[cAt + 1];
+        else if (cAt >= 0) payload = rest[cAt].slice(rest[cAt].indexOf("c") + 1) || rest[cAt + 1];
+        i = words.length;
+        break;
+      }
+      case "env": {
+        let j = i + 1;
+        let spliced = false;
+        while (j < words.length) {
+          const a = words[j];
+          if (ASSIGNMENT.test(a) || a === "-i" || a === "--ignore-environment" || a === "-0" || a === "-v") {
+            j++;
+          } else if (a === "-u" || a === "--unset") {
+            j = skipOpt(words, j, new Set(["-u", "--unset"]));
+          } else if (a.startsWith("-u") && a.length > 2 && !a.startsWith("--")) {
+            j++;
+          } else if (a === "-C" || a === "--chdir") {
+            chdirTo = words[j + 1];
+            j = skipOpt(words, j, new Set(["-C", "--chdir"]));
+          } else if (a.startsWith("--chdir=")) {
+            chdirTo = a.slice("--chdir=".length);
+            j++;
+          } else if (a === "-S" || a === "--split-string") {
+            const parts = splitWordsSimple(words[j + 1] ?? "");
+            words = [...words.slice(0, j), ...parts, ...words.slice(j + 2)];
+            spliced = true;
+            j = i + 1;
+            break;
+          } else if (a.startsWith("-") && a.length > 1 && a[1] !== "-") {
+            // Short cluster: walk chars; u/C consume a value, S splices.
+            let consumed = false;
+            for (let k = 1; k < a.length; k++) {
+              const ch = a[k];
+              if (ch === "u" || ch === "C" || ch === "P") {
+                if (ch === "C") chdirTo = a.slice(k + 1) || words[j + 1];
+                if (k === a.length - 1) consumed = true;
+                break;
+              }
+              if (ch === "S") {
+                const restOfWord = a.slice(k + 1);
+                const parts = splitWordsSimple(restOfWord || (words[j + 1] ?? ""));
+                words = [...words.slice(0, j), ...parts, ...(restOfWord ? words.slice(j + 1) : words.slice(j + 2))];
+                spliced = true;
+                j = i + 1;
+                break;
+              }
+            }
+            if (spliced) break;
+            j += consumed ? 2 : 1;
+          } else if (a === "--") {
+            j++;
+            break;
+          } else {
+            break;
+          }
+        }
+        if (spliced) {
+          i = j - 1;
+          // Re-peel from the spliced command position.
+          i = words.findIndex((x, idx) => idx >= i && !ASSIGNMENT.test(x));
+          if (i < 0) i = words.length;
+        } else if (j >= words.length) {
+          i = i; // bare `env`: no command follows — verb stays env (bare-print class below)
+        } else {
+          i = j;
+        }
+        break;
+      }
+      case "timeout": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-k", "-s", "--kill-after", "--signal"]));
+        }
+        if (words[j] === "--") j++;
+        i = j + 1; // duration word
+        break;
+      }
+      case "nice": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-n", "--adjustment"]));
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "stdbuf": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") j = skipOpt(words, j, new Set(["-i", "-o", "-e"]));
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "ionice": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-c", "-n", "-p", "-t"]));
+          if (words[j - 1] === "-p") break; // -p names a pid; following words are not a command template — stop peeling
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "time": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-f", "--format"]));
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "taskset": {
+        let j = i + 1;
+        let sawCpuList = false;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          if (words[j] === "-c" || words[j] === "--cpu-list" || (words[j].startsWith("-c") && words[j].length > 2 && !words[j].startsWith("--"))) sawCpuList = true;
+          j = skipOpt(words, j, new Set(["-c", "--cpu-list", "-a"]));
+        }
+        if (words[j] === "--") j++;
+        // The mask word is present only when -c did not already consume the list.
+        i = sawCpuList ? j : j + 1;
+        break;
+      }
+      case "flock": {
+        const cAt = rest.findIndex((a) => a === "-c" || a === "--command");
+        if (cAt >= 0) {
+          payload = rest[cAt + 1];
+          i = words.length;
+        } else {
+          let j = i + 1;
+          while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+            j = skipOpt(words, j, new Set(["-w", "-x", "-s", "-n", "-o", "--timeout"]));
+          }
+          if (words[j] === "--") j++;
+          i = j + 1; // lockfile word
+        }
+        break;
+      }
+      case "nohup":
+      case "setsid":
+      case "command":
+      case "builtin": {
+        i = i + 1;
+        if (words[i] === "-v" || words[i] === "-V") i = words.length;
+        break;
+      }
+      case "exec": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-a"]));
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "xargs": {
+        let j = i + 1;
+        while (j < words.length && words[j].startsWith("-") && words[j] !== "--") {
+          j = skipOpt(words, j, new Set(["-I", "-i", "-n", "-P", "-L", "-a", "-d", "-E", "-s", "-x", "-t", "-r", "-0", "-p", "-e"]));
+        }
+        if (words[j] === "--") j++;
+        i = j;
+        break;
+      }
+      case "busybox": {
+        i = i + 1;
+        break;
+      }
+      default: {
+        guard = 24;
       }
     }
+    while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+    skipKeywords();
   }
-  // Interpreter payloads: printing (or sending) the whole environment,
-  // or a named credential variable out of it. Reading one named ordinary
-  // variable (process.env.NODE_ENV) to use it is not a leak, and neither
-  // is using a credential as an auth header — the name must be
-  // credential-named or derived-tracked-and-visible (the same visibility
-  // rules as the printenv branch: exported, imported, this segment's
-  // leading assignments, or its env overlay), and the value must flow to
-  // a print or a send, not merely be read.
-  const payload = seg.raw;
-  if (!stdoutToNull && (ENV_PRINT_WORD.test(payload) || ENV_SEND_WORD.test(payload))) {
-    const leadingAssigned = new Set<string>();
-    for (const w of seg.words) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(w);
-      if (!m || !ASSIGNMENT.test(w)) break;
-      leadingAssigned.add(m[1]);
+  const verbWord = words[i] ?? "";
+  const verb = verbWord.split("/").pop() ?? verbWord;
+  return {
+    verb,
+    verbWord,
+    args: words.slice(i + 1),
+    elevation,
+    chdirTo,
+    payload,
+    unreadableVerb: verbWord.includes("$") || verbWord.includes("`") || verbWord.includes("$()"),
+  };
+}
+
+/** The `bash -c '<payload>'` text in a peeled segment, if any. */
+function shellPayload(peeled: Peeled): string | undefined {
+  if (peeled.payload) return peeled.payload;
+  const { verb, args } = peeled;
+  if (!["bash", "sh", "zsh", "fish", "dash", "ksh"].includes(verb)) return undefined;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "--") continue;
+    if (a.startsWith("-") && !a.startsWith("--") && a.includes("c")) {
+      const at = a.indexOf("c");
+      return at < a.length - 1 ? a.slice(at + 1) : args[k + 1];
     }
-    const leaksName = (name: string): boolean => {
-      if (state.env.has(name)) {
-        if (state.env.get(name) !== true) return false;
-        return Boolean(
-          state.exported?.has(name) || state.imported?.has(name) || leadingAssigned.has(name) || state.overlayTouched?.has(name),
-        );
-      }
-      if (state.envCleared) return false;
-      return isCredentialVar(name);
-    };
-    if (payloadWholeEnv(payload) || payloadEnvNames(payload).some(leaksName)) {
-      return "would print environment values (which may include credentials)";
-    }
+    if (!a.startsWith("-")) break;
   }
   return undefined;
 }
 
-/**
- * Would this command print the environment? Exported for tests/callers
- * that judge one command string. Same expansion model as the main
- * judge: substitutions judge from the pre-segment snapshot, payloads
- * from the post-overlay state, overlays restored after the segment.
- */
-export function envLeakReason(command: string): string | undefined {
-  const state: JudgeState = { dirKnown: true, env: new Map() };
-  const walk = (segs: Segment[]): string | undefined => {
-    for (const seg of segs) {
-      const peeled = peelVerb(seg.words);
-      const preEnv = new Map(state.env);
-      const preExported = state.exported ? new Set(state.exported) : undefined;
-      const preDeclared = state.declared ? new Set(state.declared) : undefined;
-      const preImported = state.imported ? new Set(state.imported) : undefined;
-      const preCleared = state.envCleared;
-      trackAssignments(seg, peeled, state);
-      if (!peeled.invalid) {
-        const leak = envLeakForSegment(seg, peeled, state);
-        if (leak) return leak;
-      }
-      const postEnv = state.env;
-      const postExported = state.exported ? new Set(state.exported) : undefined;
-      const postDeclared = state.declared ? new Set(state.declared) : undefined;
-      const postCleared = state.envCleared;
-      const postImported = state.imported ? new Set(state.imported) : undefined;
-      const postTouched = state.overlayTouched ? new Set(state.overlayTouched) : undefined;
-      // Substitutions fork the caller: pre-segment env/exported/declared/
-      // cleared. Payloads exec-import: post-overlay env and cleared,
-      // exported/declared dropped. Swapping only env (the previous
-      // shape) leaked the other three dimensions across the boundary.
-      for (const sub of seg.subs) {
-        state.env = new Map(preEnv);
-        state.exported = preExported ? new Set(preExported) : undefined;
-        state.declared = preDeclared ? new Set(preDeclared) : undefined;
-        state.imported = preImported ? new Set(preImported) : undefined;
-        state.envCleared = preCleared;
-        const found = walk(sub);
-        if (found) return found;
-      }
-      state.env = postEnv;
-      state.exported = postExported;
-      state.declared = postDeclared;
-      state.imported = postImported;
-      state.envCleared = postCleared;
-      const payload = !peeled.invalid && SHELL_VERBS.has(peeled.verb) ? shellPayload(peeled) : undefined;
-      if (payload) {
-        state.env = new Map([...postEnv].filter(([k]) => postExported?.has(k) || postTouched?.has(k)));
-        state.exported = undefined;
-        state.declared = undefined;
-        state.imported = new Set(state.env.keys());
-        const found = walk(parseSegments(payload));
-        if (found) return found;
-        state.env = postEnv;
-        state.exported = postExported;
-        state.declared = postDeclared;
-        state.imported = postImported;
-        state.envCleared = postCleared;
-      }
-      restoreOverlay(state);
+/** First non-option words (subcommand-shaped), skipping common value-taking flags. */
+const SUBCOMMAND_VALUE_OPTS = new Set(["-C", "-c", "-u", "-g", "-h", "-p", "-f", "-t", "-n", "-k", "-w", "-j", "-a", "-d", "-L", "-m", "-P", "--git-dir", "--work-tree", "--namespace", "--context", "--profile", "--region", "--kubeconfig", "--output", "-o", "--token", "--hostname", "--account", "--project", "--zone", "--prefix", "--filter", "--cwd", "--dir", "--workspace"]);
+function subcommandWords(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "--git-dir" || a === "--work-tree" || a === "-C") {
+      k++;
+      continue;
     }
-    return undefined;
-  };
-  return walk(parseSegments(command));
+    if (a.startsWith("-")) {
+      if ((SUBCOMMAND_VALUE_OPTS.has(a) || (a.length > 2 && !a.startsWith("--") && SUBCOMMAND_VALUE_OPTS.has(a.slice(0, 2)))) && !a.includes("=")) k++;
+      continue;
+    }
+    out.push(a);
+    if (out.length >= 3) break;
+  }
+  return out;
 }
 
-const SHELL_VERBS = new Set(["bash", "sh", "zsh", "fish", "dash"]);
+/** git's own global options, and where they redirect the effective repo dir. */
+function gitSubcommand(args: readonly string[]): { sub: string; rest: string[]; effectiveDir?: string } {
+  let effectiveDir: string | undefined;
+  let k = 0;
+  while (k < args.length) {
+    const a = args[k];
+    if (a === "-C") {
+      effectiveDir = args[k + 1] ?? effectiveDir;
+      k += 2;
+    } else if (a.startsWith("-C") && a.length > 2) {
+      effectiveDir = a.slice(2);
+      k++;
+    } else if (a === "--git-dir") {
+      effectiveDir = args[k + 1] ? path.dirname(args[k + 1]) : effectiveDir;
+      k += 2;
+    } else if (a.startsWith("--git-dir=")) {
+      effectiveDir = path.dirname(a.slice("--git-dir=".length));
+      k++;
+    } else if (a === "--work-tree") {
+      effectiveDir = args[k + 1] ?? effectiveDir;
+      k += 2;
+    } else if (a.startsWith("--work-tree=")) {
+      effectiveDir = a.slice("--work-tree=".length);
+      k++;
+    } else if (a === "-c" || a === "--namespace") {
+      k += 2;
+    } else if (a.startsWith("-")) {
+      k++;
+    } else {
+      break;
+    }
+  }
+  return { sub: args[k] ?? "", rest: args.slice(k + 1), effectiveDir };
+}
+
+/* ================================ judge ================================ */
+
+const SHELL_VERBS = new Set(["bash", "sh", "zsh", "fish", "dash", "ksh", "csh", "tcsh"]);
+const INTERPRETERS = new Set(["node", "deno", "bun", "python", "python3", "py", "ruby", "perl", "php", "lua", "osascript"]);
+const FETCH_VERBS = new Set(["curl", "wget"]);
+const MUTATING_GIT_SUBS = new Set([
+  "add", "commit", "checkout", "switch", "reset", "rebase", "merge", "cherry-pick", "revert",
+  "rm", "fetch", "pull", "gc", "prune", "repack", "update-index", "maintenance", "restore", "checkout-index",
+]);
+const INERT_GIT_CONFIG_KEYS = new Set([
+  "user.name", "user.email", "init.defaultbranch", "pull.rebase", "pull.ff",
+  "fetch.prune", "color.ui", "color.diff", "color.status", "merge.conflictstyle", "advice.detachedhead",
+]);
+
+function gitDestructive(sub: string, rest: readonly string[]): boolean {
+  if (rest.some((a) => a === "--hard")) return true;
+  if (sub === "clean" && rest.some((a) => /^-[a-z]*[fdx]/.test(a))) return true;
+  if ((sub === "checkout" || sub === "restore" || sub === "switch") && rest.includes("--")) return true;
+  if (sub === "stash" && ["push", "pop", "drop", "clear", "apply"].includes(rest.find((a) => !a.startsWith("-")) ?? "push")) return true;
+  if (sub === "branch" && rest.some((a) => ["-d", "-D", "--delete"].includes(a) || /^-[dD]/.test(a))) return true;
+  // A tree-ish pathspec (`git restore .`) discards far more than one named
+  // file: scope it destructive so a file-scoped grant never resurrects it.
+  if ((sub === "restore" || sub === "checkout") && rest.some((a) => a === "." || a === "./" || a === "*" || a === ":/" || a === ":.")) return true;
+  return false;
+}
+
+interface JudgeContext {
+  cwd: string;
+  writableRoots: readonly string[];
+}
+
+function underAny(absolute: string, roots: readonly string[]): string | undefined {
+  return roots.map(realPathOrSelf).find((r) => absolute === r || absolute.startsWith(`${r}${path.sep}`));
+}
+
+type WriteVerdict = "ok" | "outside" | "protected" | "install";
+function writeVerdict(target: string, ctx: JudgeContext): WriteVerdict {
+  const absolute = landingPath(ctx.cwd, target);
+  const root = underAny(absolute, ctx.writableRoots);
+  if (root) {
+    const rel = path.relative(root, absolute);
+    if (hasProtectedSegment(rel)) return "protected";
+    if (hasInstallSegment(rel)) return "install";
+    return "ok";
+  }
+  // Temp is scratch — except another project's sibling checkout under a
+  // temp parent, which the gate never sees.
+  if (underAny(absolute, tempRoots())) {
+    return inSiblingCheckout(absolute, ctx.cwd, ctx.writableRoots) ? "outside" : "ok";
+  }
+  return "outside";
+}
+
+const UNREADABLE_TARGET = /[$`]/;
+function judgeWriteTarget(target: string, ctx: JudgeContext): Risk | undefined {
+  if (UNREADABLE_TARGET.test(target)) return { reason: `writes to a path spelled with a variable or glob (${target})` };
+  const verdict = writeVerdict(target, ctx);
+  if (verdict === "protected") return { reason: `writes into a repository's .git or .pi (${target})` };
+  if (verdict === "install") return { reason: `writes into installed dependencies (${target})` };
+  if (verdict === "outside") return { reason: `writes outside the allowed folders (${target})` };
+  return undefined;
+}
+
+/** Literal destination operands for the common writer verbs. */
+function writeTargetsFor(peeled: Peeled, seg: Segment): string[] {
+  const targets: string[] = [];
+  for (const r of seg.redirects) {
+    if ((r.op.includes(">") ) && r.target && r.target !== "/dev/null" && !r.target.startsWith("&")) targets.push(r.target);
+  }
+  const { verb, args } = peeled;
+  const operands = args.filter((a) => !a.startsWith("-") || a === "-");
+  const targetDir = (() => {
+    for (let k = 0; k < args.length; k++) {
+      if (args[k] === "-t" || args[k] === "--target-directory") return args[k + 1];
+      if (args[k].startsWith("--target-directory=")) return args[k].slice("--target-directory=".length);
+      if (args[k].startsWith("-t") && args[k].length > 2 && !args[k].startsWith("--")) return args[k].slice(2);
+    }
+    return undefined;
+  })();
+  switch (verb) {
+    case "cp":
+    case "mv":
+    case "install":
+    case "ln": {
+      if (targetDir) targets.push(targetDir);
+      else if (operands.length > 0) targets.push(operands[operands.length - 1]);
+      break;
+    }
+    case "tee":
+    case "touch":
+    case "mkdir":
+    case "rmdir":
+    case "truncate":
+    case "chmod":
+    case "chown":
+    case "rm": {
+      // chmod/chown: last operand is the file (mode/owner come first).
+      targets.push(...operands);
+      break;
+    }
+    case "dd": {
+      const of = args.find((a) => a.startsWith("of="));
+      if (of) targets.push(of.slice(3));
+      else if (operands.length > 0) targets.push(operands[operands.length - 1]);
+      break;
+    }
+    case "rsync": {
+      if (operands.length > 0) targets.push(operands[operands.length - 1]);
+      break;
+    }
+    case "sed": {
+      // In-place edits write their file operands (first operand is the script).
+      const inPlace = args.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(a));
+      if (inPlace) targets.push(...operands.slice(1));
+      break;
+    }
+    case "curl": {
+      for (let k = 0; k < args.length; k++) {
+        if ((args[k] === "-o" || args[k] === "--output") && args[k + 1]) targets.push(args[k + 1]);
+        else if (args[k].startsWith("-o") && args[k].length > 2 && !args[k].startsWith("--")) targets.push(args[k].slice(2));
+        else if (args[k].startsWith("--output=")) targets.push(args[k].slice("--output=".length));
+      }
+      break;
+    }
+    case "wget": {
+      for (let k = 0; k < args.length; k++) {
+        if ((args[k] === "-O" || args[k] === "--output-document") && args[k + 1]) targets.push(args[k + 1]);
+        else if (args[k].startsWith("--output-document=")) targets.push(args[k].slice("--output-document=".length));
+      }
+      break;
+    }
+    case "tar": {
+      for (let k = 0; k < args.length; k++) {
+        if ((args[k] === "-C" || args[k] === "--directory") && args[k + 1]) targets.push(args[k + 1]);
+        else if (args[k].startsWith("--directory=")) targets.push(args[k].slice("--directory=".length));
+      }
+      break;
+    }
+    case "unzip": {
+      for (let k = 0; k < args.length; k++) {
+        if ((args[k] === "-d" || args[k] === "--destination") && args[k + 1]) targets.push(args[k + 1]);
+      }
+      break;
+    }
+    case "git": {
+      const { sub, rest } = gitSubcommand(args);
+      if (sub === "clone") {
+        const ops = rest.filter((a) => !a.startsWith("-"));
+        if (ops.length > 1) targets.push(ops[ops.length - 1]);
+        else if (ops.length === 1 && /^[^/\s]+:/.test(ops[0]) === false) targets.push(ops[0]);
+      } else if (sub === "init") {
+        const ops = rest.filter((a) => !a.startsWith("-"));
+        if (ops.length > 0) targets.push(ops[ops.length - 1]);
+      }
+      break;
+    }
+  }
+  return targets;
+}
+
 const REMOTE_SUBCOMMANDS: Record<string, Set<string>> = {
   kubectl: new Set(["apply", "create", "delete", "replace", "patch", "edit", "scale", "cp", "exec"]),
   terraform: new Set(["apply", "destroy"]),
   docker: new Set(["push", "rmi"]),
+  podman: new Set(["push", "rmi"]),
   helm: new Set(["install", "upgrade", "uninstall", "delete", "rollback"]),
 };
 
 function remoteReason(peeled: Peeled): string | undefined {
   const { verb, args } = peeled;
-  const words = subcommandWords(args);
-  const firstArg = words[0] ?? "";
+  const firstArg = subcommandWords(args)[0] ?? "";
   if (verb === "git") {
     const { sub, rest } = gitSubcommand(args);
     if (sub === "push") return "writes somewhere remote (not this machine)";
-    if (sub === "remote" && ["add", "set-url", "remove", "rm"].includes(rest.find((a) => !a.startsWith("-")) ?? "")) {
-      return "writes somewhere remote (not this machine)";
-    }
+    const subSub = rest.find((a) => !a.startsWith("-")) ?? "";
+    if (sub === "remote" && ["add", "set-url", "remove", "rm"].includes(subSub)) return "writes somewhere remote (not this machine)";
     return undefined;
   }
   if (verb === "ssh" || verb === "scp") return "writes somewhere remote (not this machine)";
+  if (verb === "rsync") {
+    const ops = args.filter((a) => !a.startsWith("-"));
+    const dest = ops[ops.length - 1] ?? "";
+    if (/^[^/\s]+:/.test(dest)) return "writes somewhere remote (not this machine)";
+  }
   if (REMOTE_SUBCOMMANDS[verb]?.has(firstArg)) return "writes somewhere remote (not this machine)";
-  if (verb === "kubectl" && firstArg === "rollout" && ["restart", "undo", "pause", "resume"].includes(words[1] ?? "")) {
+  if (verb === "kubectl" && firstArg === "rollout" && ["restart", "undo", "pause", "resume"].includes(subcommandWords(args)[1] ?? "")) {
     return "writes somewhere remote (not this machine)";
   }
   if (verb === "aws") {
+    const words = subcommandWords(args);
+    if (words[0] === "s3" && ["cp", "mv", "rm", "sync"].includes(words[1] ?? "") && args.some((a) => /^(s3|gs):\/\//.test(a))) {
+      return "writes somewhere remote (not this machine)";
+    }
     if (words.slice(0, 2).some((w) => /(create|delete|update|put|apply|deploy|sync|terminate|remove|modify|register|start|stop|send|publish|invoke)/.test(w))) {
       return "writes somewhere remote (not this machine)";
     }
     return undefined;
   }
-  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && firstArg === "publish") {
-    return "writes somewhere remote (not this machine)";
-  }
+  if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && firstArg === "publish") return "writes somewhere remote (not this machine)";
   if (verb === "cargo" && firstArg === "publish") return "writes somewhere remote (not this machine)";
   if (verb === "gem" && firstArg === "push") return "writes somewhere remote (not this machine)";
   if (verb === "twine" && firstArg === "upload") return "writes somewhere remote (not this machine)";
+  if (verb === "gh") {
+    const words = subcommandWords(args);
+    const joined = words.join(" ");
+    if (words[0] === "api" && args.some((a) => a === "-X" || a.startsWith("--method")) && !args.some((a) => a === "GET" || a === "--method=GET" || a === "--method" )) return "writes somewhere remote (not this machine)";
+    if (/(release upload|release delete|pr merge|pr close|issue (close|delete|comment)|repo delete|gist delete)/.test(joined)) return "writes somewhere remote (not this machine)";
+    return undefined;
+  }
+  if (verb === "curl" || verb === "wget") {
+    const joined = args.join(" ");
+    if (/\s-T\s|--upload-file|-F\s|--form\s|-d\s|--data|--form-string|--data-raw|--data-binary|--data-urlencode|-X\s+(POST|PUT|PATCH|DELETE)\b|--request\s+(POST|PUT|PATCH|DELETE)\b/.test(` ${joined} `)) {
+      return "writes somewhere remote (not this machine)";
+    }
+  }
   return undefined;
 }
 
-/**
- * Installs, named per installer so "Always this kind" can never lump npm
- * with brew. System installers (apt/brew/gem) write outside any sandbox's
- * roots by design — those are sandbox-incompatible; userland installs run
- * sandboxed against the granted tool caches (sandbox.ts cacheRoots).
- */
-function installRisk(peeled: Peeled, sandboxed: boolean): Risk | undefined {
+function installRisk(peeled: Peeled): Risk | undefined {
+  // `python3 -m pip install …` / `-m venv …` peel to the module as verb.
+  if ((peeled.verb === "python" || peeled.verb === "python3" || peeled.verb === "py") && peeled.args[0] === "-m") {
+    const mod = peeled.args[1];
+    if (mod === "pip" || mod === "venv") return installRisk({ ...peeled, verb: mod, args: peeled.args.slice(2) });
+  }
   const { verb, args } = peeled;
   const words = subcommandWords(args);
   const first = words[0] ?? "";
   const second = words[1] ?? "";
   const userland = (): Risk => ({ reason: `installs software (${verb})`, scope: "local" });
-  // Sandbox-first: under the OS sandbox an exec-family fetch (`npx tsc`,
-  // `pnpm exec eslint`, `uvx …`) writes only to the granted (in ct_try,
-  // private) caches — the sandbox is the boundary for what it can write,
-  // so it is not an install to ask about. Judged only in the unsandboxed
-  // degraded mode, where nothing contains it. Real installs (`npm install`
-  // persisting into the tree's manifest/deps) stay judged either way.
+  const payload = (): Risk => ({ reason: `installs software (${verb})`, scope: "global" });
+  // --user / --system / --prefix outside the tree are scored as global so
+  // scope never claims "local" for an install that lands elsewhere.
+  const globalFlag =
+    args.includes("-g") || args.includes("--global") || args.includes("--user") || args.includes("--system") || args.some((a) => a.startsWith("--prefix"));
   const execFamily = verb === "npx" || verb === "bunx" || verb === "uvx" || ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && (first === "dlx" || first === "exec"));
-  if (execFamily) return sandboxed ? undefined : userland();
-  // Global/payload installs write their binaries outside the tree and
-  // outside every granted cache root (~/.cargo/bin, ~/go/bin): like the
-  // system installers below they are sandbox-incompatible — approved,
-  // they run unwrapped and named, never approved-then-EPERM.
-  const payload = (): Risk => ({ reason: `installs software (${verb})`, sandboxIncompatible: true, scope: "global" });
-  const globalFlag = args.includes("-g") || args.includes("--global");
+  if (execFamily) return userland();
   if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci"].includes(first)) return globalFlag ? payload() : userland();
-  if ((verb === "pip" || verb === "pip3") && first === "install") return userland();
-  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add" || first === "sync")) return userland();
-  // `python -m venv …` peels to the venv module as verb: creating an
-  // environment is an install (it writes a whole tree the gate then
-  // links), and `uv sync` above is its modern spelling.
+  if ((verb === "pip" || verb === "pip3") && first === "install") return globalFlag ? payload() : userland();
+  if (verb === "uv" && ((first === "pip" && second === "install") || first === "add" || first === "sync" || first === "tool" )) return globalFlag ? payload() : userland();
+  if (verb === "pipx" && first === "install") return payload();
   if (verb === "venv") return userland();
   if (verb === "poetry" && (first === "add" || first === "install")) return userland();
   if (verb === "cargo" && first === "add") return userland();
   if (verb === "cargo" && first === "install") return payload();
   if (verb === "go" && first === "install") return payload();
+  if (verb === "deno" && (first === "install" || first === "add")) return globalFlag ? payload() : userland();
   if ((verb === "apt" || verb === "apt-get" || verb === "brew" || verb === "gem") && first === "install") {
-    return { reason: `installs software (${verb})`, sandboxIncompatible: true, scope: "system" };
+    return { reason: `installs software (${verb})`, scope: "system" };
   }
-  if (verb === "dnf" || verb === "yum" || verb === "pacman") {
-    if (["install", "add"].includes(first) || args.includes("-S")) return { reason: `installs software (${verb})`, sandboxIncompatible: true, scope: "system" };
+  if ((verb === "dnf" || verb === "yum" || verb === "pacman") && (["install", "add"].includes(first) || args.includes("-S"))) {
+    return { reason: `installs software (${verb})`, scope: "system" };
   }
   return undefined;
 }
 
-const INLINE_WRITE_TOKENS = /writeFile|createWriteStream|appendFile|writeFileSync|appendFileSync|\bopen\s*\(|write_text|write_bytes|os\.remove|shutil\.|mkdir|rmSync|unlink|renameSync|File\.write|IO\.write/;
-
-function inlineWriteReason(peeled: Peeled): string | undefined {
-  if (!["node", "nodejs", "python", "python3", "ruby", "php"].includes(peeled.verb)) return undefined;
-  const hasCodeFlag = peeled.args.some((a) => a === "-e" || a === "-c" || a === "-p" || a === "--eval" || a === "-pe");
-  if (!hasCodeFlag) return undefined;
-  if (INLINE_WRITE_TOKENS.test(peeled.args.join(" "))) return "runs inline code that writes files, whose targets cannot be read from the text";
-  return undefined;
-}
-
-/** Non-option operands of a writer/package-manager invocation, `--` respected. */
-function operands(args: string[]): string[] {
-  const out: string[] = [];
-  let afterDashes = false;
-  for (const a of args) {
-    if (!afterDashes && a === "--") {
-      afterDashes = true;
-    } else if (!afterDashes && a.startsWith("-") && a.length > 1) {
-      continue;
-    } else {
-      out.push(a);
-    }
-  }
-  return out;
-}
-
-/** Destination operands of a cp/mv/rsync-style invocation: the `-t`/`--target-directory` value, else the last operand. */
-function destinationOperand(args: string[]): string | undefined {
-  for (let k = 0; k < args.length; k++) {
-    const a = args[k];
-    if (a === "-t" || a === "--target-directory") return args[k + 1];
-    if (a.startsWith("--target-directory=")) return a.slice("--target-directory=".length) || undefined;
-    if (a === "--") break;
-  }
-  const ops = operands(args);
-  return ops.length > 0 ? ops[ops.length - 1] : undefined;
-}
-
-/** Files a `sed -i`/`perl -i` invocation edits: every operand after the script. */
-function inPlaceFiles(args: string[]): string[] {
-  const inPlace = args.some((a) => a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place="));
-  if (!inPlace) return [];
-  const files: string[] = [];
-  let scriptSeen = false;
-  for (let k = 0; k < args.length; k++) {
-    const a = args[k];
-    if (a === "-e" || a === "-f") {
-      scriptSeen = true;
-      k++;
-      continue;
-    }
-    if (!scriptSeen) {
-      if (a.startsWith("-")) continue;
-      scriptSeen = true;
-      continue;
-    }
-    if (!a.startsWith("-")) files.push(a);
-  }
-  return files;
-}
-
-/** Write targets named by one segment (destinations and removals, never read sources). */
-function writeTargetsFor(seg: Segment, peeled: Peeled): string[] {
-  const targets: string[] = [];
-  for (const r of seg.redirects) {
-    if ([">", ">>", "&>", "&>>"].includes(r.op) && r.target && !r.target.startsWith("&") && !/^\d+$/.test(r.target) && r.target !== "/dev/null") {
-      targets.push(r.target);
-    }
-  }
-  const { verb, args } = peeled;
-  if (verb === "tee") {
-    targets.push(...operands(args));
-  } else if (verb === "cp" || verb === "install") {
-    const dest = destinationOperand(args);
-    if (dest) targets.push(dest);
-  } else if (verb === "mv" || verb === "rm" || verb === "mkdir" || verb === "touch" || verb === "truncate" || verb === "chmod" || verb === "chown") {
-    targets.push(...operands(args));
-  } else if (verb === "ln") {
-    const dest = destinationOperand(args);
-    if (dest) targets.push(dest);
-  } else if (verb === "rsync") {
-    const dest = destinationOperand(args);
-    if (dest) targets.push(dest);
-  } else if (verb === "dd") {
-    for (const a of args) if (a.startsWith("of=")) targets.push(a.slice(3));
-  }
-  if (verb === "sed" || verb === "perl") targets.push(...inPlaceFiles(args));
-  if (verb === "find") {
-    const at = args.findIndex((a) => a === "-exec" || a === "-execdir");
-    if (at >= 0) {
-      const inner: string[] = [];
-      for (const a of args.slice(at + 1)) {
-        if (a === ";" || a === "+") break;
-        inner.push(a);
-      }
-      if (inner.length > 0) {
-        const innerPeeled = peelVerb(inner);
-        targets.push(...writeTargetsFor({ words: inner, redirects: [], heredoc: false, pipeToNext: false, subs: [], raw: inner.join(" ") }, innerPeeled));
-      }
-    }
-  }
-  return targets.filter((t) => t !== "" && t !== "/dev/null");
-}
-
-type WriteVerdict = "ok" | "outside" | "protected";
-
-/**
- * Judge a write target where its bytes land: symlinks followed, roots
- * resolved alike. A target inside a repository root but under its `.git` or
- * `.pi` is protected even though the root is writable — hooks, git config
- * and Contract's state are never a shell's to write. The temp roots are
- * exempt (a scratch copy's own `.git` is the scratch's), but a real
- * repository root wins over the exemption when a repo sits under the temp
- * directory: the first matching non-temp root decides.
- */
-function writeVerdict(target: string, cwd: string, roots: readonly string[]): WriteVerdict {
-  const absolute = landingPath(cwd, target);
-  if (absolute === "/dev/null") return "ok";
-  const under = (root: string) => absolute === root || absolute.startsWith(`${root}${path.sep}`);
-  const tempRootSet = new Set([fsRealTmp(), realPathOrSelf("/tmp")]);
-  for (const root of roots) {
-    const real = realPathOrSelf(root);
-    if (tempRootSet.has(real)) continue;
-    if (under(real)) return hasProtectedSegment(path.relative(real, absolute)) ? "protected" : "ok";
-  }
-  // A sibling checkout beside the project under a temp root is not
-  // scratch space, temp grant or no: only declared roots are writable.
-  if (inSiblingCheckout(absolute, cwd, roots)) return "outside";
-  if (roots.some((root) => tempRootSet.has(realPathOrSelf(root)) && under(realPathOrSelf(root)))) return "ok";
-  return under(fsRealTmp()) ? "ok" : "outside";
-}
-
-let cachedTmp: string | undefined;
-function fsRealTmp(): string {
-  cachedTmp ??= (() => {
-    try {
-      return fs.realpathSync(os.tmpdir());
-    } catch {
-      return os.tmpdir();
-    }
-  })();
-  return cachedTmp;
-}
-
-const UNREADABLE_TARGET = /[$`~*{?[]/;
-
-interface JudgeContext {
-  cwd: string;
-  writableRoots: readonly string[];
-  sandboxed: boolean;
-}
-
-const MUTATING_GIT_SUBS = new Set([
-  "add",
-  "commit",
-  "checkout",
-  "switch",
-  "reset",
-  "rebase",
-  "merge",
-  "cherry-pick",
-  "revert",
-  "rm",
-  "fetch",
-  "pull",
-  "gc",
-  "prune",
-  "repack",
-  "update-index",
-  "maintenance",
-]);
-
-/**
- * Git config keys the dialog may treat as routine: inert identity/format
- * preferences whose values never execute. The list is an allowlist, not a
- * denylist — the denylist missed whole executor families (`filter.*.smudge`
- * runs on checkout, `core.editor` in every interactive rebase, merge
- * drivers, external diff), each a persistence act that executed later in
- * the human's own terminal. Anything not provably inert is persistent.
- */
-const INERT_GIT_CONFIG_KEYS = new Set([
-  "user.name",
-  "user.email",
-  "init.defaultbranch",
-  "pull.rebase",
-  "pull.ff",
-  "fetch.prune",
-  "color.ui",
-  "color.diff",
-  "color.status",
-  "merge.conflictstyle",
-  "advice.detachedhead",
-]);
-
-function isInertGitConfigKey(key: string): boolean {
-  return INERT_GIT_CONFIG_KEYS.has(key);
-}
-
-/** Destructive-effect signature for dialog kind scopes: a kind grant for the reversible spelling must never resurrect the destructive one (`reset --soft` → `reset --hard`, a kind-scoped `clean -n`...). */
-function gitDestructive(sub: string, rest: readonly string[]): boolean {
-  if (rest.some((a) => a === "--hard")) return true;
-  if (sub === "clean" && rest.some((a) => /^-[a-z]*[fdx]/.test(a))) return true;
-  if ((sub === "checkout" || sub === "restore" || sub === "switch") && rest.includes("--")) return true;
-  if (sub === "stash" && ["push", "pop", "drop", "clear", "apply"].includes(gitSubSub(rest) || "push")) return true;
-  if (sub === "branch" && rest.some((a) => ["-d", "-D", "--delete"].includes(a) || /^-[dD]/.test(a))) return true;
-  return false;
-}
-
-/** First non-option word after a git subcommand (the sub-subcommand, e.g. `stash list`). */
-function gitSubSub(rest: readonly string[]): string {
-  return rest.find((a) => !a.startsWith("-")) ?? "";
-}
-
-/**
- * A git invocation that rewrites the index, worktree, refs or `.git/config`:
- * a sandbox cannot contain it (`.git` is denied there), so it must be
- * askable instead of dying with EPERM — judged before the sandboxed return.
- * Exempt inside a disposable temp copy (ct_try's scratch, cwd still known):
- * git there is the experiment, not the user's history. Sub-subcommand
- * aware: `stash list`, `tag -l`, `worktree list` and `clean -n` are reads,
- * and asking about them trains reflex approval of the real thing.
- */
-function mutatingGitReason(
-  peeled: Peeled,
-  state: JudgeState,
-  ctx: JudgeContext,
-): { reason: string; scope?: string } | undefined {
+function mutatingGitReason(peeled: Peeled, ctx: JudgeContext): Risk | undefined {
   if (peeled.verb !== "git") return undefined;
-  if (state.dirKnown) {
-    // Canonicalise via the parent (which exists) so a not-yet-created
-    // scratch leaf still compares equal to its temp root.
-    const cwd = path.join(landingPath(path.dirname(ctx.cwd), "."), path.basename(ctx.cwd));
-    if (tempRoots().some((t) => cwd === t || cwd.startsWith(`${t}${path.sep}`))) return undefined;
-  }
-  const { sub, rest } = gitSubcommand(peeled.args);
-  // Effect-scoped kind: the dialog's "always this kind" memory keys on
-  // this scope, so a grant for git-reset-normal never resurrects
-  // git-reset-destructive (`--hard`), and `config` grants name their key
-  // class below.
-  const gitState = (what: string): { reason: string; scope: string } => ({
+  const { sub, rest, effectiveDir } = gitSubcommand(peeled.args);
+  // Disposable-copy exemption (ct_try scratch): git there is the experiment.
+  // Keyed on the *effective* repo dir — `-C`/`--git-dir`/`--work-tree`/
+  // `env -C` redirections are resolved, so `git -C /real/repo reset --hard`
+  // from a scratch cwd is judged like the destructive command it is.
+  const eff = peeled.chdirTo ?? effectiveDir;
+  // Canonicalise via the parent (which exists) so a not-yet-created scratch
+  // leaf still compares equal to its temp root (/var vs /private/var).
+  const effAbs = eff ? landingPath(ctx.cwd, eff) : landingPath(path.dirname(ctx.cwd), path.basename(ctx.cwd));
+  // Exempt only in disposable temp (a scratch copy): the builder's own repo
+  // is a writable root but its git state is the human's history — judged.
+  const exempt = underAny(effAbs, tempRoots()) !== undefined;
+  // `git config --global` and friends act outside any repo: never exempt.
+  const outsideRepo = rest.some((a) => ["--global", "--system", "--file"].includes(a) || a.startsWith("--file="));
+  if (exempt && !outsideRepo) return undefined;
+  const gitState = (what: string): Risk => ({
     reason: `modifies git state in the repository (${what})`,
     scope: `${sub}:${gitDestructive(sub, rest) ? "destructive" : "normal"}`,
   });
@@ -1717,15 +1025,8 @@ function mutatingGitReason(
     const mutating =
       rest.some((a) => ["--unset", "--unset-all", "--remove-section", "--rename-section", "--add"].includes(a)) || nonOpts.length >= 2;
     if (!mutating) return undefined;
-    // Persistent/executing keys are a hard class, never kind-eligible: one
-    // "always" for `user.email` must not auto-approve `core.hooksPath`
-    // (runs on the human's next terminal git command, outside any session)
-    // or a shell alias. Distinct reason, outside every soft prefix. Only
-    // allowlisted inert keys reach the soft reason; a `--global`/`--file`
-    // target is outside this repository entirely and always hard.
     const key = (nonOpts[0] ?? "").toLowerCase();
-    const outsideRepo = rest.some((a) => ["--global", "--system", "--file", "--worktree"].includes(a));
-    if (outsideRepo || !isInertGitConfigKey(key)) {
+    if (outsideRepo || !INERT_GIT_CONFIG_KEYS.has(key)) {
       return { reason: `sets persistent git config ${key || "(global)"} (executes on future git commands)` };
     }
     return { reason: "writes into a repository's .git/config (git config)", scope: "config:repo-inert" };
@@ -1734,8 +1035,8 @@ function mutatingGitReason(
     return gitState("git branch");
   }
   if (sub === "stash") {
-    // Bare `git stash` pushes; list/show are reads.
-    return ["list", "show"].includes(gitSubSub(rest)) ? undefined : gitState("git stash");
+    const ss = rest.find((a) => !a.startsWith("-")) ?? "";
+    return ["list", "show"].includes(ss) ? undefined : gitState("git stash");
   }
   if (sub === "clean") {
     const dryRun = rest.some((a) => a === "--dry-run" || /^-[a-z]*n/.test(a));
@@ -1749,301 +1050,185 @@ function mutatingGitReason(
     return rest.some((a) => !a.startsWith("-")) ? gitState("git tag") : undefined;
   }
   if (sub === "worktree") {
-    return gitSubSub(rest) === "list" ? undefined : gitState("git worktree");
+    const ss = rest.find((a) => !a.startsWith("-")) ?? "";
+    return ss === "list" ? undefined : gitState("git worktree");
   }
   if (sub === "remote") {
-    return ["update", "prune", "set-head", "rename"].includes(gitSubSub(rest)) ? gitState("git remote") : undefined;
+    const ss = rest.find((a) => !a.startsWith("-")) ?? "";
+    return ["update", "prune", "set-head", "rename"].includes(ss) ? gitState("git remote") : undefined;
   }
   if (sub === "submodule") {
-    return ["update", "sync", "init"].includes(gitSubSub(rest)) ? gitState("git submodule") : undefined;
+    const ss = rest.find((a) => !a.startsWith("-")) ?? "";
+    return ["update", "sync", "init"].includes(ss) ? gitState("git submodule") : undefined;
   }
   return MUTATING_GIT_SUBS.has(sub) ? gitState(`git ${sub}`) : undefined;
 }
 
-/**
- * The payload of a `bash -c '<payload>'` segment: the word after a
- * `-c`-carrying flag cluster (`-c`, `-lc`, `-cl`), or attached to it.
- * One extraction for the main judge and the env-leak walker alike.
- */
-function shellPayload(peeled: Peeled): string | undefined {
-  for (let i = 0; i < peeled.args.length; i++) {
-    const a = peeled.args[i];
-    if (/^-[a-z]*c$/.test(a)) return peeled.args[i + 1];
-    const attached = /^-([a-z]*c)(.+)$/.exec(a);
-    if (attached && !/^-[a-z]*$/.test(attached[2])) return attached[2];
-  }
-  return undefined;
-}
-
-/**
- * The root (and repo-relative path) a target lands in, roots canonicalised
- * like `writeVerdict`: the first root containing the landing path wins.
- */
-function landingUnderRoot(target: string, ctx: JudgeContext): { root: string; rel: string } | undefined {
-  const absolute = landingPath(ctx.cwd, target);
-  for (const r of ctx.writableRoots) {
-    const real = realPathOrSelf(r);
-    if (absolute === real || absolute.startsWith(`${real}${path.sep}`)) return { root: real, rel: path.relative(real, absolute) };
-  }
-  return undefined;
-}
-
-/**
- * A shell write landing in an install tree (node_modules/.venv/…): the
- * sandbox allows it (the tree is inside the writable root), the gate
- * links the real installs into its copy — so the write proves the gate
- * against patched library code, moves no changed file or tree hash, and
- * evaporates on the next fresh install. Judged before the sandboxed
- * return, like mutating git; spellings the text cannot read (variables,
- * globs) are left to the sandbox deny roots for non-installer commands.
- */
-function installTargetReason(seg: Segment, peeled: Peeled, ctx: JudgeContext): string | undefined {
-  for (const target of writeTargetsFor(seg, peeled)) {
-    if (UNREADABLE_TARGET.test(target)) continue;
-    const under = landingUnderRoot(target, ctx);
-    if (under && hasInstallSegment(under.rel)) {
-      return `writes into installed dependencies (${target}), which the gate links rather than copies — the change would prove the gate against edited library code and never ship`;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Hard-link creation judged by where its *source* lands: a non-symlink
- * `ln`/`cp -l` from outside the writable roots (or from an install tree,
- * whose entries are hardlinks into a shared store) shares an inode the
- * sandbox cannot see — seatbelt matches paths, and a later write through
- * the link overwrites the outside file's bytes. Sandbox-incompatible:
- * approved, it runs unwrapped and named, never wrapped-and-escaped.
- */
-function hardlinkReason(_seg: Segment, peeled: Peeled, ctx: JudgeContext): string | undefined {
-  const { verb, args } = peeled;
-  const isLink = verb === "ln" || (verb === "cp" && args.some((a) => a === "--link" || /^-{1,2}[a-zA-Z]*l/.test(a) && !a.startsWith("--")));
-  if (!isLink) return undefined;
-  if (verb === "ln" && args.some((a) => a === "--symbolic" || (/^-{1,2}[a-zA-Z]*s/.test(a) && !a.startsWith("--")))) return undefined;
-  const ops = operands(args);
-  const hasTargetOpt = args.some((a) => a === "-t" || a === "--target-directory" || a.startsWith("--target-directory="));
-  const sources = hasTargetOpt ? ops : ops.slice(0, -1);
-  for (const src of sources) {
-    if (UNREADABLE_TARGET.test(src)) {
-      return `creates a hard link from a path that cannot be read from the text (${src})`;
-    }
-    const verdict = writeVerdict(src, ctx.cwd, ctx.writableRoots);
-    const under = landingUnderRoot(src, ctx);
-    if (verdict !== "ok" || (under && hasInstallSegment(under.rel))) {
-      return `creates a hard link to ${src}, whose inode is shared with files outside this change's control, so later writes through the link would modify them`;
-    }
-  }
-  return undefined;
-}
-
-/** Absolute/~ operands and path-flag values of a swift invocation landing outside the writable roots. */
-function swiftOperandOutside(args: readonly string[], ctx: JudgeContext): boolean {
-  const pathFlags = new Set(["--package-path", "--build-path", "--scratch-path", "--cache-path", "--config-path", "--toolchain"]);
-  const check = (tok: string): boolean => {
-    const clean = tok.replace(/["']+$/, "");
-    if (!clean || clean.startsWith("-") || clean.includes("://")) return false;
-    if (!clean.startsWith("/") && !clean.startsWith("~")) return false;
-    return landingUnderRoot(clean, ctx) === undefined;
-  };
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (check(a)) return true;
-    const eq = /^--[\w-]+=(.+)$/.exec(a);
-    if (eq && pathFlags.has(a.slice(0, a.indexOf("="))) && landingUnderRoot(eq[1], ctx) === undefined) return true;
-    if (pathFlags.has(a) && args[i + 1] && landingUnderRoot(args[i + 1], ctx) === undefined) return true;
-  }
-  return false;
-}
-
-function judgeSegment(seg: Segment, peeled: Peeled, state: JudgeState, ctx: JudgeContext): Risk | undefined {
-  trackAssignments(seg, peeled, state);
-  if (peeled.invalid) return undefined;
+function judgeSegment(seg: Segment, ctx: JudgeContext): Risk | undefined {
+  const peeled = peelVerb(seg.words);
   if (peeled.unreadableVerb) {
     return { reason: `runs a command named by a variable or substitution (${peeled.verbWord}), whose identity cannot be read from the text` };
   }
-  if (peeled.elevation) return { reason: "uses sudo", sandboxIncompatible: true };
+  if (peeled.elevation) return { reason: "uses sudo" };
   const allWords = [...seg.words, ...seg.redirects.map((r) => r.target ?? "")];
-  if (allWords.some(isCredentialWord)) return { reason: "touches a credential file" };
-  const leak = envLeakForSegment(seg, peeled, state);
-  if (leak) return { reason: leak };
+  // Credential paths judged where bytes land (symlink aliases included) —
+  // the shell judge uses the same landing rule as the read tools.
+  if (allWords.some((w) => w && (isCredentialWord(w) || namesCredentialFile(ctx.cwd, w)))) {
+    return { reason: "touches a credential file" };
+  }
+  // Text-as-code executors: the payload is the command; a human sees it.
+  if (peeled.verb === "eval") return { reason: "evaluates code supplied as text (eval)" };
+  if (peeled.verb === "source" || peeled.verb === ".") return { reason: "sources a file as shell code (source)" };
+  const payload = shellPayload(peeled);
+  if (payload !== undefined && (SHELL_VERBS.has(peeled.verb) || peeled.payload !== undefined)) {
+    // Shells: judge the payload as its own command list; a clean payload
+    // (`bash -c 'cargo test'`) stays unasked, a judged one propagates.
+    const inner = judgeList(parseSegments(payload), ctx);
+    if (inner) return inner;
+  }
+  if (peeled.verb === "osascript") {
+    return { reason: "runs a script through osascript, which executes commands in other applications" };
+  }
+  if (INTERPRETERS.has(peeled.verb)) {
+    const hasCodeFlag = peeled.args.some((a) => a === "-e" || a === "-c" || a === "-r" || a === "--eval" || a === "-pe" || (a.startsWith("-e") && a.length > 2 && !a.startsWith("--")) );
+    const denoEval = peeled.verb === "deno" && peeled.args[0] === "eval";
+    const nodePrint = peeled.verb === "node" && peeled.args.some((a) => a === "-p" || a === "--print");
+    if (hasCodeFlag || denoEval || nodePrint || seg.heredoc) return { reason: `runs inline code supplied as a command-line payload (${peeled.verb})` };
+  }
+  if (seg.heredoc && (SHELL_VERBS.has(peeled.verb) || INTERPRETERS.has(peeled.verb))) {
+    return { reason: "reads its script from stdin, which cannot be judged from the text" };
+  }
+  // Bare environment printing (the spawn env is already scrubbed; this
+  // names the deliberate act, not a derivation model).
+  if (peeled.verb === "env" && peeled.args.every((a) => ASSIGNMENT.test(a))) {
+    return { reason: "would print the environment (which may include credentials)" };
+  }
+  if (peeled.verb === "printenv" && (peeled.args.length === 0 || peeled.args.some((a) => /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL|PRIVATE_?KEY|DATABASE_URL|DATABASE_URI|DB_URL|DSN)/i.test(a)))) {
+    return { reason: "would print the environment (which may include credentials)" };
+  }
+  if ((peeled.verb === "echo" || peeled.verb === "printf") && peeled.args.some((a) => /\$\{?\s*[A-Za-z_]*?(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)|DATABASE_URL|DATABASE_URI/.test(a))) {
+    return { reason: "would print a credential variable" };
+  }
+  if ((peeled.verb === "export" || peeled.verb === "declare" || peeled.verb === "typeset") && peeled.args.length === 0) {
+    return { reason: "would print the environment (which may include credentials)" };
+  }
   const remote = remoteReason(peeled);
   if (remote) return { reason: remote };
-  const install = installRisk(peeled, ctx.sandboxed);
+  const gitMut = mutatingGitReason(peeled, ctx);
+  if (gitMut) return gitMut;
+  const install = installRisk(peeled);
   if (install) return install;
-  // SwiftPM sandboxes its own manifest compilation; nested sandbox-exec
-  // always fails, so swift builds cannot run inside Contract's sandbox.
-  // The unwrap is operand-confined: a swift invocation aimed at a path
-  // outside the writable roots (the asking context routinely carries
-  // absolute project paths) is a hard risk outside the self-sandboxing
-  // pass, never an unwrapped run against the real tree.
-  if (peeled.verb === "swift" && ["build", "test", "run"].includes(subcommandWords(peeled.args)[0] ?? "")) {
-    if (swiftOperandOutside(peeled.args, ctx)) return { reason: "swift targets a path outside the writable roots" };
-    return { reason: "runs a self-sandboxing toolchain (swift)", sandboxIncompatible: true };
-  }
-  // osascript executes in other applications (AppleEvents to Terminal,
-  // Finder, System Events): the sandbox being escaped is not ours to
-  // contain, so it is judged like sudo — hard, and sandbox-incompatible
-  // (approved runs unwrapped and named; unattended contexts never reach
-  // it, between this judge and the profile's process-exec deny).
-  if (peeled.verb === "osascript") {
-    return { reason: "runs a script through osascript, which executes outside the sandbox", sandboxIncompatible: true };
-  }
-  if (SHELL_VERBS.has(peeled.verb)) {
-    const stdinRedirect = seg.redirects.some((r) => r.op === "<" && r.target && r.target !== "/dev/null");
-    if (seg.heredoc || stdinRedirect) return { reason: "reads its script from stdin, which cannot be judged from the text" };
-    if (seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
-      return { reason: "pipes a downloaded script into a shell" };
-    }
-    // `bash -c '<payload>'` is a whole second command line in one word:
-    // judge it with the same judge (recursion, not new spellings), or
-    // every non-write class — sudo, push, env printing, `curl | sh` —
-    // sails through a wrapper word.
-    const payload = shellPayload(peeled);
-    if (payload) {
-      // Exec-import: the child inherits exported variables plus this
-      // segment's env-overlay sets (they are in the child's env by
-      // construction); shell-local tracked vars never reach it.
-      const payloadEnv = new Map([...state.env].filter(([k]) => state.exported?.has(k) || state.overlayTouched?.has(k)));
-      const inner = judgeList(
-        parseSegments(payload),
-        { dirKnown: true, env: payloadEnv, envCleared: state.envCleared, imported: new Set(payloadEnv.keys()) },
-        ctx,
-      );
+  // `find … -exec cmd …`: judge the exec'd command as its own segment.
+  if (peeled.verb === "find") {
+    const execAt = peeled.args.findIndex((a) => a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir");
+    if (execAt >= 0) {
+      const innerWords = peeled.args.slice(execAt + 1).filter((a) => a !== ";" && a !== "+");
+      const inner = judgeSegment({ words: innerWords, redirects: [], heredoc: false, pipeToNext: false, subs: [] }, ctx);
       if (inner) return inner;
     }
+    const fileWriters = peeled.args.filter((a) => ["-delete", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(a));
+    if (fileWriters.length > 0) {
+      const at = peeled.args.indexOf(fileWriters[0]);
+      const target = peeled.args[at + 1];
+      if (target && !target.startsWith("-")) {
+        const hit = judgeWriteTarget(target, ctx);
+        if (hit) return hit;
+      } else {
+        return { reason: `writes via find ${fileWriters[0]} at a path that cannot be read from the text` };
+      }
+    }
   }
-  if (peeled.verb === "eval" && seg.subs.some((list) => list.length > 0 && ["curl", "wget"].includes(basenameOf(list[0].words.find((w) => !ASSIGNMENT.test(w)) ?? "")))) {
-    return { reason: "pipes a downloaded script into a shell" };
+  // Hard-link creation from a source outside the writable roots (or inside
+  // installed dependencies) shares an inode with files the change does not
+  // own — editing the link later would rewrite the source. Symbolic links
+  // share nothing and stay path-judged only.
+  {
+    const hardlinkCreate =
+      (peeled.verb === "ln" && !peeled.args.some((a) => a === "-s" || a === "--symbolic" || /^-[a-zA-Z]*s/.test(a))) ||
+      (peeled.verb === "cp" && peeled.args.some((a) => a === "-l" || (!a.startsWith("--") && /^-[a-zA-Z]*l/.test(a))));
+    if (hardlinkCreate) {
+      const operands = peeled.args.filter((a) => !a.startsWith("-") || a === "-");
+      for (const src of operands.slice(0, -1)) {
+        if (writeVerdict(src, ctx) !== "ok") return { reason: `creates a hard link to ${src}, sharing its inode (${src})` };
+      }
+    }
   }
-  const gitMut = mutatingGitReason(peeled, state, ctx);
-  if (gitMut) return { reason: gitMut.reason, ...(gitMut.scope ? { scope: gitMut.scope } : {}), sandboxIncompatible: true };
-  // Install trees and hard links: both live inside the writable roots,
-  // so the sandbox happily allows them — and both defeat the gate's
-  // changed-file evidence (linked installs, shared inodes). Judged
-  // before the sandboxed return, like mutating git.
-  const installHit = installTargetReason(seg, peeled, ctx);
-  if (installHit) return { reason: installHit };
-  const hardlinkHit = hardlinkReason(seg, peeled, ctx);
-  if (hardlinkHit) return { reason: hardlinkHit, sandboxIncompatible: true };
-  // Egress is judged before the sandboxed return: the attended profiles
-  // keep the network open, so a remote write must reach the human exactly
-  // as it does unsandboxed (rsync to a remote destination is a remote
-  // write wherever it lands).
-  if (peeled.verb === "rsync") {
-    const dest = destinationOperand(peeled.args);
-    if (dest && /^[^/\s]+:/.test(dest)) return { reason: "writes somewhere remote (not this machine)" };
+  // Reading *from* installed dependencies as a copy/link source is judged
+  // like writing into them: the copy would otherwise launder library bytes
+  // into source (and hardlink the two together).
+  if (peeled.verb === "cp" || peeled.verb === "mv" || peeled.verb === "ln" || peeled.verb === "install") {
+    const operands = peeled.args.filter((a) => !a.startsWith("-") || a === "-");
+    const sources = operands.slice(0, -1);
+    for (const src of sources) {
+      if (writeVerdict(src, ctx) === "install") return { reason: `writes into installed dependencies (${src})` };
+    }
   }
-  if (ctx.sandboxed) return undefined;
-  const inline = inlineWriteReason(peeled);
-  if (inline) return { reason: inline };
-  const targets = writeTargetsFor(seg, peeled);
-  for (const target of targets) {
-    if (UNREADABLE_TARGET.test(target)) {
-      return { reason: `writes to a path spelled with a variable or glob (${target})` };
-    }
-    if (!state.dirKnown && !path.isAbsolute(target)) {
-      return { reason: `writes to a relative path after cd, whose directory is unknown (${target})` };
-    }
-    const verdict = writeVerdict(target, ctx.cwd, ctx.writableRoots);
-    if (verdict === "protected") {
-      return { reason: `writes into a repository's .git or .pi (${target})` };
-    }
-    if (verdict === "outside") {
-      return { reason: `writes outside the allowed folders (${target})` };
-    }
+  // Literal write destinations (redirects + writer-verb operands).
+  for (const target of writeTargetsFor(peeled, seg)) {
+    if (!target || target === "/dev/null") continue;
+    const hit = judgeWriteTarget(target, ctx);
+    if (hit) return hit;
+  }
+  // Substitutions are commands of their own, judged recursively.
+  for (const sub of seg.subs) {
+    const inner = judgeList(parseSegments(sub), ctx);
+    if (inner) return inner;
   }
   return undefined;
 }
 
-/**
- * Every segment's risk, in order. Judging stops at no segment: the
- * first risk used to be the only one ever reached, so a benign first
- * segment (git add, swift build) hid a push, a sudo or an env dump
- * behind it — through the dialog headline, the kind memory, the
- * sandbox-unwrap decision and ct_try's refusal alike.
- */
-function collectRisks(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk[] {
-  const risks: Risk[] = [];
-  let prevVerb = "";
-  let prevPipe = false;
-  for (const seg of segments) {
-    const peeled = peelVerb(seg.words);
-    // Pipe into a shell: the previous segment's output is this one's stdin.
-    if (prevPipe && (prevVerb === "curl" || prevVerb === "wget") && SHELL_VERBS.has(peeled.verb)) {
-      risks.push({ reason: "pipes a downloaded script into a shell" });
-    }
-    const preEnv = new Map(state.env);
-    const preExported = state.exported ? new Set(state.exported) : undefined;
-    const preDeclared = state.declared ? new Set(state.declared) : undefined;
-    const preImported = state.imported ? new Set(state.imported) : undefined;
-    const preCleared = state.envCleared;
-    const risk = judgeSegment(seg, peeled, state, ctx);
-    if (risk) risks.push(risk);
-    if (peeled.chdir || ["cd", "pushd", "popd"].includes(peeled.verb)) state.dirKnown = false;
-    // Substitutions expand in the caller — before this segment's
-    // leading assignments and env overlay apply — so they judge from
-    // the pre-segment snapshot, exported/declared/cleared included (a
-    // forked subshell keeps all three; verified against bash).
-    // (Payloads are different: child processes that DO see the overlay
-    // but import only exported vars, judged inside judgeSegment.)
-    for (const sub of seg.subs) {
-      risks.push(
-        ...collectRisks(
-          sub,
-          {
-            dirKnown: true,
-            env: new Map(preEnv),
-            exported: preExported ? new Set(preExported) : undefined,
-            declared: preDeclared ? new Set(preDeclared) : undefined,
-            imported: preImported ? new Set(preImported) : undefined,
-            envCleared: preCleared,
-          },
-          ctx,
-        ),
-      );
-    }
-    // The segment's env overlay ends here: later segments see the
-    // shell state as it was before this segment's `env` wrapper ran.
-    restoreOverlay(state);
-    prevVerb = peeled.verb;
-    prevPipe = seg.pipeToNext;
-  }
-  return risks;
+function isExecutorVerb(verb: string): boolean {
+  return SHELL_VERBS.has(verb) || INTERPRETERS.has(verb);
 }
 
-/**
- * The one verdict for a whole command line: every distinct reason
- * named (segment order), sandbox-incompatible when any segment cannot
- * run inside the sandbox. A single-risk command reads exactly as it
- * did before aggregation existed.
- */
-function judgeList(segments: Segment[], state: JudgeState, ctx: JudgeContext): Risk | undefined {
-  const all = collectRisks(segments, state, ctx);
-  if (all.length === 0) return undefined;
-  // Flatten nested aggregates (a `bash -c` payload judges through this
-  // same function and returns one joined Risk): re-joining here would
-  // re-hide the inner segments from every reasons[] consumer — the
-  // dialog conjunction and ct_try's all-swift pass both defeated by
-  // `bash -c 'swift build; sudo true'`.
-  const reasons = [...new Set(all.flatMap((r) => r.reasons ?? [r.reason]))];
-  const scopes = [...new Set(all.flatMap((r) => r.scopes ?? (r.scope ? [r.scope] : [])))];
-  const top = segments.length === 1 ? segments[0] : undefined;
-  const simple = Boolean(
-    top && !top.pipeToNext && !top.heredoc && top.subs.every((s) => s.length === 0) && all.every((r) => r.simple !== false),
-  );
+/** Judge a segment list (one command line): aggregate every segment's risks. */
+function judgeList(segments: Segment[], ctx: JudgeContext): Risk | undefined {
+  const risks: Risk[] = [];
+  let fetched = false;
+  let inPipeline = false;
+  let curCwd = ctx.cwd;
+  for (const seg of segments) {
+    const peeled = peelVerb(seg.words);
+    if (fetched && inPipeline && isExecutorVerb(peeled.verb)) {
+      risks.push({ reason: "pipes a downloaded script into a shell" });
+    }
+    if (FETCH_VERBS.has(peeled.verb)) fetched = true;
+    inPipeline = seg.pipeToNext;
+    if (!seg.pipeToNext) fetched = false;
+    const risk = judgeSegment(seg, { ...ctx, cwd: curCwd });
+    if (risk) risks.push(risk);
+    // A literal `cd <dir>` moves the landing place of later segments.
+    if (peeled.verb === "cd") {
+      const dest = peeled.args.find((a) => !a.startsWith("-"));
+      if (dest && dest !== "-" && !dest.includes("$")) curCwd = landingPath(curCwd, dest);
+    }
+  }
+  if (risks.length === 0) return undefined;
+  const reasons = [...new Set(risks.flatMap((r) => r.reasons ?? [r.reason]))];
+  const scopes = [...new Set(risks.flatMap((r) => [r.scope, ...(r.scopes ?? [])].filter((s): s is string => Boolean(s))))];
+  const simple =
+    segments.length === 1 &&
+    !segments[0].pipeToNext &&
+    segments[0].subs.length === 0 &&
+    !segments[0].heredoc &&
+    shellPayload(peelVerb(segments[0].words)) === undefined;
   return {
     reason: reasons.join("; "),
     reasons,
-    ...(scopes.length > 0 ? { scopes } : {}),
-    ...(all.some((r) => r.sandboxIncompatible) ? { sandboxIncompatible: true } : {}),
+    ...(scopes.length > 0 ? { scopes, scope: scopes[0] } : {}),
     simple,
   };
 }
 
+/**
+ * The one rule for which shell commands need a human (or are refused in a
+ * scratch run). See the module header for what this deliberately does not
+ * claim: it is a hard-class table over shell text on a trusted machine,
+ * not a sandbox and not a proof.
+ */
 export function commandRisk(command: string, options: RiskOptions): Risk | undefined {
   if (hasHiddenControl(command)) return { reason: "contains hidden control or bidi characters" };
-  const ctx: JudgeContext = { cwd: options.cwd, writableRoots: options.writableRoots, sandboxed: options.sandboxed ?? false };
-  const state: JudgeState = { dirKnown: true, env: new Map() };
-  return judgeList(parseSegments(command), state, ctx);
+  const ctx: JudgeContext = { cwd: options.cwd, writableRoots: options.writableRoots };
+  return judgeList(parseSegments(command), ctx);
 }
+

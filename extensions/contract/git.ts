@@ -21,7 +21,7 @@ export interface ShellResult {
 /**
  * The directory names that are a project's Python environment, wherever
  * they sit at a repo root. The one inventory: stack detection picks an
- * interpreter from exactly these, and copy mirroring (`linkInstalls`)
+ * interpreter from exactly these, and copy mirroring (`mirrorInstalls`)
  * mirrors exactly these per entry — detection must never name an
  * interpreter the copy does not carry.
  */
@@ -276,7 +276,7 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
   }
   const changed = new Set<string>();
   // --no-renames everywhere Contract diffs: a rename must surface as
-  // deletion + addition, or weakening accounting and the commit offer
+  // deletion + addition, or the commit offer
   // would pair the old path away and never see either side of the move.
   for (const file of await gitListed(cwd, ["diff", "--name-only", "--no-renames", "-z", baseSha])) changed.add(file);
   for (const file of await gitListed(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])) changed.add(file);
@@ -300,6 +300,11 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
       const stat = fs.lstatSync(at);
       const mode = stat.isSymbolicLink() ? "120000" : (stat.mode & 0o111) !== 0 ? "100755" : "100644";
       if (mode !== baseEntry.mode) continue;
+      // One safe reader: only a regular file (size-capped) is read whole. A
+      // FIFO/socket/device at a tracked path would block readFileSync forever
+      // (synchronously — Esc/deadlines frozen), and a multi-GB file would OOM;
+      // both simply stay "changed" (fail closed toward judging/committing).
+      if (!stat.isSymbolicLink() && (!stat.isFile() || stat.size > 64 * 1024 * 1024)) continue;
       const bytes = stat.isSymbolicLink() ? Buffer.from(fs.readlinkSync(at)) : fs.readFileSync(at);
       if (blobId(bytes) === baseEntry.blob) changed.delete(file);
     } catch {
@@ -537,11 +542,11 @@ export function hasProtectedSegment(repoRelPath: string): boolean {
 
 /**
  * Directory segments that hold installed dependencies, never contract
- * source: the gate links (never copies) them, so an edit there proves the
- * gate against edited library code and then never ships. The one list
- * behind the file-tool guard (build.ts), the shell judge (risk.ts) and
- * the sandbox deny roots (sandbox.ts) — three derivations of one fact
- * drifted into three different answers before.
+ * source: installs are excluded from the gate's changed set, so an edit
+ * there proves the gate against edited library code and then never
+ * ships. The one list behind the file-tool guard (build.ts) and the
+ * shell judge (risk.ts) — two derivations of one fact drifted into two
+ * different answers before.
  */
 export const INSTALL_SEGMENTS: readonly string[] = ["node_modules", ".venv", "venv", "env", "site-packages"];
 
@@ -555,7 +560,7 @@ export function hasInstallSegment(repoRelPath: string): boolean {
  * cache roots). The canonical macOS Poetry user has no in-tree venv at
  * all — detection and copy mirroring share this one derivation so the
  * interpreter a copy carries is the one detection names. Evidence-only
- * until mirroring carries it; `linkInstalls` mirrors it in as `.venv`.
+ * until mirroring carries it; `mirrorInstalls` mirrors it in as `.venv`.
  */
 export function poetryVenvRootFor(dirAbs: string): string | undefined {
   const project = path.basename(dirAbs).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -634,14 +639,6 @@ export async function readAt(cwd: string, sha: string, rel: string): Promise<str
   return exitCode === 0 ? stdout : null;
 }
 
-/**
- * Link every `node_modules` under `src` (depth-limited) into `dest` at the same path.
- * With `remap` (real root → scratch mirror), installs are mirrored per
- * entry instead: absolute links pointing at a real root are repointed at
- * its scratch mirror, and `.pth` files are copied with root prefixes
- * rewritten — otherwise a linked install resolves editable code back in
- * the real tree and the copy answers about the wrong code.
- */
 /**
  * Claim a directory for a bounded walk by real path, inside the root:
  * the first logical path to a real directory wins, later paths to the
@@ -737,86 +734,176 @@ export function venvRootRels(src: string): string[] {
   return [...new Set(out)];
 }
 
-export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<string, string>): void {
-  const mirrorEntry = (from: string, to: string): void => {
-    try {
+/**
+ * Mirror every `node_modules` under `src` (depth-limited) into `dest` at the same path.
+ * With `remap` (real root → scratch mirror), installs are mirrored per
+ * entry instead: absolute links pointing at a real root are repointed at
+ * its scratch mirror, and `.pth` files are copied with root prefixes
+ * rewritten — otherwise a linked install resolves editable code back in
+ * the real tree and the copy answers about the wrong code.
+ *
+ * Entries are CLONED (COW copy), never symlinked at the real tree:
+ * Contract runs no OS sandbox, so a symlink into the real install would
+ * let judged code read — and write — the developer's actual
+ * dependencies, and a gate PASS could rest on tampered library code
+ * that never ships. Clones make the copy's installs its own (APFS/
+ * reflink filesystems make this near-free; elsewhere it is a plain
+ * copy). Links that stay inside the mirrored tree are recreated;
+ * links escaping it (absolute store links, interpreter binaries) are
+ * dereferenced and cloned at the destination.
+ */
+const CLONE_FLAGS = fs.constants.COPYFILE_FICLONE ?? 0;
+
+function cloneMirroredFile(from: string, to: string): void {
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  // Unlink first: copyFileSync onto an existing destination symlink follows
+  // it and would write judged bytes outside the copy (host as deputy).
+  try {
+    if (fs.lstatSync(to).isSymbolicLink()) fs.rmSync(to, { force: true });
+  } catch {
+    /* absent dest: nothing to unlink */
+  }
+  fs.copyFileSync(from, to, CLONE_FLAGS);
+  try {
+    fs.chmodSync(to, fs.lstatSync(from).mode & 0o777);
+  } catch {
+    /* mode is best-effort beside the bytes */
+  }
+}
+
+interface MirrorCtx {
+  remap?: ReadonlyMap<string, string>;
+  rootReal: string;
+  rootDest: string;
+}
+
+function mirrorEntryAt(from: string, to: string, ctx: MirrorCtx, depth: number, seen: Set<string>): void {
+  try {
+    const stat = fs.lstatSync(from);
+    if (stat.isSymbolicLink()) {
+      const text = fs.readlinkSync(from);
+      const landed = landingPath(path.dirname(from), text);
+      // A link into another repository of the same copy (absolute
+      // editable install) is recreated at its scratch mirror.
+      if (ctx.remap) {
+        for (const [s, d] of ctx.remap) {
+          const rs = realPathOrSelf(s);
+          if (landed === rs || landed.startsWith(`${rs}${path.sep}`)) {
+            fs.mkdirSync(path.dirname(to), { recursive: true });
+            try {
+              fs.symlinkSync(path.join(d, path.relative(rs, landed)), to);
+            } catch {
+              /* already linked */
+            }
+            return;
+          }
+        }
+      }
+      const insideRoot = landed === ctx.rootReal || landed.startsWith(`${ctx.rootReal}${path.sep}`);
+      if (insideRoot) {
+        // Recreate pointing at the copy's own counterpart: relative
+        // text resolves inside the copy by construction; absolute
+        // text is rewritten onto the destination root.
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        try {
+          fs.symlinkSync(path.isAbsolute(text) ? path.join(ctx.rootDest, path.relative(ctx.rootReal, landed)) : text, to);
+        } catch {
+          /* already linked */
+        }
+        return;
+      }
+      // Escapes the mirrored tree (absolute store/interpreter link):
+      // dereference and clone the target so the copy never points
+      // back at writable host paths. Cycles keep the original text.
+      const realTarget = realPathOrSelf(landed);
+      if (depth > 6 || seen.has(realTarget)) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        try {
+          fs.symlinkSync(text, to);
+        } catch {
+          /* already linked */
+        }
+        return;
+      }
+      seen.add(realTarget);
+      try {
+        mirrorEntryAt(landed, to, ctx, depth + 1, seen);
+      } finally {
+        seen.delete(realTarget);
+      }
+      return;
+    }
+    if (stat.isDirectory()) {
+      fs.mkdirSync(to, { recursive: true });
+      for (const name of fs.readdirSync(from)) mirrorEntryAt(path.join(from, name), path.join(to, name), ctx, depth + 1, seen);
+      return;
+    }
+    if (!stat.isFile()) return;
+    // `.pth` files and PEP 660 editable finders (`__editable__.*_finder.py`,
+    // whose MAPPING is an absolute real-tree path) are copied with root
+    // prefixes rewritten — symlinked whole, imports resolve back into the
+    // real tree and the copy answers about the wrong code.
+    if (from.endsWith(".pth") || /(^|\/)__editable__[^/]*\.py$/.test(from)) {
+      let content = fs.readFileSync(from, "utf8");
+      if (ctx.remap) {
+        for (const [s, d] of ctx.remap) {
+          for (const prefix of new Set([s, realPathOrSelf(s)])) {
+            content = content.split(`${prefix}/`).join(`${d}/`).split(`${prefix}\n`).join(`${d}\n`);
+          }
+        }
+      }
       fs.mkdirSync(path.dirname(to), { recursive: true });
-      const stat = fs.lstatSync(from);
-      if (stat.isSymbolicLink()) {
-        let text = fs.readlinkSync(from);
-        if (path.isAbsolute(text) && remap) {
-          const landed = landingPath(path.dirname(from), text);
-          for (const [s, d] of remap) {
-            const rs = realPathOrSelf(s);
-            if (landed === rs || landed.startsWith(`${rs}${path.sep}`)) {
-              text = path.join(d, path.relative(rs, landed));
-              break;
-            }
-          }
-        }
-        fs.symlinkSync(text, to);
-        return;
-      }
-      // `.pth` files and PEP 660 editable finders (`__editable__.*_finder.py`,
-      // whose MAPPING is an absolute real-tree path) are copied with root
-      // prefixes rewritten — symlinked whole, imports resolve back into the
-      // real tree and the copy answers about the wrong code.
-      if (stat.isFile() && (from.endsWith(".pth") || /(^|\/)__editable__[^/]*\.py$/.test(from))) {
-        let content = fs.readFileSync(from, "utf8");
-        if (remap) {
-          for (const [s, d] of remap) {
-            for (const prefix of new Set([s, realPathOrSelf(s)])) {
-              content = content.split(`${prefix}/`).join(`${d}/`).split(`${prefix}\n`).join(`${d}\n`);
-            }
-          }
-        }
-        fs.writeFileSync(to, content);
-        return;
-      }
-      fs.symlinkSync(from, to, "dir");
-    } catch {
-      /* already linked or raced */
+      fs.writeFileSync(to, content);
+      return;
     }
-  };
-  const mirrorDir = (fromDir: string, toDir: string): void => {
-    try {
-      fs.mkdirSync(toDir, { recursive: true });
-      for (const name of fs.readdirSync(fromDir)) mirrorEntry(path.join(fromDir, name), path.join(toDir, name));
-    } catch {
-      /* vanished */
-    }
-  };
+    cloneMirroredFile(from, to);
+  } catch {
+    /* already mirrored or raced */
+  }
+}
+
+function mirrorDirAt(fromDir: string, toDir: string, remap?: ReadonlyMap<string, string>): void {
+  try {
+    fs.mkdirSync(toDir, { recursive: true });
+    const ctx: MirrorCtx = { remap, rootReal: realPathOrSelf(fromDir), rootDest: toDir };
+    for (const name of fs.readdirSync(fromDir)) mirrorEntryAt(path.join(fromDir, name), path.join(toDir, name), ctx, 0, new Set());
+  } catch {
+    /* vanished */
+  }
+}
+
+export function mirrorInstalls(src: string, dest: string, remap?: ReadonlyMap<string, string>): void {
   // A Python environment is the project's install, mirrored per entry —
   // never linked whole. A whole-venv (or whole-`bin`) link lets the
   // interpreter resolve its prefix through the link into the *real* venv,
   // so editable installs in the copy import the real tree and a gate or
-  // trier copy silently judges the wrong code. A real `bin/` directory of
-  // per-entry links plus a real `pyvenv.cfg` keeps prefix resolution in
-  // the copy (verified against CPython's getpath); site-packages mirrors
-  // per entry so `.pth`/PEP 660 finders can be repointed at the copy.
+  // trier copy silently judges the wrong code. Cloned entries plus a
+  // real `pyvenv.cfg` keep prefix resolution in the copy (verified
+  // against CPython's getpath); site-packages mirrors per entry so
+  // `.pth`/PEP 660 finders can be repointed at the copy.
   const mirrorVenv = (from: string, to: string): void => {
     try {
       fs.mkdirSync(to, { recursive: true });
-      for (const entry of fs.readdirSync(from)) {
-        const entryFrom = path.join(from, entry);
-        const entryTo = path.join(to, entry);
-        if (entry === "pyvenv.cfg") {
+      const ctx: MirrorCtx = { remap, rootReal: realPathOrSelf(from), rootDest: to };
+      const entry = (eFrom: string, eTo: string): void => mirrorEntryAt(eFrom, eTo, ctx, 0, new Set());
+      for (const name of fs.readdirSync(from)) {
+        const entryFrom = path.join(from, name);
+        const entryTo = path.join(to, name);
+        if (name === "pyvenv.cfg") {
           try {
-            fs.copyFileSync(entryFrom, entryTo);
+            cloneMirroredFile(entryFrom, entryTo);
           } catch {
-            mirrorEntry(entryFrom, entryTo);
+            entry(entryFrom, entryTo);
           }
           continue;
         }
-        if (entry === "bin" || entry === "Scripts") {
+        if (name === "bin" || name === "Scripts") {
           fs.mkdirSync(entryTo, { recursive: true });
-          for (const binEntry of fs.readdirSync(entryFrom)) {
-            mirrorEntry(path.join(entryFrom, binEntry), path.join(entryTo, binEntry));
-          }
+          for (const binEntry of fs.readdirSync(entryFrom)) entry(path.join(entryFrom, binEntry), path.join(entryTo, binEntry));
           continue;
         }
-        if (entry !== "lib" && entry !== "lib64" && entry !== "Lib") {
-          mirrorEntry(entryFrom, entryTo);
+        if (name !== "lib" && name !== "lib64" && name !== "Lib") {
+          entry(entryFrom, entryTo);
           continue;
         }
         fs.mkdirSync(entryTo, { recursive: true });
@@ -824,18 +911,18 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
           const subFrom = path.join(entryFrom, sub);
           const subTo = path.join(entryTo, sub);
           if (!sub.startsWith("python")) {
-            mirrorEntry(subFrom, subTo);
+            entry(subFrom, subTo);
             continue;
           }
           fs.mkdirSync(subTo, { recursive: true });
           for (const inner of fs.readdirSync(subFrom)) {
-            if (inner === "site-packages") mirrorDir(path.join(subFrom, inner), path.join(subTo, inner));
-            else mirrorEntry(path.join(subFrom, inner), path.join(subTo, inner));
+            if (inner === "site-packages") mirrorDirAt(path.join(subFrom, inner), path.join(subTo, inner), remap);
+            else entry(path.join(subFrom, inner), path.join(subTo, inner));
           }
         }
       }
     } catch {
-      /* absent or already linked */
+      /* absent or already mirrored */
     }
   };
   // Berry/PnP projects carry no node_modules: the PnP loader files are
@@ -845,7 +932,7 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
     fs.mkdirSync(dest, { recursive: true });
     for (const f of [".pnp.cjs", ".pnp.loader.mjs"]) {
       const at = path.join(src, f);
-      if (fs.existsSync(at) && fs.statSync(at).isFile()) fs.copyFileSync(at, path.join(dest, f));
+      if (fs.existsSync(at) && fs.statSync(at).isFile()) cloneMirroredFile(at, path.join(dest, f));
     }
   } catch {
     /* unreadable loader: yarn in the copy fails named by its own error */
@@ -898,37 +985,17 @@ export function linkInstalls(src: string, dest: string, remap?: ReadonlyMap<stri
         continue;
       }
       // Yarn Berry's zero-install cache is gitignored and never listed:
-      // mirror `.yarn` per entry (cache zips symlinked, the rest as
-      // links), so `yarn run` in a copy resolves the same packages the
+      // mirror `.yarn` per entry (cache zips cloned, the rest cloned as
+      // entries), so `yarn run` in a copy resolves the same packages the
       // real tree does instead of dying on an empty cache.
       if (entry.name === ".yarn") {
         const yarnTo = path.join(dest, path.relative(src, from));
-        try {
-          fs.mkdirSync(yarnTo, { recursive: true });
-          for (const n of fs.readdirSync(from)) {
-            const ef = path.join(from, n);
-            const et = path.join(yarnTo, n);
-            if (n === "cache" && fs.statSync(ef).isDirectory()) {
-              fs.mkdirSync(et, { recursive: true });
-              for (const f of fs.readdirSync(ef)) mirrorEntry(path.join(ef, f), path.join(et, f));
-            } else mirrorEntry(ef, et);
-          }
-        } catch {
-          /* raced */
-        }
+        mirrorDirAt(from, yarnTo, remap);
         continue;
       }
       if (entry.name === "node_modules") {
         const to = path.join(dest, path.relative(src, from));
-        if (remap) mirrorDir(from, to);
-        else {
-          try {
-            fs.mkdirSync(path.dirname(to), { recursive: true });
-            fs.symlinkSync(from, to, "dir");
-          } catch {
-            /* already linked or raced */
-          }
-        }
+        mirrorDirAt(from, to, remap);
         continue;
       }
       walk(from, depth + 1);
@@ -999,7 +1066,7 @@ export async function copyWorktree(
       if (stat.isFile()) {
         if (!insideRoot(fs.realpathSync(from))) continue;
         fs.mkdirSync(path.dirname(to), { recursive: true });
-        fs.copyFileSync(from, to);
+        fs.copyFileSync(from, to, CLONE_FLAGS);
         continue;
       }
       if (stat.isDirectory() && depth < 3 && fs.existsSync(path.join(from, ".git"))) {
@@ -1016,14 +1083,14 @@ export async function copyWorktree(
       /* vanished between listing and copying: the copy is a snapshot, not a lock */
     }
   }
-  linkInstalls(src, dest, options.remap);
+  mirrorInstalls(src, dest, options.remap);
 }
 
 /**
  * POSIX single-quoting: the value reaches the next shell literally, with no
  * expansion of `$(…)`, backticks, or `$VAR` by the outer shell. (Double
- * quotes would let the outer, unsandboxed shell expand substitutions
- * before `sandbox-exec`/`bwrap` starts — the sandbox escape this prevents.)
+ * quotes would let an outer shell expand substitutions in a path or
+ * value before the command ever runs.)
  */
 export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 

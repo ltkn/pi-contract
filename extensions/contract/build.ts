@@ -17,7 +17,7 @@ import { approveCurrentInstruments, currentInstrumentHashes, gateProgressScore, 
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, commandNeedsNetwork, envScrubPrefix, inSiblingCheckout, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, envScrubPrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
@@ -207,23 +207,19 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     if (ev.toolName !== "bash") return undefined;
     defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
-    const sandbox = workingSandbox();
     const risk = commandRisk(command, {
       cwd: ctx.cwd,
       writableRoots: [...writableRoots, ...tempRoots()],
-      sandboxed: sandbox !== undefined,
     });
+    // Every builder shell runs with the same hygiene prefix: private
+    // tool caches by env, and the host environment reduced to the
+    // allowlist — a builder script must never read the session's
+    // secrets by file indirection (`node probe.mjs` reading
+    // process.env). There is no OS sandbox by design; for judged
+    // risks the dialog is the human checkpoint, and it shows the
+    // exact text that will run.
+    const hygienic = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
     if (risk) {
-      // A sandbox-incompatible risk in a compound line unwrapped the
-      // *whole* line — script-file tails included, which no segment
-      // judges. Refuse the compound outright (no dialog): the model
-      // splits it into separate calls, each judged on its own.
-      if (risk.sandboxIncompatible && risk.simple !== true) {
-        return {
-          block: true,
-          reason: `Contract does not run compound commands unwrapped (${risk.reason}). The rest of this line was never judged — a script file or pipe tail carries no reason of its own. Split it into separate bash calls: the risky part as its own simple command, the rest sandboxed.`,
-        };
-      }
       const outcome = await askRunCommand(ctx, sessionKey(ctx), risk.reason, command, "Contract's builder wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {
         return {
@@ -237,52 +233,8 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           reason: `The human dismissed the dialog for ${risk.reason}; don't retry it in this session. Name what you would run and why when you call ct_done.`,
         };
       }
-      // Approved stays sandboxed unless the risk cannot run inside it.
-      // Non-installer commands additionally deny the install subpaths:
-      // the text judge covers readable spellings, the kernel deny covers
-      // the rest (a variable or script spelling writing node_modules).
-      const isInstall = (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("installs software"));
-      // Approved risk lifts the network deny only for classes whose work
-      // is remote by definition (installs, remote writes, git ops the
-      // human just approved); the credential-env scrub always applies —
-      // a builder script must never read the session's secrets by file
-      // indirection (`node probe.mjs` reading process.env) and post them.
-      const liftNetwork =
-        isInstall ||
-        (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("writes somewhere remote") || r.startsWith("modifies git state"));
-      if (sandbox && !risk.sandboxIncompatible)
-        ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
-          caches: false,
-          denyCredentialReads: true,
-          scrubEnv: true,
-          envAllowExtra: ATTENDED_ENV_EXTRA,
-          denyNetwork: !liftNetwork,
-          denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
-          denyInstalls: !isInstall,
-          restrictReads: true,
-          readableRoots: tempRoots(),
-        });
-      else if (risk.sandboxIncompatible) {
-        // Approved and unwrapped (a single simple command — compounds
-        // were refused above): unwrapped must not mean unscrubbed. The
-        // host env is allowlist-scrubbed and tool caches redirected,
-        // exactly as the sandbox wrapper would have done.
-        ev.input.command = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
-      }
-      return undefined;
     }
-    if (sandbox)
-      ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
-        caches: false,
-        denyCredentialReads: true,
-        scrubEnv: true,
-        envAllowExtra: ATTENDED_ENV_EXTRA,
-        denyNetwork: !commandNeedsNetwork(command),
-        denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
-        denyInstalls: true,
-        restrictReads: true,
-        readableRoots: tempRoots(),
-      });
+    ev.input.command = hygienic;
     return undefined;
   });
 

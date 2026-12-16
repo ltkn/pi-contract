@@ -690,10 +690,10 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     push("dotnet", rel || "dotnet", { build: `${cdPrefix(rel)}dotnet build`, test: `${cdPrefix(rel)}dotnet test` });
   }
   for (const rel of selectProjectDirs(allDirs.filter((r) => at(r, "Package.swift")), changedPaths)) {
-    // SwiftPM sandboxes manifest compilation itself; --disable-sandbox
-    // keeps our outer sandbox the only nest (swift build/test inside a
-    // sandbox otherwise dies on the nested sandbox-exec).
-    push("swift", rel || "swift", { build: `${cdPrefix(rel)}swift build --disable-sandbox`, test: `${cdPrefix(rel)}swift test --disable-sandbox` });
+    // SwiftPM sandboxes manifest compilation itself; with no outer
+    // Contract sandbox that inner one is worth keeping, so plain
+    // `swift build/test` (no --disable-sandbox) is the gate command.
+    push("swift", rel || "swift", { build: `${cdPrefix(rel)}swift build`, test: `${cdPrefix(rel)}swift test` });
   }
   if (has("Makefile")) {
     // Make stays the filler it always was: targets for keys no detected

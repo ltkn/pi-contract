@@ -12,7 +12,6 @@ import { registerBuild } from "../extensions/contract/build.ts";
 import { setNotifySink } from "../extensions/contract/notify.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { createFreshLoader, createFreshSession, providerRegistrationsOf, runTry, tryCacheEnv, tryGuardFactory } from "../extensions/contract/try.ts";
-import { workingSandbox } from "../extensions/contract/sandbox.ts";
 
 /** The fake SDK fixture (untyped .mjs), injected into runTry/runExplore via their `sdk` option. */
 async function loadFakeSdk(): Promise<never> {
@@ -77,7 +76,7 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
   const useKey = { toolName: "bash", input: { command: 'curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/' } };
   assert.equal(handler(useKey), undefined);
   if (useKey.input.command !== 'curl -s -H "Authorization: Bearer $API_KEY" https://api.example.test/') {
-    assert.ok(!useKey.input.command.includes(".m2/repository"), "ct_try's sandbox must not grant the real build caches");
+    assert.ok(!useKey.input.command.includes(".m2/repository"), "ct_try's cache redirect must not point at the real build caches");
   }
   // A bash call that sets no timeout gets the guard's default, so one hung
   // step cannot hold the asking turn until Esc; an explicit timeout stands.
@@ -88,13 +87,12 @@ test("the try guard refuses risky shells and writes outside the scratch", () => 
   handler({ toolName: "bash", input: timed });
   assert.equal(timed.timeout, 30);
 
-  // A self-sandboxing toolchain (SwiftPM) cannot nest inside ours — and
-  // unwrapped host execution by an unattended sub-agent is never
-  // granted: swift is refused by name here (the gate, whose commands
-  // Contract itself generates, may run `swift --disable-sandbox`
-  // inside its sandbox). Sudo stays refused above for the same reason.
+  // Swift builds are ordinary builds in the scratch copy: with no
+  // outer sandbox to nest SwiftPM's inner one under, a swift build
+  // runs like a cargo/go build. Judged classes (sudo, installs,
+  // remote writes) stay refused in ct_try regardless of segment.
   const swift = { toolName: "bash", input: { command: "swift build" } };
-  assert.equal((handler(swift) as { block?: boolean }).block, true, "swift build is refused in ct_try, not unwrapped");
+  assert.equal((handler(swift) as { block?: boolean } | undefined)?.block, undefined, "swift build runs in the scratch copy");
   // `bash -c` payloads are judged: printenv inside one is refused.
   const wrapped = handler({ toolName: "bash", input: { command: "bash -c 'printenv'" } }) as { block?: boolean; reason?: string };
   assert.equal(wrapped.block, true);
@@ -2021,7 +2019,7 @@ test("ct_done after the contract closed names the close, not adoption", async ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("builder and planner guards refuse credential reads; approved installs stay sandboxed", async () => {
+test("builder and planner guards refuse credential reads; approved installs run env-scrubbed with redirected caches", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, commands, handlers } = fakePi();
   contract(pi);
@@ -2046,28 +2044,25 @@ test("builder and planner guards refuse credential reads; approved installs stay
 
   const install = { toolName: "bash", input: { command: "npm install" } };
   for (const h of toolCalls) await (h as (ev: unknown, c: unknown) => Promise<unknown>)(install, ctx);
-  if (workingSandbox() !== undefined) {
-    assert.ok(install.input.command.includes("sandbox-exec") || install.input.command.includes("bwrap"), `approved install stays wrapped: ${install.input.command.slice(0, 60)}`);
-  }
-  // (Mutating git is exempt here — the fixture repo sits under the temp
-  // dir, where git is scratch semantics; a system installer exercises the
-  // same sandboxIncompatible path unambiguously.)
+  // No OS sandbox exists to wrap anything: every attended shell —
+  // approved risk or not — runs with the hygiene prefix (private
+  // caches by env, host env reduced to the allowlist).
+  assert.ok(install.input.command.endsWith("npm install"), "approved install runs after approval");
+  assert.match(install.input.command, /^export [A-Z_]+=/, "tool caches are redirected");
+  assert.match(install.input.command, /unset /, "the host env is allowlist-scrubbed");
   const brew = { toolName: "bash", input: { command: "brew install wget" } };
   for (const h of toolCalls) await (h as (ev: unknown, c: unknown) => Promise<unknown>)(brew, ctx);
-  // Sandbox-incompatible risks run unwrapped after approval — but now
-  // scrubbed: cache-redirected and env-allowlist-unset prefixes ride
-  // along, so unwrapped never means the host's secrets ride too.
-  assert.ok(brew.input.command.endsWith("brew install wget"), "sandbox-incompatible risks run unwrapped after approval");
-  assert.match(brew.input.command, /unset /, "the unwrapped command is env-scrubbed");
-  assert.match(brew.input.command, /^export [A-Z_]+=/, "tool caches are redirected even unwrapped");
+  assert.ok(brew.input.command.endsWith("brew install wget"), "system installs run after approval");
+  assert.match(brew.input.command, /unset /, "the command is env-scrubbed");
+  assert.match(brew.input.command, /^export [A-Z_]+=/, "tool caches are redirected");
 
-  // A compound whose risky segment needs unwrapped execution is refused
-  // outright (no dialog): the script tail was never judged and must not
-  // inherit the approval into an unwrapped run.
+  // A compound command is no longer refused outright: there is no
+  // sandbox to unwrap from, and the dialog shows the whole line the
+  // human approves — every segment's risk is named in it.
   const compound = { toolName: "bash", input: { command: "brew install wget && bash scripts/release.sh" } };
   const blockedCompound = await call(compound);
-  assert.equal(blockedCompound?.block, true, "compound with a sandbox-incompatible segment is refused, not unwrapped");
-  assert.match(blockedCompound?.reason ?? "", /compound/);
+  assert.equal(blockedCompound, undefined, "compounds ask (whole line shown) instead of refusing outright");
+  assert.ok(compound.input.command.endsWith("brew install wget && bash scripts/release.sh"));
 
   // Planner side: same credential rule on its read surface.
   await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);

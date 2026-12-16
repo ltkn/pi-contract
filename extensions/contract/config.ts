@@ -2,9 +2,9 @@
  * `.pi/contract/config.json`: the few knobs Contract has. Unknown keys are
  * named back to the human through `notes`, never silently ignored.
  *
- * Trust split: execution/security keys (`allowUnsandboxed`, `gateNetwork`,
- * `gateEnv`, `commands`, `extra`, `workspace`) decide what code runs, with
- * which secrets and network, and what text enters the prompts — so a
+ * Trust split: execution/security keys (`gateEnv`, `commands`, `extra`,
+ * `workspace`) decide what code runs, with which secrets, and what text
+ * enters the prompts — so a
  * config file the *repository ships* (tracked in git, delivered by clone)
  * cannot grant them. Those keys are honored from the user-level
  * `~/.pi/contract/config.json` and from an untracked local config (the
@@ -28,10 +28,6 @@ export interface Config {
   gateDeadlineSec: number;
   /** Wall-clock budget for one ct_try/ct_explore run (0 = none, step budget only). A hung model call or shell otherwise holds the asking turn until Esc. */
   subagentTimeoutSec: number;
-  /** Run unattended execution (ct_try, gate scripts) without a proven OS sandbox. Off: refused by name instead of text-judged. */
-  allowUnsandboxed: boolean;
-  /** Let gate commands reach the network (loopback always allowed). Off: outbound network is denied in the sandbox. */
-  gateNetwork: boolean;
   /** Extra environment variable names passed through to gate commands beyond the allowlist (e.g. a test database URL). */
   gateEnv: string[];
   /** Sibling repositories Contract may include (ct_try copies, planning measures). */
@@ -47,8 +43,6 @@ export const DEFAULT_CONFIG: Config = {
   gateTimeoutSec: 1_800,
   gateDeadlineSec: 3_600,
   subagentTimeoutSec: 600,
-  allowUnsandboxed: false,
-  gateNetwork: false,
   gateEnv: [],
   workspace: [],
   commands: {},
@@ -64,7 +58,22 @@ export function userConfigPath(): string {
   return path.join(os.homedir(), ".pi", "contract", "config.json");
 }
 
-const SECURITY_KEYS = ["allowUnsandboxed", "gateNetwork", "gateEnv", "commands", "extra", "workspace"] as const;
+// Execution/effort keys: a repo-shipped (tracked or submodule-delivered)
+// config may not grant secrets/commands/prompts/siblings, and may not weaken
+// the judge's bounds either (timeouts off, step budgets inflated) — a tracked
+// config therefore moves nothing at all, and says so by name per key.
+const SECURITY_KEYS = [
+  "gateEnv",
+  "commands",
+  "extra",
+  "workspace",
+  "gateTimeoutSec",
+  "gateDeadlineSec",
+  "subagentTimeoutSec",
+  "trySteps",
+  "exploreSteps",
+  "maxAttempts",
+] as const;
 
 const trackedCache = new Map<string, { stamp: string; tracked: boolean }>();
 
@@ -88,7 +97,14 @@ function gitIndexStamp(cwd: string): string {
   }
 }
 
-/** Whether the repo config is tracked in git (shipped by clone) rather than the human's untracked local file. */
+/**
+ * Whether the repo config's bytes were delivered by the repository (tracked,
+ * or under a gitlink/symlink ancestor — the `.pi`-as-submodule shape, where
+ * the superproject index never names the config path) rather than the
+ * human's untracked local file. Fail-closed provenance: only a clean
+ * "did not match" pathspec miss proves untracked; any git error (timeout,
+ * dubious ownership, corrupt index) reads as shipped.
+ */
 function repoConfigTracked(cwd: string): boolean {
   const file = configPath(cwd);
   let stamp: string;
@@ -102,14 +118,36 @@ function repoConfigTracked(cwd: string): boolean {
   if (hit && hit.stamp === stamp) return hit.tracked;
   let tracked = false;
   try {
-    tracked =
-      spawnSync("git", ["-C", cwd, "ls-files", "--error-unmatch", "--", path.relative(cwd, file)], {
+    // Ancestor provenance: a symlink or gitlink anywhere from the worktree
+    // root down to the file means the repo delivered these bytes, whatever
+    // the superproject index says about the leaf path.
+    let cur = cwd;
+    for (const part of [".pi", "contract", "config.json"]) {
+      cur = path.join(cur, part);
+      try {
+        if (fs.lstatSync(cur).isSymbolicLink()) tracked = true;
+      } catch {
+        /* absent component: loop still judges the parent gitlink below */
+      }
+      if (tracked) break;
+      const rel = path.relative(cwd, cur);
+      const stage = spawnSync("git", ["-C", cwd, "ls-files", "--stage", "--", rel], {
         encoding: "utf8",
         timeout: 5_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).status === 0;
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (stage.status !== 0) {
+        // Not a git repository at all: nothing here was clone-delivered.
+        if (/not a git repository/i.test(String(stage.stderr ?? ""))) break;
+        tracked = true; // git could not answer: fail closed
+        break;
+      }
+      const out = String(stage.stdout ?? "");
+      if (/^160000\s/.test(out)) tracked = true; // gitlink ancestor (e.g. .pi submodule)
+      else if (part === "config.json" && out.trim().length > 0) tracked = true; // the file itself is indexed
+    }
   } catch {
-    tracked = false;
+    tracked = true;
   }
   trackedCache.set(cwd, { stamp, tracked });
   return tracked;
@@ -145,22 +183,30 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   const userRaw = parseConfigFile(userConfigPath(), "user config (~/.pi/contract/config.json)", notes);
   const repoRaw = parseConfigFile(configPath(cwd), "config.json", notes);
   // Layering: user config is the base; the repo config overrides it —
-  // except security keys in a *tracked* (repo-shipped) config, which are
-  // refused by name (see the trust split above).
-  const raw: Record<string, unknown> = { ...(userRaw ?? {}) };
+  // except security keys in a *repo-delivered* (tracked/gitlink/symlink)
+  // config, which are refused by name (see the trust split above).
+  // Null-prototype merge target + explicit dangerous-key refusal: a
+  // "__proto__" key assigned onto a plain object would replace its
+  // prototype and smuggle every security key past the name checks below
+  // (verified: tracked {"__proto__":{commands,…}} landed all three).
+  const raw: Record<string, unknown> = Object.assign(Object.create(null), userRaw ?? {});
   if (repoRaw) {
     const tracked = repoConfigTracked(cwd);
     for (const [key, value] of Object.entries(repoRaw)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        notes.push(`config key "${key}" in .pi/contract/config.json is refused — it is not a Contract setting`);
+        continue;
+      }
       if (tracked && (SECURITY_KEYS as readonly string[]).includes(key)) {
         notes.push(
-          `config "${key}" in the tracked .pi/contract/config.json is ignored — a repo-shipped config cannot grant execution, secrets, network, or prompt text; put it in ~/.pi/contract/config.json or untrack the file (git rm --cached .pi/contract/config.json)`,
+          `config "${key}" in the tracked .pi/contract/config.json is ignored — a repo-shipped config cannot grant execution, secrets, network, or prompt text, or weaken gate bounds; put it in ~/.pi/contract/config.json or untrack the file (git rm --cached .pi/contract/config.json)`,
         );
         continue;
       }
       raw[key] = value;
     }
   }
-  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "subagentTimeoutSec", "allowUnsandboxed", "gateNetwork", "gateEnv", "workspace", "commands", "extra"]);
+  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "subagentTimeoutSec", "gateEnv", "workspace", "commands", "extra"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);
   }
@@ -221,15 +267,6 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   } else if (raw.workspace !== undefined) {
     notes.push(`config "workspace" must be a list of "../name" siblings`);
   }
-  const bool = (key: string, fallback: boolean): boolean => {
-    const value = raw[key];
-    if (value === undefined) return fallback;
-    if (typeof value !== "boolean") {
-      notes.push(`config "${key}" must be true or false; using ${fallback}`);
-      return fallback;
-    }
-    return value;
-  };
   const gateEnv: string[] = [];
   if (Array.isArray(raw.gateEnv)) {
     for (const entry of raw.gateEnv) {
@@ -242,8 +279,6 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   return {
     config: {
       maxAttempts: count("maxAttempts", 1, 10, DEFAULT_CONFIG.maxAttempts),
-      allowUnsandboxed: bool("allowUnsandboxed", DEFAULT_CONFIG.allowUnsandboxed),
-      gateNetwork: bool("gateNetwork", DEFAULT_CONFIG.gateNetwork),
       gateEnv,
       trySteps: count("trySteps", 1, 100, DEFAULT_CONFIG.trySteps),
       exploreSteps: count("exploreSteps", 1, 100, DEFAULT_CONFIG.exploreSteps),

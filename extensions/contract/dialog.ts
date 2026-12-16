@@ -27,12 +27,10 @@ const remembered = new Map<string, DialogOutcome>();
 
 /** Risk classes a human can allow wholesale for this session: routine, reversible-ish work inside the contract's own trees. The reason string is the kind key — installs carry their installer (`installs software (npm)`) so kinds stay per-tool like git's per-subcommand. */
 export function isSoftReason(reason: string): boolean {
-  return (
-    reason.startsWith("modifies git state") ||
-    reason.startsWith("writes into a repository's .git/config") ||
-    reason.startsWith("installs software") ||
-    reason.startsWith("runs a self-sandboxing toolchain")
-  );
+  // Installs are never kind-eligible: the package identity is the risk, and
+  // a kind grant cannot name it ("always installs" silently covered the next
+  // package). Git-state and inert git-config kinds remain, scope-keyed.
+  return reason.startsWith("modifies git state") || reason.startsWith("writes into a repository's .git/config");
 }
 
 /**
@@ -105,17 +103,17 @@ export async function askRunCommand(
   reasons?: readonly string[],
   /**
    * Typed scope of the risk (riskKindScope): local/global/system installs
-   * and wrapped/unwrapped variants must never share a kind grant — they
-   * previously collided on the reason string alone, so "always" for a
-   * local install auto-approved a global one unwrapped.
+   * must never share a kind grant — they previously collided on the
+   * reason string alone, so "always" for a local install auto-approved
+   * a global one.
    */
   kindScope = "",
   /**
    * Whether a kind grant may answer this command. Only a *simple* (single,
    * uncompound) command is eligible: a compound's unjudged tail (a script
    * file is no segment's reason) used to ride a soft head's kind approval
-   * into auto-approved, unwrapped execution. Compounds always get an
-   * exact, per-command decision.
+   * into auto-approved execution. Compounds always get an exact,
+   * per-command decision.
    */
   kindEligible = true,
 ): Promise<DialogOutcome> {

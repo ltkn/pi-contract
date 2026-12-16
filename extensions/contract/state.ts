@@ -308,7 +308,11 @@ export function readActive(cwd: string): Active | undefined {
     baseSha: typeof active.baseSha === "string" && /^[0-9a-f]{7,40}$/.test(active.baseSha) ? active.baseSha : null,
     baseShas: sanitizeBaseShas(active.baseShas),
     repos: Array.isArray(active.repos) ? active.repos.filter((r): r is string => typeof r === "string" && isSiblingRel(r)) : undefined,
-    builderSession: typeof active.builderSession === "string" ? active.builderSession : undefined,
+    // An ephemeral key is per-process (plan.ts sessionKey fallback, counter
+    // resetting every launch): a persisted one must never be honoured by a
+    // later process whose first ephemeral session would mint the same key.
+    builderSession:
+      typeof active.builderSession === "string" && !active.builderSession.startsWith("ephemeral-") ? active.builderSession : undefined,
     createdAt: typeof active.createdAt === "number" && Number.isFinite(active.createdAt) ? active.createdAt : 0,
   };
 }
@@ -331,7 +335,10 @@ function planningOwnerPath(cwd: string): string {
 
 export function readPlanningOwner(cwd: string): PlanningOwner | undefined {
   const owner = readJson<PlanningOwner>(planningOwnerPath(cwd));
-  return owner && typeof owner.session === "string" && typeof owner.startedAt === "number" ? owner : undefined;
+  // Ephemeral keys are never persisted identities (see readActive).
+  return owner && typeof owner.session === "string" && !owner.session.startsWith("ephemeral-") && typeof owner.startedAt === "number"
+    ? owner
+    : undefined;
 }
 
 export function writePlanningOwner(cwd: string, owner: PlanningOwner): void {
@@ -395,7 +402,8 @@ export function readChange(cwd: string, name: string): ChangeState | undefined {
     title: typeof state.title === "string" ? state.title : name,
     specReady: state.specReady === true,
     specGeneration: typeof state.specGeneration === "number" && Number.isInteger(state.specGeneration) && state.specGeneration >= 0 ? state.specGeneration : undefined,
-    frozenBy: typeof state.frozenBy === "string" ? state.frozenBy : undefined,
+    frozenBy:
+      typeof state.frozenBy === "string" && !state.frozenBy.startsWith("ephemeral-") ? state.frozenBy : undefined,
     baseSha: typeof state.baseSha === "string" && /^[0-9a-f]{7,40}$/.test(state.baseSha) ? state.baseSha : null,
     baseShas: sanitizeBaseShas(state.baseShas),
     repos: Array.isArray(state.repos) ? state.repos.filter((r): r is string => typeof r === "string" && isSiblingRel(r)) : [],

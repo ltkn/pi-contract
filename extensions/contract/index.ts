@@ -26,7 +26,6 @@ import { readConfig } from "./config.ts";
 import { forgetPlanningSession, registerPlan, sessionIntent, type SessionIntent } from "./plan.ts";
 import { computeTreeHash, readGate } from "./gate.ts";
 import { registerTry } from "./research.ts";
-import { workingSandbox } from "./sandbox.ts";
 import { readActive, readChange } from "./state.ts";
 
 /**
@@ -113,25 +112,9 @@ function refreshStatus(ctx: ExtensionContext): void {
     // not read "planning" while its next-step token says otherwise.
     const intent = sessionIntent(ctx, active);
     const where = active ? `${active.name} · ${active.phase}` : intent.ownerPlanner ? "planning" : "idle";
-    const sandboxBit = workingSandbox() === undefined ? " · no OS sandbox" : "";
-    ctx.ui.setStatus("contract", `contract · ${where}${sandboxBit} · ${nextStepFor(active, intent).footer}`);
+    ctx.ui.setStatus("contract", `contract · ${where} · ${nextStepFor(active, intent).footer}`);
   } catch {
     /* a replaced session must never throw */
-  }
-}
-
-/** A machine with no working OS sandbox runs on the text heuristic alone — say so once, not silently. */
-const shownSandboxNotes = new Set<string>();
-function notifySandboxNote(ctx: ExtensionContext): void {
-  try {
-    if (workingSandbox() !== undefined || shownSandboxNotes.has(ctx.cwd)) return;
-    shownSandboxNotes.add(ctx.cwd);
-    ctx.ui.notify(
-      "Contract: no working OS sandbox on this machine (sandbox-exec/bwrap probe failed) — shell writes are judged from command text and asked about, not kernel-confined.",
-      "warning",
-    );
-  } catch {
-    /* diagnostics must never break session start */
   }
 }
 
@@ -195,7 +178,6 @@ export default function contract(pi: ExtensionAPI): void {
   pi.on("session_start", (_e, ctx) => {
     refreshStatus(ctx);
     notifyConfigNotes(ctx);
-    notifySandboxNote(ctx);
   });
   pi.on("turn_end", (_e, ctx) => refreshStatus(ctx));
   pi.on("agent_settled", (_e, ctx) => refreshStatus(ctx));

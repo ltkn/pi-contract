@@ -2,8 +2,9 @@
  * Planning, as a mode of the session you are already in — not a separate
  * session to manage. `/c:plan` toggles it: the planner prompt joins
  * every turn as a system-prompt section, file writes are refused, the shell
- * is sandboxed where the machine allows and judged by `commandRisk`
- * otherwise, and anything a planning command changed is named at once.
+ * is judged by `commandRisk` (dialog for judged classes, env-scrubbed
+ * always — there is no OS sandbox), and anything a planning command
+ * changed is named at once.
  * Only the human's `/c:build` ends planning; it freezes the spec
  * through `ct_spec` and starts the build in a fresh session from
  * `contract.md` alone.
@@ -28,7 +29,7 @@ import {
   plannerSection,
 } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, commandNeedsNetwork, envScrubPrefix, privateCacheRoot, sandboxCommand, siblingCheckoutRoots, tempRoots, workingSandbox } from "./sandbox.ts";
+import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, envScrubPrefix, privateCacheRoot, tempRoots } from "./execenv.ts";
 import {
   type Active,
   changeDir,
@@ -725,7 +726,6 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     if (ev.toolName !== "bash") return undefined;
     defaultBashTimeout(ev.input);
     const command = String(ev.input.command ?? "");
-    const sandbox = workingSandbox();
     const repos = resolveRepos(ctx.cwd, readConfig(ctx.cwd).config.workspace);
     const writableRoots = repos.map((r) => r.root);
     // Snapshot before any dialog: an approved command is measured too.
@@ -733,17 +733,14 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     const risk = commandRisk(command, {
       cwd: ctx.cwd,
       writableRoots: [...writableRoots, ...tempRoots()],
-      sandboxed: sandbox !== undefined,
     });
+    // Every attended shell runs with the same hygiene prefix: private
+    // tool caches by env, and the host environment reduced to the
+    // allowlist (script-file code reading process.env included). There
+    // is no OS sandbox by design — for judged risks the dialog is the
+    // human checkpoint, and it shows the exact text that will run.
+    const hygienic = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
     if (risk) {
-      // Same compound rule as the builder guard: a sandbox-incompatible
-      // segment must not unwrap the whole line (script tails unjudged).
-      if (risk.sandboxIncompatible && risk.simple !== true) {
-        return {
-          block: true,
-          reason: `Contract does not run compound commands unwrapped while planning (${risk.reason}). The rest of this line was never judged — a script file or pipe tail carries no reason of its own. Split it into separate bash calls, or put the experiment in ct_try.`,
-        };
-      }
       const outcome = await askRunCommand(ctx, key, risk.reason, command, "While planning, Pi wants to run", risk.reasons, riskKindScope(risk), risk.simple === true);
       if (outcome === "refused") {
         return {
@@ -757,50 +754,8 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
           reason: `The human dismissed the dialog for ${risk.reason}; don't retry it in this session. Say what you would run and why, or put it in a ct_try experiment.`,
         };
       }
-      // Approved is not unwrapped: the sandbox stays the write boundary
-      // unless the risk itself cannot run inside it (mutating git, sudo,
-      // system installs, self-sandboxing toolchains). Non-installer
-      // commands deny the install subpaths in-kernel (planner writes
-      // there are otherwise invisible to the change naming, installs
-      // being gitignored).
-      const isInstall = (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("installs software"));
-      // Same attended posture as the builder: env scrubbed always;
-      // network denied unless the approved risk is remote by definition
-      // (installs, remote writes, git ops) or the verb plainly fetches.
-      const liftNetwork =
-        isInstall ||
-        (risk.reasons ?? [risk.reason]).some((r) => r.startsWith("writes somewhere remote") || r.startsWith("modifies git state"));
-      if (sandbox && !risk.sandboxIncompatible)
-        ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
-          caches: false,
-          denyCredentialReads: true,
-          scrubEnv: true,
-          envAllowExtra: ATTENDED_ENV_EXTRA,
-          denyNetwork: !liftNetwork,
-          denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
-          denyInstalls: !isInstall,
-          restrictReads: true,
-          readableRoots: tempRoots(),
-        });
-      else if (risk.sandboxIncompatible) {
-        // Approved-unwrapped single simple command: still env-scrubbed
-        // and cache-redirected (see build.ts guard).
-        ev.input.command = `${cacheRedirectPrefix(privateCacheRoot())}${envScrubPrefix(ATTENDED_ENV_EXTRA)}${command}`;
-      }
-      return undefined;
     }
-    if (sandbox)
-      ev.input.command = sandboxCommand(`${cacheRedirectPrefix(privateCacheRoot())}${command}`, ctx.cwd, writableRoots, sandbox, {
-        caches: false,
-        denyCredentialReads: true,
-        scrubEnv: true,
-        envAllowExtra: ATTENDED_ENV_EXTRA,
-        denyNetwork: !commandNeedsNetwork(command),
-        denyRoots: siblingCheckoutRoots(ctx.cwd, writableRoots),
-        denyInstalls: true,
-        restrictReads: true,
-        readableRoots: tempRoots(),
-      });
+    ev.input.command = hygienic;
     return undefined;
   });
 

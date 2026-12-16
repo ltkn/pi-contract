@@ -25,14 +25,15 @@ parts that actually buy quality and drops the ceremony:
    the contract plus the files it names — no planning chatter, no dead ends.
    The builder writes a test per behaviour as it goes.
 4. **The gate decides "done", not the builder.** `ct_done` runs the gate:
-   format, then build, the suite, lint, hygiene (secrets,
-   conflict markers), weakened-test checks and the **fail-before proof** in
-   a private copy with per-run private tool caches (judged code never
-   writes your real `~/.m2`/`~/.gradle`/`~/.npm`). Measurement files the
+   format (check-only — the gate never writes the real tree; run the
+   formatter in the builder session and re-gate), then build, the suite,
+   lint, hygiene (secrets, conflict markers) and the **fail-before proof**
+   in a private copy with per-run private tool caches redirected by env
+   (there is no OS sandbox — see Known gaps). Measurement files the
    build changed vs the contract base (scripts, runner config, lockfiles)
    fail the gate until you approve their exact bytes with
    `/c:approve-instruments` — a PASS is never earned under rewritten
-   instruments. Each new
+   instruments. Each reported
    test file is overlaid alone on a built copy of the code as it was before
    the change and must fail there on its own account (a baseline run without
    it proves the failure is this test's, by identity — a baseline already red
@@ -40,7 +41,14 @@ parts that actually buy quality and drops the ceremony:
    compile on the old code proves by *missing surface* when what it lacks is
    a file, export or symbol this change itself provides — the only proof a
    genuinely new entry point can offer there — and proves nothing when the
-   missing surface is not part of the change.) Preservation is proved differently: a test file owes fail-before only where its case count grew, so a refactor reports its existing suite and passes on it staying green. Failures come back to the builder in its
+   missing surface is not part of the change.) A reported file that already
+   existed at the base and passes there is *preservation* proof — recorded
+   weak and named at commit, so a refactor reports its existing suite and
+   passes on it staying green without pretending it proved new behaviour.
+   (The gate does not count cases per behaviour — one reported file
+   proving strongly is the floor; mapping behaviours to files is the
+   builder prompt's job and visible at the freeze dialog.)
+   Failures come back to the builder in its
    session; a build that stops getting less red pauses for you.
 5. **Commit when ready.** `/c:commit` commits exactly the contract's
    files, after you confirm.
@@ -75,8 +83,9 @@ read-only context and get back only the conclusion, so the asking session
 stays lean. **`ct_try`** — settle a question by running code in a scratch copy
 and get back only the answer; its shell refuses remote writes, installs,
 sudo, credential files and writes outside the copy (its file tools, reads
-included, stay inside the copy too), and runs sandboxed where
-the machine has `sandbox-exec`/`bwrap`.
+included, stay inside the copy too). Its shell is risk-judged with no
+dialog (refusals instead), env-scrubbed and cache-redirected; there is
+deliberately no OS sandbox (see Known gaps).
 
 ## Configuration
 
@@ -92,12 +101,10 @@ the machine has `sandbox-exec`/`bwrap`.
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
 | `gateDeadlineSec` | 3600 | aggregate wall-clock budget for one whole gate run (0 = none); per-command timeouts apply within it |
 | `subagentTimeoutSec` | 600 | wall-clock budget for one `ct_try`/`ct_explore` run (0 = none, step budget only) |
-| `allowUnsandboxed` | false | run `ct_try`/gate scripts without a proven OS sandbox (text-judged only) instead of refusing by name |
-| `gateNetwork` | false | let gate commands reach the network (loopback TCP is always allowed); outbound is sandbox-denied otherwise |
 | `gateEnv` | [] | extra environment variable names passed to gate commands beyond the toolchain allowlist (e.g. a test `DATABASE_URL`) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
-**Config trust:** execution/security keys (`allowUnsandboxed`, `gateNetwork`, `gateEnv`, `commands`, `extra`, `workspace`) are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a *tracked* `.pi/contract/config.json` (a repo-shipped file, delivered by clone) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets/network, or inject prompt text. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config.
+**Config trust:** execution/security keys (`gateEnv`, `commands`, `extra`, `workspace`) — and the effort knobs that bound the judge (`gateTimeoutSec`, `gateDeadlineSec`, `subagentTimeoutSec`, step budgets, `maxAttempts`) — are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a repo-delivered config (tracked, or under a gitlink/symlink ancestor such as a `.pi` submodule — provenance is judged on the resolved path, fail-closed on any git error) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets, inject prompt text, or disable its own timeouts. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config. **Keep `.pi/` in `.gitignore`** — Contract state is machine-local (session ids, verdicts); the git objects the gate relies on (base snapshots) live in `.git/`, unaffected by gitignore.
 
 Detection reads the project's own manifests, per stack — a hybrid repo
 (Node + Python, Go + Node) gates every stack it declares and proves each
@@ -125,27 +132,27 @@ in the plan, or predeclare it in `workspace` config for `ct_try`/planning.
 
 ## v0 known gaps (deliberate)
 
-- **Unattended execution is confined, not text-judged.** `ct_try` and gate
-  scripts run in the OS sandbox where one exists — writes confined to the
-  copy, reads confined to the copy/siblings/system/toolchain homes
-  (seatbelt), credential stores (`~/.ssh`, `~/.aws`, …) unreadable, network
-  egress denied (loopback stays; `gateNetwork` lifts it for the gate), and
-  credential-shaped environment variables unset / allowlist-only. Gate
-  commands run with per-run private build-tool caches redirected by env —
-  judged code never writes the developer's real `~/.m2`, `~/.gradle` or
-  `~/.npm` (ct_try and the attended shells already worked this way). With no
-  working sandbox they refuse by name unless `allowUnsandboxed` is set, and
-  sandbox-incompatible commands (sudo, system installs, SwiftPM) are
-  refused in `ct_try` rather than run unwrapped — there is no unwrapped
-  unattended execution. The attended planner/builder shells are scrubbed
-  and network-denied by default too (approved install/remote/git risks and
-  plain fetch-class verbs lift the network deny); what still needs a
-  credential in env is named via the user-level config, not inherited
-  silently. Compounds are never unwrapped or kind-approved as a unit —
-  a `git add . && ./scripts/x.sh` line is refused and split into separate
-  calls, each judged on its own; model-supplied bash timeouts are clamped
-  to 600s, and every shell approval is recorded in
-  `.pi/contract/audit.jsonl`.
+- **No OS sandbox, by design.** Gate scripts, `ct_try` and the attended
+  shells run **as your user** — in disposable copies, with an exact-name
+  environment allowlist (secret-shaped names always stripped; `gateEnv`
+  passes named exceptions for the gate), per-run private build-tool
+  caches redirected by env, and kind approvals only ever for single
+  simple commands (compounds always decide exactly, whole line shown).
+  The gate additionally tripwires the real tree: it hashes each repo's
+  git config/hooks and Contract's state before any judged script runs
+  and fails by name if judged code changed them. What this does **not**
+  give you: judged code that ignores the env redirects can still read
+  credential files by path, reach the network, write your real caches
+  or install trees by absolute path, or spawn detached processes —
+  installs are cloned (not linked) into copies and the tree hash binds
+  the verdict, but there is no kernel jail. Treat a cloned repo's test
+  suite the way you treat `make test` in any cloned repo. (A hand-rolled
+  seatbelt/bwrap profile was maintained for twenty iterations and
+  removed: it kept losing to platform delegation surfaces —
+  LaunchServices/mach on macOS, user-bus//proc on Linux — while
+  claiming confinement it did not have. See the CHANGELOG.)
+  Model-supplied bash timeouts are clamped to 600s, and every shell
+  approval is recorded in `.pi/contract/audit.jsonl`.
 - **No reviewer/referee.** The gate + fail-before proof are the check; a
   triggered review for large/risky diffs is planned, not built.
 - **Gate copies are fresh per run** (no warm copy, refused past 2GB): every

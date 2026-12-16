@@ -2,21 +2,20 @@
  * ct_try: settle a question by running code, in a scratch copy, from a fresh
  * in-process SDK session. The session's own guard extension refuses what
  * `commandRisk` names (a remote write, the user's logins, an install, a
- * credential file, sudo, hidden characters) and wraps its shell in the OS
- * sandbox where the machine has one, so writes stay in the copy and the temp
- * directory. The scratch copy is deleted afterwards; only the answer comes
- * back. v0 known gap: the session shares this process's environment (the
- * guard blocks credential paths instead of scrubbing them), and a refused
- * command is reported, not put to the human with a dialog.
+ * credential file, sudo, hidden characters) and prepends the env scrub
+ * plus private-cache exports to every shell. There is no OS sandbox by
+ * design (see execenv.ts): the scratch copy, deleted afterwards, is the
+ * containment, and only the answer comes back. A refused command is
+ * reported, not put to the human with a dialog.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, throwIfAborted, worktreeBytes } from "./git.ts";
+import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFiles, realPathOrSelf, repoProblem, runShell, shellQuote, throwIfAborted, worktreeBytes } from "./git.ts";
 import { DEFAULT_BASH_TIMEOUT_SEC, defaultBashTimeout } from "./dialog.ts";
+import { cacheEnvFor, envScrubPrefix } from "./execenv.ts";
 import { trierSystem, tryBrief } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile } from "./risk.ts";
-import { cacheEnvFor, sandboxCommand, shellQuote, workingSandbox } from "./sandbox.ts";
 
 export interface TryResult {
   answer: string;
@@ -428,16 +427,11 @@ export function tryGuardFactory(
       if (tool === "bash") {
         defaultBashTimeout(input);
         const command = String(input.command ?? "");
-        const sandboxed = workingSandbox() !== undefined;
-        const risk = commandRisk(command, { cwd: home, writableRoots: roots, sandboxed });
-        // No unwrapped execution in unattended contexts, full stop: a
-        // sandbox-incompatible class (sudo, system installs, mutating
-        // git, a self-sandboxing toolchain like SwiftPM whose build
-        // plugins are arbitrary code) is refused here by name. The gate
-        // may generate `swift --disable-sandbox` *inside* its own
-        // sandbox because Contract writes that command; agent-typed
-        // text cannot be flag-injected reliably, so the trier is told
-        // to say what it would run instead of running it on the host.
+        const risk = commandRisk(command, { cwd: home, writableRoots: roots });
+        // Every judged class is refused outright in ct_try — there is
+        // no dialog in a fresh sub-session, so sudo, installs, remote
+        // writes and credential touches never run unattended; the
+        // trier says what it would run instead.
         if (risk) {
           return {
             block: true,
@@ -446,33 +440,19 @@ export function tryGuardFactory(
         }
         // No real build caches for ct_try (a trier writing them could
         // poison later builds): tool cache homes are redirected to a
-        // private cache under the run's temp root, whose `.git` stays
-        // usable because the whole scratch is disposable.
+        // private cache under the run's temp root.
         // `export K=V …;` statement prefix, not a bare assignment prefix:
         // assignments bind only to the first simple command (`cd x && cargo`
         // would lose them) and are a syntax error before compound commands
         // (`for…`, `(…)`, leading comments). Exports apply to the whole call.
-        const prefix =
-          options.cacheEnv && sandboxed
-            ? `export ${Object.entries(options.cacheEnv)
-                .map(([k, v]) => `${k}=${shellQuote(v)}`)
-                .join(" ")}; `
-            : "";
-        if (sandboxed) {
-          const wrapRoots = options.tmpRoot ? [...roots, options.tmpRoot] : roots;
-          input.command = sandboxCommand(`${prefix}${command}`, home, wrapRoots, undefined, {
-            caches: false,
-            unprotectTemp: true,
-            denyInstalls: true,
-            denyCredentialReads: true,
-            denyNetwork: true,
-            scrubEnv: true,
-            restrictReads: true,
-            ...(options.tmpRoot ? { tempRoot: options.tmpRoot } : {}),
-          });
-        } else if (prefix) {
-          input.command = `${prefix}${command}`;
-        }
+        // The env scrub runs first, so script-file code (`node x.mjs`
+        // reading process.env) also sees only the allowlisted host env.
+        const prefix = options.cacheEnv
+          ? `export ${Object.entries(options.cacheEnv)
+              .map(([k, v]) => `${k}=${shellQuote(v)}`)
+              .join(" ")}; `
+          : "";
+        input.command = `${envScrubPrefix()}${prefix}${command}`;
         return undefined;
       }
       if (tool === "write" || tool === "edit") {
@@ -510,8 +490,6 @@ export interface RunTryOptions {
   registrations?: readonly ProviderRegistration[];
   siblings?: { rel: string; root: string }[];
   maxCopyBytes?: number;
-  /** Run without a proven OS sandbox (text-judged only). Default off: refused by name. */
-  allowUnsandboxed?: boolean;
   onActivity?: (text: string) => void;
   /** Injectable SDK for tests; production always loads Pi's own. */
   sdk?: TrySdk;
@@ -524,7 +502,7 @@ export interface RunTryOptions {
  * MAVEN_OPTS' local-repo property (its settings.xml mirrors still apply),
  * NuGet/Bundler/Gem via their package-dir env vars.
  */
-/** The private-cache env list (one construction in sandbox.ts, shared with the attended shells). */
+/** The private-cache env list (one construction in execenv.ts, shared with the attended shells). */
 export const tryCacheEnv = cacheEnvFor;
 
 // At most two scratch copies at once: parallel ct_try calls are invited by
@@ -600,15 +578,11 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     cost: 0,
   };
-  // Fail closed without a proven sandbox: lexical judging cannot see code
-  // in files the trier writes, so unsandboxed ct_try was host execution by
-  // an unattended sub-agent. Explicit config is the named escape hatch.
-  if (!options.allowUnsandboxed && workingSandbox() === undefined) {
-    result.answer =
-      "ct_try refused: no working OS sandbox on this machine (the sandbox-exec/bwrap probe failed), so a scratch experiment cannot be confined — code in files would run on the host. Install bwrap (Linux) or set allowUnsandboxed: true in .pi/contract/config.json to accept text-judged execution.";
-    result.ms = Date.now() - started;
-    return result;
-  }
+  // No OS sandbox by design (execenv.ts): the trier's shell is
+  // risk-judged, env-scrubbed and cache-redirected, and runs in the
+  // disposable scratch copy below. Script files it writes run with
+  // the same scrubbed env; deliberate writes by that code outside the
+  // copy are the documented residual, not a kernel-prevented case.
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-"));
   // Mirror the real layout (project and siblings keep their basenames
   // under one parent) so relative cross-repo references — `../core` path
@@ -699,7 +673,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     const fresh = await runFreshSession({
       sdk,
       cwd: scratch,
-      systemPrompt: trierSystem(workingSandbox() !== undefined),
+      systemPrompt: trierSystem(),
       guardName: "contract-try-guard",
       guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv, maxSteps: options.maxSteps }),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
@@ -723,7 +697,10 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
     result.cost = fresh.cost;
 
     const statusOf = async (dir: string, rel: string): Promise<string[]> => {
-      const status = await runShell("git status --porcelain", dir, { timeoutSec: 30 });
+      // The scratch .git/config is trier-writable: never let host git honour
+      // its fsmonitor/hooks (a trier-planted core.fsmonitor would execute
+      // host-side right here). Data-only invocation.
+      const status = await runShell("git -c core.fsmonitor=false -c core.hooksPath=/dev/null status --porcelain", dir, { timeoutSec: 30 });
       return status.output
         .split("\n")
         .map((line) => line.slice(3).trim())
