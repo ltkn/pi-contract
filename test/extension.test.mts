@@ -2331,3 +2331,81 @@ test("/c:build survives a replacement that invalidates the old ctx (Pi's real ne
   assert.notEqual(builderFile, after.builderSession);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+
+test("ct_done merges reported tests and assumptions with earlier ones; vanished paths are dropped and named", async () => {
+  const { dir, builderFile } = builderRepo();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const statePath = path.join(dir, ".pi/contract/changes/b-change/state.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  const state0 = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(statePath, JSON.stringify({ ...state0, assumptions: ["first pass"] }));
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "paused" }));
+  const { pi, tools } = fakePi();
+  contract(pi);
+  const done = (tools.get("ct_done") as unknown as { execute: ToolExecute }).execute;
+  const ctx = builderCtx(dir, builderFile);
+  fs.writeFileSync(path.join(dir, "test/second.test.mjs"), "export const x = 1;\n");
+  // Only the new file is reported: the earlier test stays obligated.
+  const parked = await done("1", { tests: ["test/second.test.mjs"], assumptions: ["second pass"] }, undefined, undefined, ctx);
+  assert.match(parked.content[0].text, /paused/);
+  const state1 = JSON.parse(fs.readFileSync(statePath, "utf8")) as { tests: string[]; assumptions: string[] };
+  assert.deepEqual(state1.tests, ["test/add.test.mjs", "test/second.test.mjs"], "an unreported earlier test file keeps its fail-before obligation");
+  assert.deepEqual(state1.assumptions, ["first pass", "second pass"], "earlier assumptions are kept beside the new ones");
+  // A previously reported path deleted from the tree is dropped and named.
+  fs.rmSync(path.join(dir, "test/add.test.mjs"));
+  const parked2 = await done("1", { tests: [] }, undefined, undefined, ctx);
+  assert.match(parked2.content[0].text, /no longer in the tree were dropped: test\/add\.test\.mjs/);
+  const state2 = JSON.parse(fs.readFileSync(statePath, "utf8")) as { tests: string[] };
+  assert.deepEqual(state2.tests, ["test/second.test.mjs"]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("planning trusts a committed adapter with no active contract: no install dialog, no env scrub; an edited adapter is not trusted", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-adapter-plan-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "test@local");
+  git("config", "user.name", "test");
+  const adapter = { stacks: [{ kind: "node", label: "web", commands: { test: "node --test" } }], harness: [], instruments: [] };
+  fs.writeFileSync(path.join(dir, "contract.adapter.json"), JSON.stringify(adapter));
+  fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const { pi, commands, handlers } = fakePi();
+  contract(pi);
+  const asked: string[] = [];
+  const ctx = {
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => path.join(dir, "plan.jsonl"), getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      select: async (message: string, choices: string[]) => {
+        asked.push(message);
+        return choices[0];
+      },
+      setStatus: () => {},
+    },
+    model: undefined,
+    getContextUsage: () => undefined,
+  };
+  await (commands.get("c:plan") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+  const runBash = async (command: string) => {
+    const ev = { toolName: "bash", input: { command } };
+    for (const h of handlers.get("tool_call") ?? []) await (h as (e: unknown, c: unknown) => Promise<unknown>)(ev, ctx);
+    return String(ev.input.command);
+  };
+  const trusted = await runBash("npm install left-pad");
+  assert.deepEqual(asked.filter((m) => m.includes("install")), [], `no install dialog in an adapter project: ${asked.join("\n")}`);
+  assert.ok(trusted.endsWith("npm install left-pad"));
+  assert.doesNotMatch(trusted, /unset /, "a trusted planning shell is not env-scrubbed");
+  assert.match(trusted, /export [A-Z_]+=/, "only private caches are redirected");
+  // An adapter that no longer matches HEAD is not trusted: the legacy
+  // dialog and env scrub apply while planning.
+  fs.writeFileSync(path.join(dir, "contract.adapter.json"), JSON.stringify({ ...adapter, instruments: ["package.json"] }));
+  const edited = await runBash("npm install left-pad");
+  assert.ok(asked.some((m) => m.includes("installs")), `an edited adapter must not stay trusted: ${asked.join("\n")}`);
+  assert.match(edited, /unset /, "an untrusted planning shell is env-scrubbed");
+  fs.rmSync(dir, { recursive: true, force: true });
+});

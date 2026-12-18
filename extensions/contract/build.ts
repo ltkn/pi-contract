@@ -11,18 +11,22 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { adapterTrustedAtBase } from "./adapter.ts";
+import { compactContextIfNeeded, forgetCompaction } from "./compaction.ts";
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { approveCurrentInstruments, currentInstrumentHashes, gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
+import { BUILDER_SUMMARY_INSTRUCTIONS } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
 import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, hygienePrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
-  forgetDecidedCommands(sessionKey(ctx));
+  const key = sessionKey(ctx);
+  forgetCompaction(key);
+  forgetDecidedCommands(key);
 }
 
 function isBuilderSession(ctx: ExtensionContext): boolean {
@@ -64,6 +68,50 @@ function normalizeReportedTests(raw: string[], cwd: string): { tests: string[]; 
     tests.push(t);
   }
   return { tests, dropped };
+}
+
+/** Whether a repo-relative reported path is a file in the tree (siblings via ../name resolve from the project root). */
+function fileInTree(cwd: string, rel: string): boolean {
+  try {
+    return fs.statSync(path.join(cwd, rel)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge newly reported paths with the ones already recorded for this
+ * contract: the reported set only grows within a freeze generation (ct_spec
+ * resets it), so a fail-before obligation cannot be dropped by omitting a
+ * file on a later ct_done — and the builder need not re-list every path
+ * each round. Previously recorded paths no longer in the tree (renamed or
+ * removed) are dropped and named; entries past `cap` are counted.
+ */
+function mergeReported(
+  previous: readonly string[],
+  reported: readonly string[],
+  cap: number,
+  exists: (rel: string) => boolean,
+): { merged: string[]; missing: string[]; pastCap: number } {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const missing: string[] = [];
+  for (const rel of previous) {
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    if (!exists(rel)) {
+      missing.push(rel);
+      continue;
+    }
+    out.push(rel);
+  }
+  for (const rel of reported) {
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    out.push(rel);
+  }
+  const merged = out.slice(0, cap);
+  return { merged, missing, pastCap: out.length - merged.length };
 }
 
 export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionContext) => void): void {
@@ -118,6 +166,14 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     } catch {
       /* restore must never throw */
     }
+  });
+
+  // The builder compacts early on Contract's instructions too: the contract
+  // is its first user message, and Pi's generic summary need not keep the
+  // Done-when lines or the proof state a long build runs on.
+  pi.on("turn_end", (_e, ctx) => {
+    if (!isBuilderSession(ctx)) return;
+    compactContextIfNeeded(ctx, sessionKey(ctx), BUILDER_SUMMARY_INSTRUCTIONS);
   });
 
   pi.on("tool_call", async (e, ctx) => {
@@ -250,7 +306,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     description:
       "Call when every 'Done when' line in the contract has a passing test and the suite is green. Contract then runs its gate (format, build, tests, lint, hygiene, weakened tests, and fail-before proof for your new tests against the pre-change code) and returns the failures here if any. A red gate is an ordinary step: fix and call again.",
     parameters: Type.Object({
-      tests: Type.Array(Type.String({ description: "paths of the new tests you wrote, one per behaviour" })),
+      tests: Type.Array(Type.String({ description: "paths of the tests you wrote or changed this round, one per behaviour (files already reported are kept)" })),
       assumptions: Type.Optional(Type.Array(Type.String({ description: "judgement calls where the contract was silent" }))),
       notes: Type.Optional(Type.String({ description: "anything the human should look at" })),
     }),
@@ -286,15 +342,24 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       const doneWhen = doneWhenItems(contract);
       const rawTests = (params.tests ?? []).map((t) => t.trim()).filter(Boolean);
       const normalized = normalizeReportedTests(rawTests, ctx.cwd);
-      const tests = normalized.tests.slice(0, 40);
+      // The reported set only grows within a freeze generation (ct_spec
+      // resets it): a fail-before obligation cannot be dropped by omitting
+      // a file on a later ct_done, and the builder need not re-list every
+      // path each round.
+      const reportedTests = mergeReported(change?.tests ?? [], normalized.tests, 40, (rel) => fileInTree(ctx.cwd, rel));
+      const tests = reportedTests.merged;
       const rawAssumptions = (params.assumptions ?? []).map((t) => t.trim()).filter(Boolean);
-      const assumptions = rawAssumptions.slice(0, 20);
-      const droppedReports =
-        normalized.dropped + Math.max(0, normalized.tests.length - tests.length) + Math.max(0, rawAssumptions.length - assumptions.length);
-      const dropNote =
+      const reportedAssumptions = mergeReported(change?.assumptions ?? [], rawAssumptions, 20, () => true);
+      const assumptions = reportedAssumptions.merged;
+      const droppedReports = normalized.dropped + reportedTests.pastCap + reportedAssumptions.pastCap;
+      const dropNote = [
+        reportedTests.missing.length > 0
+          ? `\nNote: previously reported test file(s) no longer in the tree were dropped: ${reportedTests.missing.slice(0, 10).join(", ")}${reportedTests.missing.length > 10 ? ` and ${reportedTests.missing.length - 10} more` : ""}.`
+          : "",
         droppedReports > 0
           ? `\nNote: ${droppedReports} reported item(s) were duplicates, outside the project, or past Contract's caps (40 tests / 20 assumptions) and were dropped — report distinct paths inside the repositories.`
-          : "";
+          : "",
+      ].join("");
 
       // A paused build's old session is a zombie builder: its ct_done must
       // not gate (the fresh pass resets the stall budget — gating here

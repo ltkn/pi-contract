@@ -37,6 +37,15 @@ const LEDGER = `After your first reply, answer what I asked instead of repeating
 export const PLANNER_SUMMARY_INSTRUCTIONS =
   "Preserve the conversation's ledger exactly as written: every Decided entry with its reason (including decisions the human overruled, with the objection and the risk), and every Open entry with the recommendation. Also preserve: constraints the human stated, measurements with the commands that produced them, the paths and file:line references the discussion relies on, every behaviour in the plan's Done-when list, and any question still awaiting the human's answer. Exploration that led nowhere may be dropped.";
 
+/**
+ * The builder's compaction instructions: the contract was its first user
+ * message, and a generic summary would drop the very terms it builds to.
+ * The whole contract text (Done when included) is kept verbatim, with
+ * the proof state and the last gate's red lines.
+ */
+export const BUILDER_SUMMARY_INSTRUCTIONS =
+  "Preserve the contract's whole text exactly as written (Goal, Decisions, Out of scope, Done when, Not covered by tests, Pointers, Facts) — the builder builds to it and to nothing inferred beyond it. Also preserve: any direction from the human, every test path already reported through ct_done and what was proved for each (strong, missing surface, preservation, unproved), the assumptions recorded, the files already dirty at freeze (not this contract's changes), the last gate's failure list with what has been fixed since and what remains red, and the paths and commands the work relies on. Exploration that led nowhere may be dropped.";
+
 const PRODUCTION_RULE =
   "Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.";
 
@@ -142,7 +151,7 @@ ${o.repos && o.repos.length > 1 ? `- Repositories in this contract: ${o.repos.ma
 - Prefer editing existing files over rewriting whole; keep the change inside the contract's scope. Out-of-scope work is a finding to report, not a pull request to sneak in.
 - Run the project's own checks as you go (its test command, typecheck, lint). You may run experiments with ct_try in a scratch copy when a decision needs running code, and ct_explore for a broad read-only look when the answer is all you need back.
 ${o.testsFromPreviousAttempt?.length ? `- Previous attempt's tests (check them before rewriting): ${o.testsFromPreviousAttempt.map(safeLine).join(", ")}\n` : ""}${o.direction ? `- Direction from the human: ${safeLine(o.direction)}\n` : ""}${o.dirtyAtFreeze?.length ? `- Already in the tree when this contract froze (in the snapshot base — not this contract's changes; leave them): ${o.dirtyAtFreeze.map(safeLine).join(", ")}\n` : ""}${o.previousGate ? `- Previous pass's gate — this is what stopped it:\n${safeBlock(o.previousGate).trim()}\n` : ""}${o.assumptions?.length ? `- Previous pass's assumptions — recheck them against the contract: ${o.assumptions.map(safeLine).join("; ")}\n` : ""}
-When every "Done when" line has a passing test and the suite is green, call ct_done with: tests (the paths of the new tests you wrote, one per behaviour), assumptions (every judgement call you made where the contract was silent), and notes (anything the human should look at). The gate runs after ct_done and its failures come back to you here; a red gate is an ordinary step, not a verdict on you. Do not run the contract's whole gate yourself first — the gate is how Contract checks, and running it twice the same way wastes your budget.${extraBlock(o.extra)}`;
+When every "Done when" line has a passing test and the suite is green, call ct_done with: tests (the paths of tests you wrote or changed this round; files already reported are kept), assumptions (every judgement call you made where the contract was silent), and notes (anything the human should look at). The gate runs after ct_done and its failures come back to you here; a red gate is an ordinary step, not a verdict on you. Do not run the contract's whole gate yourself first — the gate is how Contract checks, and running it twice the same way wastes your budget.${extraBlock(o.extra)}`;
 }
 
 /* ================================== ct_try ================================== */

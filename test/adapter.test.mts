@@ -103,6 +103,47 @@ test("structured reports parse JUnit, generic JSON and Vitest/Jest JSON", () => 
   ]);
 });
 
+test("failed tests carry the first line of the runner's own message, bounded", () => {
+  const junit = `<testsuite name="s" tests="3"><testcase name="a"><failure message="expected: &lt;3&gt; but was: &lt;1&gt;">stack trace here</failure></testcase><testcase name="b"><failure>at assert (calc.js:1:1)&#10;second line</failure></testcase><testcase name="c"/></testsuite>`;
+  const parsed = parseJUnitReport(junit, "/repo");
+  assert.ok(parsed);
+  assert.equal(parsed.tests[0]?.message, "expected: <3> but was: <1>", "JUnit message attribute, entities decoded");
+  assert.equal(parsed.tests[1]?.message, "at assert (calc.js:1:1)", "JUnit failure body's first line");
+  assert.equal("message" in (parsed.tests[2] ?? {}), false, "a passing test carries no message");
+
+  const generic = parseStructuredReport(
+    JSON.stringify({ tests: [{ file: "test/a.test.mjs", name: "adds", status: "failed", message: "  expected 3\nReceived: 1" }] }),
+    "json",
+    "/repo",
+  );
+  assert.equal(generic?.tests[0]?.message, "expected 3", "generic JSON message, first non-empty line");
+
+  const jest = parseStructuredReport(
+    JSON.stringify({
+      testResults: [
+        {
+          name: "/repo/test/a.test.ts",
+          assertionResults: [
+            { fullName: "adds", status: "failed", failureMessages: ["\u001b[31mError: expect(received).toBe(expected)\u001b[39m\n\nExpected: 3", "later"] },
+            { fullName: "ok", status: "passed", failureMessages: [] },
+          ],
+        },
+      ],
+    }),
+    "jest-json",
+    "/repo",
+  );
+  assert.equal(jest?.tests[0]?.message, "Error: expect(received).toBe(expected)", "Jest failureMessages first line, ANSI stripped");
+  assert.equal("message" in (jest?.tests[1] ?? {}), false);
+
+  const long = parseStructuredReport(
+    JSON.stringify({ tests: [{ file: "test/a.test.mjs", name: "long", status: "failed", message: `m${"x".repeat(500)}` }] }),
+    "json",
+    "/repo",
+  );
+  assert.equal(long?.tests[0]?.message?.length, 300, "message is bounded");
+});
+
 test("JUnit classnames attribute tests to files: Vitest paths, Java packages and Python classes", () => {
   const vitestJunit = `<testsuites name="vitest tests" tests="2"><testsuite name="test/add.test.ts" tests="2"><testcase classname="test/add.test.ts" name="adds"><failure/></testcase><testcase classname="test/add.test.ts" name="ok"/></testsuite></testsuites>`;
   const parsedVitest = parseJUnitReport(vitestJunit, "/repo");

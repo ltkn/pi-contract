@@ -17,6 +17,24 @@ export interface ReportTest {
   /** JUnit classname when present (pytest/xunit/Java often attribute by class). */
   className?: string;
   status: "passed" | "failed" | "skipped";
+  /** First line of the runner's own failure message, bounded: the gate names it so the builder need not re-run to read it. */
+  message?: string;
+}
+
+const MAX_MESSAGE_CHARS = 300;
+
+/** The first non-empty line of a runner's failure text, ANSI-stripped, whitespace collapsed and bounded. */
+function failureMessage(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const line = raw
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!line) return undefined;
+  const clean = line.replace(/\s+/g, " ").slice(0, MAX_MESSAGE_CHARS).trim();
+  return clean || undefined;
 }
 
 export interface StructuredReport {
@@ -132,6 +150,13 @@ export function parseJUnitReport(xml: string, root?: string): StructuredReport |
       }
     } else if ((tag === "failure" || tag === "error") && current && !closing) {
       current.status = "failed";
+      if (current.message === undefined) {
+        const attrs = parseAttrs(m[3]);
+        const bodyEnd = source.indexOf("<", tagRe.lastIndex);
+        const body = decodeEntities(bodyEnd === -1 ? source.slice(tagRe.lastIndex) : source.slice(tagRe.lastIndex, bodyEnd));
+        const message = failureMessage(attrs.get("message")) ?? failureMessage(body);
+        if (message !== undefined) current.message = message;
+      }
     } else if (tag === "skipped" && current && !closing) {
       current.status = "skipped";
     }
@@ -163,7 +188,8 @@ function parseGenericReport(raw: unknown, root?: string): StructuredReport | und
     if (!name || !status) return undefined;
     const file = typeof o.file === "string" ? normalizeFile(o.file, root) : undefined;
     const className = typeof o.className === "string" && o.className.trim() ? o.className.trim() : undefined;
-    tests.push({ name, status, ...(file ? { file } : {}), ...(className ? { className } : {}) });
+    const message = failureMessage(typeof o.message === "string" ? o.message : undefined);
+    tests.push({ name, status, ...(file ? { file } : {}), ...(className ? { className } : {}), ...(message ? { message } : {}) });
   }
   return { tests };
 }
@@ -187,7 +213,9 @@ function parseRunnerJsonReport(raw: unknown, root?: string): StructuredReport | 
       const name = typeof a.fullName === "string" && a.fullName.trim() ? a.fullName.trim() : typeof a.title === "string" ? a.title.trim() : "";
       const status = statusOf(a.status);
       if (!name || !status) return undefined;
-      tests.push({ name, status, file });
+      const failureMessages = Array.isArray(a.failureMessages) ? a.failureMessages : [];
+      const message = failureMessage(typeof failureMessages[0] === "string" ? failureMessages[0] : undefined);
+      tests.push({ name, status, file, ...(message ? { message } : {}) });
     }
   }
   return { tests };

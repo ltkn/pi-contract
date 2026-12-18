@@ -143,8 +143,10 @@ suite-load row such as "Test suite failed to run" is not an executed test
 identity). A stack without a report in an adapter project cannot prove
 fail-before. Adapter projects also skip the
 shell-risk dialog/env scrub in plan and builder shells — but only while the
-committed adapter matches the contract base byte-for-byte, and the adapter
-file itself is an instrument, so editing it needs `/c:approve-instruments`.
+adapter matches a committed revision byte-for-byte (the contract base for a
+build; the contract base, or HEAD while no contract is active, for
+planning), and the adapter file itself is an instrument, so editing it needs
+`/c:approve-instruments`.
 Without an adapter the legacy starter detection and stdout-proof fallback remain.
 
 **Config trust:** execution/security keys (`gateEnv`, `commands`, `extra`, `workspace`) — and the effort knobs that bound the judge (`gateTimeoutSec`, `gateDeadlineSec`, `subagentTimeoutSec`, step budgets, `maxAttempts`) — are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a repo-delivered config (tracked, or under a gitlink/symlink ancestor such as a `.pi` submodule — provenance is judged on the resolved path, fail-closed on any git error) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets, inject prompt text, or disable its own timeouts. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config. **Keep `.pi/` in `.gitignore`** — Contract state is machine-local (session ids, verdicts); the git objects the gate relies on (base snapshots) live in `.git/`, unaffected by gitignore.

@@ -17,10 +17,11 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
-import { adapterTrustedAtBase } from "./adapter.ts";
+import { compactContextIfNeeded, forgetCompaction } from "./compaction.ts";
+import { adapterTrustedAt } from "./adapter.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
-import { INSTALL_SEGMENTS, deleteBaseRefs, freezeBase, repoProblem } from "./git.ts";
+import { INSTALL_SEGMENTS, deleteBaseRefs, freezeBase, headSha, repoProblem } from "./git.ts";
 import {
   PLANNER_SECTION,
   PLANNER_SUMMARY_INSTRUCTIONS,
@@ -222,7 +223,6 @@ export function consumePendingBuilderSpawn(spawnerKey: string): boolean {
 const pendingFreeze = new Map<string, { direction?: string; here: boolean; frozenName: string | undefined; frozenGeneration: number }>();
 /** Builds armed by the settle dispatch, keyed by session: name + generation they may build. */
 const armedDispatch = new Map<string, { name: string; generation: number; direction?: string; here: boolean }>();
-const compactingSessions = new Set<string>();
 /** Dialog outcomes live in dialog.ts (the one shell-dialog policy, shared with the builder guard). */
 /** Per-root status + content fingerprints taken before a planning bash call, so tool_result can name everything it changed — approved commands included, already-dirty overwrites included. */
 interface TreeSnapshot {
@@ -237,7 +237,7 @@ export function forgetPlanningSession(ctx: ExtensionContext): void {
   planningNewTopic.delete(key);
   pendingFreeze.delete(key);
   armedDispatch.delete(key);
-  compactingSessions.delete(key);
+  forgetCompaction(key);
   forgetDecidedCommands(key);
   clearPlanningOwner(ctx.cwd, key);
 }
@@ -393,7 +393,7 @@ export async function startBuild(
     contract,
     doneWhen: doneWhenItems(contract),
     repos: resolveRepos(cwd, change.repos ?? []).map((r) => r.rel),
-    testsFromPreviousAttempt: change.attempts > 0 ? change.tests : undefined,
+    testsFromPreviousAttempt: change.tests.length > 0 ? change.tests : undefined,
     direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
     previousGate: lastGate ? gateSummary(lastGate, { maxFailures: 6, maxChars: 4_000 }) : undefined,
     assumptions: resuming && change.assumptions.length > 0 ? change.assumptions : undefined,
@@ -722,27 +722,8 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
   // Planning compacts early, on Contract's instructions, rather than at Pi's
   // limit with a generic summary that drops the ledger first.
   pi.on("turn_end", (_e, ctx) => {
-    const key = sessionKey(ctx);
-    if (!planningSessions.has(key) || compactingSessions.has(key)) return;
-    const usage = ctx.getContextUsage?.();
-    if (!usage?.tokens || !usage.contextWindow) return;
-    if (usage.tokens < Math.floor(0.55 * usage.contextWindow)) return;
-    compactingSessions.add(key);
-    // Both exits clear the guard: Pi routes failures/aborts to onError,
-    // and an uncleared flag disabled Contract's ledger-preserving
-    // compaction for the rest of the session after one transient error.
-    const clear = (): void => {
-      compactingSessions.delete(key);
-    };
-    try {
-      ctx.compact({
-        customInstructions: PLANNER_SUMMARY_INSTRUCTIONS,
-        onComplete: clear,
-        onError: clear,
-      });
-    } catch {
-      clear();
-    }
+    if (!planningSessions.has(sessionKey(ctx))) return;
+    compactContextIfNeeded(ctx, sessionKey(ctx), PLANNER_SUMMARY_INSTRUCTIONS);
   });
 
   pi.on("tool_call", async (e, ctx) => {
@@ -775,16 +756,18 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     // An explicit contract.adapter.json project trusts the host: its
     // attended shell runs unjudged (no shell-dialog risk class, no env
     // scrub — Pi's own shell/tool permissions are the boundary), with only
-    // private tool caches redirected. The adapter must be the one frozen
-    // at the contract base: a planner/builder-written adapter cannot mint
-    // that trust for its own shell. Legacy projects keep the risk table
-    // and hygiene prefix.
+    // private tool caches redirected. The adapter must match a committed
+    // revision byte-for-byte: the contract base when one exists, else HEAD
+    // (planning writes no files, so the adapter on disk is the human's
+    // committed one; only a builder-written adapter could mint trust).
+    // Legacy projects keep the risk table and hygiene prefix.
     const activeNow = readActive(ctx.cwd);
     const repos = measuredRepos(ctx, activeNow);
     const writableRoots = repos.map((r) => r.root);
     // Snapshot before any dialog: an approved command is measured too.
     if (ev.toolCallId) treesBefore.set(ev.toolCallId, snapshotTrees(repos));
-    const adapterProject = await adapterTrustedAtBase(ctx.cwd, activeNow?.baseSha ?? null);
+    const adapterRev = activeNow?.baseSha ?? (await headSha(ctx.cwd));
+    const adapterProject = await adapterTrustedAt(ctx.cwd, adapterRev);
     const risk = adapterProject
       ? undefined
       : commandRisk(command, {

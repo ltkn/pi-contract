@@ -6,7 +6,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
 import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
-import { EXPLORER_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { compactContextIfNeeded, forgetCompaction } from "../extensions/contract/compaction.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
@@ -4227,5 +4228,156 @@ test("an adapter report proves a new export by missing surface, not no-file-test
   assert.equal(gate.failBefore[0]?.weak, true, JSON.stringify(gate.failBefore));
   assert.equal(gate.failBefore[0]?.kind, "missing-surface", JSON.stringify(gate.failBefore));
   assert.match(gate.failBefore[0]?.detail ?? "", /proved by missing surface.*src\/app\.mjs/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+
+test("one context watchdog compacts each near-full session once, in its role's own instructions", () => {
+  let compacted = 0;
+  let instructions = "";
+  let failed: (() => void) | undefined;
+  const ctx = {
+    getContextUsage: () => ({ tokens: 600, contextWindow: 1000 }),
+    compact: (o: { customInstructions: string; onComplete: () => void; onError: () => void }) => {
+      compacted++;
+      instructions = o.customInstructions;
+      failed = o.onError;
+    },
+  };
+  compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
+  assert.equal(compacted, 1);
+  assert.equal(instructions, "KEEP A");
+  compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
+  assert.equal(compacted, 1, "one compaction in flight per session");
+  // A session under the threshold compacts nothing and never throws into the turn.
+  compactContextIfNeeded(
+    { getContextUsage: () => ({ tokens: 100, contextWindow: 1000 }), compact: () => assert.fail("compacted under the threshold") } as never,
+    "session-b",
+    "KEEP B",
+  );
+  compactContextIfNeeded({ getContextUsage: () => undefined, compact: () => assert.fail("compacted with no usage") } as never, "session-c", "KEEP C");
+  // The error exit clears the guard: one transient failure must not disable
+  // compaction for the rest of the session.
+  failed?.();
+  compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
+  assert.equal(compacted, 2);
+  failed?.();
+  forgetCompaction("session-a");
+});
+
+test("the builder's compaction instructions keep the contract and its proof state; the prompt keeps earlier reported tests", () => {
+  assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /contract's whole text exactly as written/i);
+  assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /Done when/);
+  assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /ct_done/);
+  assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /assumptions/i);
+  assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /last gate's failure list/i);
+  const prompt = builderPrompt({ title: "t", contract: "## Done when\n- x", doneWhen: ["x"] });
+  assert.match(prompt, /files already reported are kept/);
+});
+
+test("a red build skips fail-before proof instead of rebuilding the base", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { build: "node build.mjs", test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "build.mjs"), "console.error('BUILD_BROKEN in src/app.mjs'); process.exit(1);\n");
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(
+    path.join(dir, "test/add.test.mjs"),
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => assert.equal(add(1, 2), 3));\n",
+  );
+  fs.mkdirSync(path.join(dir, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("BUILD_BROKEN")), gate.failures.join("\n"));
+  assert.ok(!gate.failures.some((f) => /base tree does not build|fail-before:/.test(f)), gate.failures.join("\n"));
+  const fb = gate.checks.find((c) => c.check === "fail-before");
+  assert.equal(fb?.status, "skipped");
+  assert.match(fb?.detail ?? "", /build or tests failed/);
+  assert.deepEqual(gate.failBefore, []);
+  assert.deepEqual(gate.failBeforeProofKeys, {});
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a failed tests check names the failing test and its runner message from the report", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node run.mjs" } }));
+  fs.writeFileSync(
+    path.join(dir, "run.mjs"),
+    "import fs from 'node:fs';\nfs.writeFileSync(process.env.CONTRACT_REPORT, JSON.stringify({ tests: [{ file: 'test/add.test.mjs', name: 'adds', status: 'failed', message: 'expected 3, got 1' }] }));\nconsole.log('1 failed');\nprocess.exit(1);\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "contract.adapter.json"),
+    JSON.stringify({
+      stacks: [{ kind: "node", label: "web", commands: { test: "node run.mjs" }, tests: ["test/**"], report: { format: "json", path: ".contract/report.json" } }],
+      harness: ["test/**", "run.mjs"],
+      instruments: ["package.json", "contract.adapter.json"],
+    }),
+  );
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(path.join(dir, "test/add.test.mjs"), "import { add } from '../src/app.mjs';\nexport const ok = add(1, 2) === 3;\n");
+  fs.mkdirSync(path.join(dir, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, false);
+  const text = gate.failures.join("\n");
+  assert.match(text, /Failing tests:/);
+  assert.match(text, /- adds: expected 3, got 1/);
+  const fb = gate.checks.find((c) => c.check === "fail-before");
+  assert.equal(fb?.status, "skipped", "a red tests check skips fail-before too");
+  assert.deepEqual(gate.failBefore, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a base build that dies on surface this change provides proves weak missing surface, not a broken base", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { build: "node harness.mjs", test: "node runner.mjs" } }));
+  // Today's harness is overlaid on the base and imports the new export mul:
+  // the base build dies on surface this change provides.
+  fs.writeFileSync(path.join(dir, "harness.mjs"), "import { mul } from './src/app.mjs';\nif (mul(2, 3) !== 6) process.exit(1);\n");
+  fs.writeFileSync(
+    path.join(dir, "runner.mjs"),
+    "import fs from 'node:fs';\nfs.writeFileSync(process.env.CONTRACT_REPORT, JSON.stringify({ tests: [{ file: 'test/mul.test.mjs', name: 'mul', status: 'passed' }] }));\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "contract.adapter.json"),
+    JSON.stringify({
+      stacks: [
+        {
+          kind: "node",
+          label: "web",
+          commands: { build: "node harness.mjs", test: "node runner.mjs" },
+          tests: ["test/**"],
+          report: { format: "json", path: ".contract/report.json" },
+        },
+      ],
+      harness: ["test/**", "harness.mjs", "runner.mjs"],
+      instruments: ["package.json", "contract.adapter.json"],
+    }),
+  );
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n");
+  fs.writeFileSync(path.join(dir, "test/mul.test.mjs"), "import { mul } from '../src/app.mjs';\nexport const ok = mul(2, 3) === 6;\n");
+  fs.mkdirSync(path.join(dir, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- mul(2, 3) is 6\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/mul.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.equal(gate.failBefore[0]?.proved, true, JSON.stringify(gate.failBefore));
+  assert.equal(gate.failBefore[0]?.weak, true);
+  assert.equal(gate.failBefore[0]?.kind, "missing-surface");
+  assert.match(gate.failBefore[0]?.detail ?? "", /proved by missing surface — the base build with today's harness dies on/);
   fs.rmSync(dir, { recursive: true, force: true });
 });

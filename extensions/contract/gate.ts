@@ -1147,6 +1147,20 @@ function tail(text: string, chars = 1_500): string {
   return trimmed.length <= chars ? trimmed : `…\n${trimmed.slice(-chars)}`;
 }
 
+/**
+ * Bounded failing identities and their runner messages from a structured
+ * report: the stdout tail of a red suite is the runner's summary, while the
+ * assertion lives in the report the gate already parses — naming it here
+ * lets the builder fix without re-running the suite just to read it.
+ */
+function reportFailureLines(report: StructuredReport | undefined, limit = 5): string[] {
+  const failed = report?.tests.filter((t) => t.status === "failed" && !isSuiteLoadIdentity(t)) ?? [];
+  if (failed.length === 0) return [];
+  const lines = failed.slice(0, limit).map((t) => `- ${t.name}${t.message ? `: ${t.message}` : ""}`);
+  if (failed.length > limit) lines.push(`- … and ${failed.length - limit} more failing test(s)`);
+  return ["Failing tests:", ...lines];
+}
+
 const MAX_FILE_BYTES = 256 * 1024;
 
 function readTextFile(root: string, rel: string): string | undefined {
@@ -2427,7 +2441,11 @@ async function runGateInner(
           { timeoutSec, signal, env: commandEnv },
         );
         const ok = r.exitCode === 0;
-        const detail = tail(r.output) + timedOutNote(r.timedOut);
+        const reportFailures =
+          check === "tests" && !ok && !r.aborted && report && reportFile
+            ? readStructuredReport(reportFile, report.format, copyRoot)
+            : undefined;
+        const detail = [tail(r.output) + timedOutNote(r.timedOut), ...reportFailureLines(reportFailures)].join("\n");
         checks.push({
           check,
           repo: repo.rel,
@@ -2543,6 +2561,12 @@ async function runGateInner(
       // in the key, or a cached proof rides a sibling that has moved.
       // A sibling's digest is its HEAD plus the content of whatever
       // `git status` reports dirty (clean tracked content is HEAD's).
+      // The current tree is already red (a build or tests check failed):
+      // a proof on the base cannot change the verdict, and it costs a base
+      // extract, a build and a suite run per uncached reported file. The
+      // proofs run on the next gate once the tree is green (their cache is
+      // keyed by test/harness/adapter/base/commands, so nothing is wasted).
+      const repoRed = checks.some((c) => c.repo === repo.rel && (c.check === "build" || c.check === "tests") && c.status === "failed");
       const proofExtraParts: string[] = [`env:${[...config.gateEnv].sort().join(",")}`];
       for (const m of mirrorSpecs) {
         if (declaredRealRoots.has(realPathOrSelf(m.root))) continue;
@@ -2564,6 +2588,13 @@ async function runGateInner(
       if (toProve.length === 0) {
         const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
         checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
+      } else if (repoRed) {
+        checks.push({
+          check: "fail-before",
+          repo: repo.rel,
+          status: "skipped",
+          detail: "the build or tests failed — fail-before proof runs on the next gate once they pass",
+        });
       } else {
       const groups = new Map<number, { stack?: DetectedStack; files: string[] }>();
       for (const rel of toProve) {
@@ -2774,14 +2805,31 @@ async function runGateInner(
                 );
               const built = await runBuild();
               if (!built.ok) {
+                // The base build runs with today's harness overlaid: when it
+                // dies on surface this change provides, that is the same
+                // weak missing-surface proof as the rebuild-after-overlay
+                // path — never a broken base. Otherwise no proof on an
+                // unbuildable base; the builder cannot change the frozen
+                // base, so name the human recovery in the failure itself —
+                // without blaming the base commit for a build only today's
+                // harness fails.
+                const surface = missingSurface(built.output, addedFiles, changed, providedNames);
                 for (const rel of uncached) {
-                  results.set(rel, {
-                    proved: false,
-                    // The builder cannot act on this (the base is a frozen
-                    // extract): name the human recovery in the failure
-                    // itself, or the build stalls against an immovable base.
-                    detail: `the base tree does not build (${buildCommand}), so no fail-before run on it can prove anything: ${tail(built.output, 400)} — the base is frozen at freeze time and cannot be rebased from here; to unblock, /c:abandon this contract, land the base fix, then re-plan and re-freeze over a tree that builds`,
-                  });
+                  const shown = shownRepoPath(repo.rel, rel);
+                  results.set(
+                    rel,
+                    surface
+                      ? {
+                          proved: true,
+                          weak: true,
+                          kind: "missing-surface",
+                          detail: `${shown}: proved by missing surface — the base build with today's harness dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
+                        }
+                      : {
+                          proved: false,
+                          detail: `${shown}: the base tree does not build with today's harness overlaid (${buildCommand}), so no fail-before run on it can prove anything: ${tail(built.output, 400)} — if the base commit itself does not build, /c:abandon this contract, land the base fix, then re-plan and re-freeze over a tree that builds; if only today's harness fails the base, use surface that existed before the change`,
+                        },
+                  );
                 }
               } else if (adapter && !structuredReport) {
                 for (const rel of uncached) {

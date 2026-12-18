@@ -215,16 +215,21 @@ export function adapterInstrument(adapter: Adapter | undefined, rel: string): bo
 
 /**
  * Whether the explicit adapter at `root` is trusted for the attended shell
- * guards: it must match the contract base byte-for-byte. A builder editing
- * or adding contract.adapter.json mid-build cannot mint itself the shell
- * trust (no risk dialog, no env scrub) — only a committed adapter the
- * contract froze keeps it.
+ * guards at revision `rev`: it must match that revision's adapter
+ * byte-for-byte and parse. The builder passes the contract base, so a
+ * builder-written adapter cannot mint itself the shell trust (no risk
+ * dialog, no env scrub) — only a committed adapter the contract froze
+ * keeps it. Planning passes the contract base when one exists, else HEAD:
+ * planning writes no files at all (its file tools are refused), so the
+ * adapter on disk is the human's committed one and cannot be model-minted;
+ * comparing with the base instead left adapter projects untrusted for the
+ * whole planning conversation whenever no contract was active.
  */
-export async function adapterTrustedAtBase(root: string, baseSha: string | null | undefined): Promise<boolean> {
-  if (!baseSha || !/^[0-9a-f]{7,40}$/.test(baseSha)) return false;
+export async function adapterTrustedAt(root: string, rev: string | null | undefined): Promise<boolean> {
+  if (!rev || !/^[0-9a-f]{7,40}$/.test(rev)) return false;
   if (!fs.existsSync(adapterPath(root))) return false;
   try {
-    const baseText = await readAt(root, baseSha, ADAPTER_FILE);
+    const baseText = await readAt(root, rev, ADAPTER_FILE);
     if (baseText === null) return false;
     const current = fs.readFileSync(adapterPath(root), "utf8");
     if (current !== baseText) return false;
@@ -232,6 +237,11 @@ export async function adapterTrustedAtBase(root: string, baseSha: string | null 
   } catch {
     return false;
   }
+}
+
+/** Builder trust: the adapter must match the contract base. */
+export function adapterTrustedAtBase(root: string, baseSha: string | null | undefined): Promise<boolean> {
+  return adapterTrustedAt(root, baseSha);
 }
 
 export function adapterStackOwnsTest(stack: AdapterStack, rel: string): boolean {

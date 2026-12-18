@@ -13,7 +13,8 @@ programmatic gate decide "done" (`ct_done`).
   prompt section, write-block + asked, env-scrubbed shell (every dialog outcome
   remembered per session), changed-file naming over all measured roots by
   status + content fingerprint, taken before the dialog so approved
-  commands are measured too, context watchdog, `ct_spec` freeze (refused
+  commands are measured too, shared context watchdog (`compaction.ts`),
+  `ct_spec` freeze (refused
   over building/paused/done; refuses when the tree cannot be snapshotted;
   re-proves owner + active record after the snapshot loop; mints fresh
   build evidence and stamps `frozenBy`; clears the old verdict),
@@ -36,7 +37,12 @@ programmatic gate decide "done" (`ct_done`).
   land, roots canonicalised; same segment rule as `risk.ts`'s shell
   verdict), `ct_done` (gate + weighted-score stall attempts; paused-phase
   calls record tests without gating; a red gate after PASS drops to
-  paused; reported tests normalized/deduped, drops named; an aborted gate
+  paused; reported tests normalized/deduped and merged with the ones
+  already recorded for the freeze generation — the listed set only grows,
+  so an obligation cannot be dropped by omission, and vanished paths are
+  named; assumptions merged the same way; builder compaction on Contract's
+  own summary instructions (`compaction.ts`, `BUILDER_SUMMARY_INSTRUCTIONS`)
+  keeps the contract and proof state; an aborted gate
   records nothing; PASS/pause ping via `notify.ts`; file guard also refuses
   installed-dependency trees (`node_modules`/.venv/site-packages) the gate clones
   into its copies rather than judging in place), `/c:check`
@@ -51,9 +57,11 @@ programmatic gate decide "done" (`ct_done`).
   instrument pinning and fail-before use exactly these declarations (no
   name heuristics); malformed adapters fail by name. The adapter file is
   itself an instrument (editing it fails the gate until approved), and
-  plan/builder shell trust requires the adapter to match the contract base
-  byte-for-byte. Auto-detection remains only as the legacy starter path
-  when no adapter file exists.
+  shell trust requires the adapter to match a committed revision
+  byte-for-byte: the contract base for the builder, the contract base when
+  one exists and HEAD otherwise for the planner (planning writes no files,
+  so the adapter on disk is the human's committed one). Auto-detection
+  remains only as the legacy starter path when no adapter file exists.
 - `report.ts` — structured test reports (JUnit XML, generic Contract JSON
   `{tests:[{file,name,status}]}`, Vitest/Jest JSON): test identities come
   from reports written at `$CONTRACT_REPORT`, never from stdout grammar.
@@ -62,7 +70,10 @@ programmatic gate decide "done" (`ct_done`).
   class suffix for Python; XML text containers (CDATA, comments, PIs,
   system-out/err) are stripped before tag scanning; suite-load rows
   (`Test suite failed to run`, path-shaped names) are not executed test
-  identities (`isSuiteLoadIdentity`). Truncated, unclosed or count-mismatched
+  identities (`isSuiteLoadIdentity`); a failed test carries the first line
+  of its runner message (`ReportTest.message`, JUnit `<failure message>`,
+  Jest/Vitest `failureMessages`), bounded, for the gate's failure summary.
+  Truncated, unclosed or count-mismatched
   JUnit reports and malformed Vitest/Jest JSON fail closed (no smaller suite
   is read from them). Fail-before is one rule in gate.ts (`failBeforeVerdict`)
   over stdout identities or report identities alike: compile/load deaths
@@ -124,6 +135,12 @@ programmatic gate decide "done" (`ct_done`).
   compile/load-dead lends nothing), and bare `error:` never a
   death signal: cargo's failure trailer is one; suite-load report rows
   are never executed identities);
+  a red build/tests check skips fail-before for that repo (no base extract
+  or per-file runs on a tree that is already red — proofs run on the next
+  green gate); a failed tests check names the failing identities and their
+  runner messages from the structured report (`ReportTest.message`) beside
+  the stdout tail; a base build that dies on surface this change provides
+  proves weak missing-surface, not a broken base;
   proofs cached per file
   by hash of base + adapter + build/test commands + test and harness contents in
   `gate.json`; judged-bytes hashes are taken immediately before each repo's
@@ -242,8 +259,10 @@ programmatic gate decide "done" (`ct_done`).
   Projects with `contract.adapter.json` are explicit trusted projects: plan
   and builder shells skip the shell-risk table, dialog and env scrub and
   only redirect private caches (Pi's own shell/tool permissions are the
-  boundary) — only while the adapter matches the contract base
-  byte-for-byte, so a builder-written adapter cannot mint that trust.
+  boundary) — only while the adapter matches a committed revision
+  byte-for-byte: the contract base for the builder, and for the planner
+  the contract base when one exists, else HEAD (planning writes no files),
+  so a builder-written adapter cannot mint that trust.
 - `prompts.ts` — every prompt Contract sends.
 
 Tests: `npm run check` (strict typecheck + `node --test`). `test/fake-sdk.mjs`
