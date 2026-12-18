@@ -4297,7 +4297,7 @@ test("a red build skips fail-before proof instead of rebuilding the base", async
   assert.ok(!gate.failures.some((f) => /base tree does not build|fail-before:/.test(f)), gate.failures.join("\n"));
   const fb = gate.checks.find((c) => c.check === "fail-before");
   assert.equal(fb?.status, "skipped");
-  assert.match(fb?.detail ?? "", /build or tests failed/);
+  assert.match(fb?.detail ?? "", /build failed — fail-before proof runs/);
   assert.deepEqual(gate.failBefore, []);
   assert.deepEqual(gate.failBeforeProofKeys, {});
   fs.rmSync(dir, { recursive: true, force: true });
@@ -4332,9 +4332,6 @@ test("a failed tests check names the failing test and its runner message from th
   const text = gate.failures.join("\n");
   assert.match(text, /Failing tests:/);
   assert.match(text, /- adds: expected 3, got 1/);
-  const fb = gate.checks.find((c) => c.check === "fail-before");
-  assert.equal(fb?.status, "skipped", "a red tests check skips fail-before too");
-  assert.deepEqual(gate.failBefore, []);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -135,9 +135,9 @@ programmatic gate decide "done" (`ct_done`).
   compile/load-dead lends nothing), and bare `error:` never a
   death signal: cargo's failure trailer is one; suite-load report rows
   are never executed identities);
-  a red build/tests check skips fail-before for that repo (no base extract
-  or per-file runs on a tree that is already red — proofs run on the next
-  green gate); a failed tests check names the failing identities and their
+  a red build check skips fail-before for that repo (no base extract or
+  per-file runs on a tree that does not build — proofs run on the next
+  green gate; a red tests check still proves); a failed tests check names the failing identities and their
   runner messages from the structured report (`ReportTest.message`) beside
   the stdout tail; a base build that dies on surface this change provides
   proves weak missing-surface, not a broken base;

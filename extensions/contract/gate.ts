@@ -2555,18 +2555,21 @@ async function runGateInner(
       // *remaining* file dies on real provided surface — crediting the
       // harness file itself let a stubbing helper prove by load death.
       const addedFilesAll = changed.filter((rel) => !baseSet.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
+      // A red build check (the current tree does not build): a proof on
+      // the base cannot change the verdict, and it costs a base extract, a
+      // build and a suite run per uncached reported file — whose overlay
+      // builds fail with the tree. The proofs run on the next gate once
+      // the build passes (their cache is keyed by
+      // test/harness/adapter/base/commands, so nothing is wasted).
+      // A red tests check still proves: its proofs are valid on their own
+      // and fixable in the same round as the failing suite.
+      const buildRed = checks.some((c) => c.repo === repo.rel && c.check === "build" && c.status === "failed");
       // Proof-key inputs beyond this repo: workspace-sibling mirrors are
       // copied at their *current* contents (no recorded base), and
       // gateEnv changes what the base suite sees — all belong
       // in the key, or a cached proof rides a sibling that has moved.
       // A sibling's digest is its HEAD plus the content of whatever
       // `git status` reports dirty (clean tracked content is HEAD's).
-      // The current tree is already red (a build or tests check failed):
-      // a proof on the base cannot change the verdict, and it costs a base
-      // extract, a build and a suite run per uncached reported file. The
-      // proofs run on the next gate once the tree is green (their cache is
-      // keyed by test/harness/adapter/base/commands, so nothing is wasted).
-      const repoRed = checks.some((c) => c.repo === repo.rel && (c.check === "build" || c.check === "tests") && c.status === "failed");
       const proofExtraParts: string[] = [`env:${[...config.gateEnv].sort().join(",")}`];
       for (const m of mirrorSpecs) {
         if (declaredRealRoots.has(realPathOrSelf(m.root))) continue;
@@ -2588,12 +2591,12 @@ async function runGateInner(
       if (toProve.length === 0) {
         const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
         checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
-      } else if (repoRed) {
+      } else if (buildRed) {
         checks.push({
           check: "fail-before",
           repo: repo.rel,
           status: "skipped",
-          detail: "the build or tests failed — fail-before proof runs on the next gate once they pass",
+          detail: "the build failed — fail-before proof runs on the next gate once it passes",
         });
       } else {
       const groups = new Map<number, { stack?: DetectedStack; files: string[] }>();
