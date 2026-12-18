@@ -8,7 +8,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AdapterReportFormat } from "./adapter.ts";
-import type { ShellResult } from "./git.ts";
 
 export interface ReportTest {
   /** Repo-relative file when the report attributes one. */
@@ -73,8 +72,19 @@ function parseAttrs(raw: string): Map<string, string> {
   return out;
 }
 
+/** XML text containers are data, not structure: CDATA, comments, PIs and system-out/err bodies never carry testcases. */
+function stripXmlText(xml: string): string {
+  return xml
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<\?[\s\S]*?\?>/g, "")
+    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "")
+    .replace(/<\s*(?:system-out|system-err)\b[^>]*\/\s*>/gi, "")
+    .replace(/<\s*(?:system-out|system-err)\b[^>]*>[\s\S]*?<\s*\/\s*(?:system-out|system-err)\s*>/gi, "");
+}
+
 export function parseJUnitReport(xml: string, root?: string): StructuredReport | undefined {
-  const trimmed = xml.trim();
+  const source = stripXmlText(xml);
+  const trimmed = source.trim();
   const rootMatch = /<\s*(testsuites?)(?=[\s/>])[^>]*>/i.exec(trimmed);
   if (!rootMatch) return undefined;
   const rootTag = rootMatch[1].toLowerCase();
@@ -93,7 +103,7 @@ export function parseJUnitReport(xml: string, root?: string): StructuredReport |
   let current: ReportTest | undefined;
   const tagRe = /<\s*(\/?)([A-Za-z_][\w.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
   let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(xml)) !== null) {
+  while ((m = tagRe.exec(source)) !== null) {
     const closing = m[1] === "/";
     const tag = m[2].toLowerCase();
     const selfClosing = m[4] === "/" || /\/\s*$/.test(m[3]);
@@ -259,68 +269,11 @@ export function reportTestKey(test: ReportTest): string {
   return `${place}\0${test.name}`;
 }
 
-export type ReportProofReason =
-  | "proved"
-  | "passes-on-base"
-  | "unproved"
-  | "timeout"
-  | "aborted"
-  | "baseline-interrupted"
-  | "no-file-tests"
-  | "no-new-failure";
+/** Report rows that name a suite that failed to run rather than an executed test: a load/compile death carries no behaviour proof. */
+const SUITE_LOAD_IDENTITY = /^(?:test suite failed to run|suite failed to run|unhandled error|unhandled rejection)$/i;
+const PATH_LIKE_NAME = /\/.*\.[A-Za-z0-9]+$/;
 
-export interface ReportProofResult {
-  proved: boolean;
-  reason: ReportProofReason;
-  /** A pre-existing file with no test-count growth and no new failing test: weak preservation, not strong proof. */
-  weakPreservation?: boolean;
-  detail?: string;
-}
-
-/**
- * The one fail-before rule over structured reports. A file proves when the
- * overlay report attributes a failing test to it that the base report did
- * not already declare (a new test, including a new file). A pre-existing
- * file with no growth in tests executed and no new failing test is weak
- * preservation (named at commit) only when the file existed at the base; a
- * new file that passes on the base is unproved.
- */
-export function failBeforeFromReports(args: {
-  rel: string;
-  run: ShellResult;
-  baseline: { exitCode: number; timedOut?: boolean; aborted?: boolean };
-  overlay: StructuredReport;
-  base: StructuredReport;
-  baseFileExists: boolean;
-}): ReportProofResult {
-  const { rel, run, baseline, overlay, base, baseFileExists } = args;
-  if (run.timedOut) return { proved: false, reason: "timeout", detail: "the fail-before run timed out on the base code; a timeout is not proof" };
-  if (run.aborted) return { proved: false, reason: "aborted", detail: "the fail-before run was aborted; an interruption is not proof" };
-  if (baseline.timedOut || baseline.aborted) {
-    return { proved: false, reason: "baseline-interrupted", detail: "the baseline run without this test was interrupted, so no failure can be attributed by report delta" };
-  }
-  const overlayTests = testsForFile(overlay, rel);
-  const baseTests = testsForFile(base, rel);
-  if (overlayTests.length === 0) {
-    return { proved: false, reason: "no-file-tests", detail: "the structured report names no tests from this file" };
-  }
-  const baseDeclared = new Set(baseTests.map(reportTestKey));
-  const baseFailed = new Set(base.tests.filter((t) => t.status === "failed").map(reportTestKey));
-  const overlayFailed = overlayTests.filter((t) => t.status === "failed");
-  const fresh = overlayFailed.filter((t) => !baseDeclared.has(reportTestKey(t)) && !baseFailed.has(reportTestKey(t)));
-  if (fresh.length > 0) return { proved: true, reason: "proved" };
-  if (run.exitCode === 0 || overlayFailed.length === 0) {
-    if (baseFileExists && overlayTests.length <= baseTests.length) {
-      return { proved: false, reason: "passes-on-base", weakPreservation: true, detail: "this file existed at the base and passes there, so it proves preservation, not new behaviour" };
-    }
-    return { proved: false, reason: "passes-on-base", detail: "the new test passes on the code as it was before this change" };
-  }
-  if (baseFileExists && overlayTests.length <= baseTests.length) {
-    return { proved: false, reason: "unproved", weakPreservation: true, detail: "preservation — this file existed at the base and adds no tests, so it proves preservation, not new behaviour" };
-  }
-  return {
-    proved: false,
-    reason: "no-new-failure",
-    detail: "no new test from this file fails on the base code beyond the tests already declared there — a new test that passes on the base proves nothing",
-  };
+export function isSuiteLoadIdentity(test: ReportTest): boolean {
+  const name = test.name.trim();
+  return SUITE_LOAD_IDENTITY.test(name) || (!/\s/.test(name) && PATH_LIKE_NAME.test(name));
 }

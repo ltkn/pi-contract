@@ -10,7 +10,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { Adapter, AdapterReport } from "./adapter.ts";
+import { adapterGlobMatches, type Adapter, type AdapterReport } from "./adapter.ts";
 import { PYTHON_VENV_DIRS, isVenvDir, poetryVenvRootFor, shellQuote, venvRootRels } from "./git.ts";
 
 export interface StackCommands {
@@ -257,6 +257,27 @@ export function workspacePatterns(cwd: string): string[] {
     /* no pnpm workspace file */
   }
   return out;
+}
+
+/** Expand simple `{a,b}` alternations in a workspace glob (the usual declaration shape). */
+function expandBraces(pattern: string): string[] {
+  const m = /\{([^{}]*)\}/.exec(pattern);
+  if (!m) return [pattern];
+  const out: string[] = [];
+  for (const option of m[1].split(",")) out.push(...expandBraces(pattern.slice(0, m.index) + option + pattern.slice(m.index + m[0].length)));
+  return out;
+}
+
+/** Whether the declared workspace patterns cover a package directory (`!` excludes, applied in order). */
+function workspaceCoversDir(patterns: readonly string[], rel: string): boolean {
+  let covered = false;
+  for (const raw of patterns) {
+    const negated = raw.startsWith("!");
+    const body = (negated ? raw.slice(1) : raw).replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!body) continue;
+    if (expandBraces(body).some((pattern) => adapterGlobMatches(pattern, rel))) covered = !negated;
+  }
+  return covered;
 }
 
 /**
@@ -580,28 +601,32 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     if (Object.values(commands).some(Boolean)) stacks.push({ kind, label, commands });
   };
 
-  const rootPkg = readJson(path.join(cwd, "package.json"));
-  const rootDeclaresWorkspaces = rootPkg?.workspaces !== undefined || workspacePatterns(cwd).length > 0;
+  const wsPatterns = workspacePatterns(cwd);
+  const rootDeclaresWorkspaces = wsPatterns.length > 0;
   const allDirs = projectDirs(cwd);
   const at = (rel: string, file: string): boolean => fs.existsSync(path.join(cwd, rel, file));
   const nodeDirs = allDirs.filter((rel) => at(rel, "package.json"));
   const pmRoot = resolvePm(cwd, cwd);
   const yarnClassicWorkspace = pmRoot.pm === "yarn" && !pmRoot.berry;
-  // A workspace-wide command covers every subpackage — except Yarn
-  // Classic, whose `workspaces run` fails on the first package lacking
-  // the script (no skip-missing form): those fall back to per-package
-  // stacks below.
+  // A workspace-wide command covers exactly the subpackages the declared
+  // workspace patterns match — never every subpackage, and never an
+  // unmatched directory (a package outside the globs never runs under the
+  // workspace command; it keeps its own per-package stack below). Yarn
+  // Classic has no skip-missing form (`workspaces run` fails on the
+  // first package lacking the script), so it uses per-package stacks too.
   const workspaceCoversSubs = rootDeclaresWorkspaces && !yarnClassicWorkspace;
+  const workspaceCovers = (rel: string): boolean => workspaceCoversSubs && workspaceCoversDir(wsPatterns, rel);
+  const workspaceNodeDirs = nodeDirs.filter((rel) => rel !== "" && workspaceCovers(rel));
   const berryIncludesFor = (script: string): string[] =>
-    nodeDirs
-      .filter((rel) => rel !== "" && scriptOf(path.join(cwd, rel), script))
+    workspaceNodeDirs
+      .filter((rel) => scriptOf(path.join(cwd, rel), script))
       .map((rel) => readJson(path.join(cwd, rel, "package.json"))?.name)
       .filter((n): n is string => typeof n === "string" && n.length > 0);
   const fillFromWorkspace = (commands: StackCommands): void => {
     for (const key of ["format", "build", "test", "lint"] as const) {
       if (commands[key]) continue;
-      const anySub = nodeDirs.some((rel) => rel !== "" && scriptOf(path.join(cwd, rel), key));
-      // Only when some subpackage actually declares the script: a
+      const anySub = workspaceNodeDirs.some((rel) => scriptOf(path.join(cwd, rel), key));
+      // Only when a covered subpackage actually declares the script: a
       // workspace-wide command matching nothing exits 0 having run no tests.
       if (anySub) commands[key] = workspaceCommand(cwd, key, pmRoot, berryIncludesFor(key));
     }
@@ -624,11 +649,15 @@ export function detectStacks(cwd: string, overrides: CommandOverrides = {}, chan
     push("node", "node", commands);
   }
 
-  if (!workspaceCoversSubs) {
-    const subs = selectProjectDirs(
-      nodeDirs.filter((rel) => rel !== ""),
-      changedPaths,
-    );
+  {
+    // Subpackages the workspace patterns do not cover (or every subpackage
+    // without a usable workspace declaration / on Yarn Classic) keep their
+    // own per-package stacks, selected by the paths the change touches: a
+    // change touching only covered packages runs none of them.
+    const unmatched = nodeDirs.filter((rel) => rel !== "" && !workspaceCovers(rel));
+    const touched = unmatched.filter((rel) => changedPaths.some((p) => p === rel || p.startsWith(`${rel}/`)));
+    const anyNodeTouched = nodeDirs.some((rel) => rel !== "" && changedPaths.some((p) => p === rel || p.startsWith(`${rel}/`)));
+    const subs = touched.length > 0 ? touched : anyNodeTouched ? [] : unmatched;
     for (const rel of subs) {
       const pm = resolvePm(path.join(cwd, rel), cwd);
       const commands: StackCommands = {};

@@ -416,6 +416,181 @@ function splitWordsSimple(text: string): string[] {
   return out;
 }
 
+/** One small option/operand split: `--opt=value`, `--opt value`, `-Xvalue`, short clusters and `--`. */
+interface ParsedVerbArgs {
+  flags: { name: string; value?: string }[];
+  operands: string[];
+}
+
+function parsedVerbArgs(args: readonly string[], valueFlags: ReadonlySet<string>): ParsedVerbArgs {
+  const flags: { name: string; value?: string }[] = [];
+  const operands: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--") && a.length > 2) {
+      const eq = a.indexOf("=");
+      const name = eq >= 0 ? a.slice(0, eq) : a;
+      if (eq >= 0) flags.push({ name, value: a.slice(eq + 1) });
+      else if (valueFlags.has(name) && i + 1 < args.length) flags.push({ name, value: args[++i] });
+      else flags.push({ name });
+      continue;
+    }
+    if (a.startsWith("-") && a.length > 1 && a !== "-") {
+      if (valueFlags.has(a) && i + 1 < args.length) {
+        flags.push({ name: a, value: args[++i] });
+        continue;
+      }
+      if (a.includes("=")) {
+        const eq = a.indexOf("=");
+        flags.push({ name: a.slice(0, eq), value: a.slice(eq + 1) });
+        continue;
+      }
+      let k = 1;
+      while (k < a.length) {
+        const name = `-${a[k]}`;
+        if (valueFlags.has(name)) {
+          const rest = a.slice(k + 1);
+          const value = rest.length > 0 ? rest : i + 1 < args.length ? args[++i] : undefined;
+          flags.push(value !== undefined ? { name, value } : { name });
+          break;
+        }
+        flags.push({ name });
+        k++;
+      }
+      continue;
+    }
+    operands.push(a);
+  }
+  return { flags, operands };
+}
+
+function flagValues(parsed: ParsedVerbArgs, names: readonly string[]): string[] {
+  return parsed.flags.filter((f) => names.includes(f.name) && f.value !== undefined).map((f) => f.value as string);
+}
+
+function hasFlag(parsed: ParsedVerbArgs, names: readonly string[]): boolean {
+  return parsed.flags.some((f) => names.includes(f.name));
+}
+
+const CURL_VALUE_FLAGS = new Set([
+  "-X", "--request", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json",
+  "-F", "--form", "--form-string", "-T", "--upload-file", "-o", "--output", "-H", "--header", "-u", "--user",
+  "-A", "--user-agent", "-e", "--referer", "-b", "--cookie", "-c", "--cookie-jar", "-m", "--max-time",
+  "--connect-timeout", "-w", "--write-out", "-x", "--proxy", "-K", "--config", "--url", "--retry", "-E", "--cert",
+  "--key", "--cacert", "--capath", "-r", "--range", "-y", "--speed-time", "-Y", "--speed-limit",
+]);
+const WGET_VALUE_FLAGS = new Set([
+  "-O", "--output-document", "-o", "--output-file", "-P", "--directory-prefix", "--post-data", "--post-file",
+  "--body-data", "--body-file", "-U", "--user-agent", "--header", "--user", "--password", "-t", "--tries",
+  "-T", "--timeout", "-w", "--wait", "-Q", "--quota", "--method",
+]);
+const GH_VALUE_FLAGS = new Set(["-X", "--method", "-f", "--raw-field", "-F", "--field", "--input", "-H", "--header", "--hostname", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview"]);
+const GIT_VALUE_FLAGS = new Set([
+  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source",
+  "-m", "--message", "-F", "--file", "--author", "--date", "--format", "--pretty", "--grep", "--since", "--until",
+  "-n", "--max-count", "--trailer", "-t", "--template", "--reuse-message", "--reedit-message", "--fixup", "--squash",
+  "-u", "--local-user", "--pathspec-from-file", "--chmod",
+]);
+const GREP_VALUE_FLAGS = new Set([
+  "-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+  "--include", "--exclude", "--exclude-dir", "--label", "--color", "--colour", "-g", "--glob", "--type", "-T", "--binary-files",
+]);
+const RG_VALUE_FLAGS = new Set([
+  ...GREP_VALUE_FLAGS, "-E", "--encoding", "--sort", "--sortr", "--path-separator", "--type-not", "--iglob", "-d", "--max-depth",
+  "-j", "--threads", "-M", "--max-columns", "--color", "--colors", "--engine", "--pre", "--pre-glob",
+]);
+const SED_VALUE_FLAGS = new Set(["-e", "--expression", "-f", "--file", "-l", "--line-length"]);
+const AWK_VALUE_FLAGS = new Set(["-F", "--field-separator", "-v", "--assign", "-f", "--file", "-e", "--source"]);
+const WRITE_COPY_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group", "--backup", "--context"]);
+const MKDIR_VALUE_FLAGS = new Set(["-m", "--mode", "-Z", "--context"]);
+const TOUCH_VALUE_FLAGS = new Set(["-d", "--date", "-r", "--reference", "-t"]);
+const TRUNCATE_VALUE_FLAGS = new Set(["-s", "--size", "-r", "--reference", "--block-size"]);
+const CHMOD_VALUE_FLAGS = new Set(["--reference"]);
+const CHOWN_VALUE_FLAGS = new Set(["--reference", "--from"]);
+const RSYNC_VALUE_FLAGS = new Set([
+  "-e", "--rsh", "--rsync-path", "--exclude", "--include", "--exclude-from", "--include-from", "--filter", "-f",
+  "--files-from", "--log-file", "--password-file", "--port", "--bwlimit", "--timeout", "--chmod", "--chown",
+  "-T", "--temp-dir", "--partial-dir", "--backup-dir", "--suffix", "-B", "--block-size", "--max-size", "--min-size",
+  "-M", "--remote-option",
+]);
+const TAR_VALUE_FLAGS = new Set(["-C", "--directory", "-f", "--file", "-T", "--files-from", "-X", "--exclude-from", "-b", "--blocking-factor", "--strip-components", "--transform", "--owner", "--group"]);
+const UNZIP_VALUE_FLAGS = new Set(["-d", "--destination", "-x", "-P", "--password", "-I", "--zip-file"]);
+const INSTALL_VALUE_FLAGS = new Set(["--prefix", "--location", "--registry", "--cache", "--tag", "--save-prefix", "--workspace", "--filter", "--dir", "--cwd"]);
+const READ_PATH_VERBS = new Set(["cat", "head", "tail", "less", "more", "view", "nl", "wc", "file", "stat", "ls", "realpath", "readlink", "du", "diff", "cmp", "md5", "md5sum", "shasum", "sha1sum", "sha256sum", "strings", "hexdump", "xxd", "od", "source", ".", "open", "pbcopy", "base64", "gzip", "gunzip", "sort", "uniq", "cut", "tr", "jq", "yq"]);
+const TEXT_ONLY_VERBS = new Set(["echo", "printf", "true", "false", "exit", "return", "set", "export", "declare", "local", "readonly", "typeset", "alias", "unalias", "sleep", "yes", "seq", "date", "wait", "trap"]);
+
+function valueFlagsFor(verb: string): ReadonlySet<string> {
+  switch (verb) {
+    case "curl": return CURL_VALUE_FLAGS;
+    case "wget": return WGET_VALUE_FLAGS;
+    case "git": return GIT_VALUE_FLAGS;
+    case "gh": return GH_VALUE_FLAGS;
+    case "grep": case "egrep": case "fgrep": return GREP_VALUE_FLAGS;
+    case "rg": return RG_VALUE_FLAGS;
+    case "sed": return SED_VALUE_FLAGS;
+    case "awk": case "gawk": case "mawk": return AWK_VALUE_FLAGS;
+    case "cp": case "mv": case "ln": case "install": return WRITE_COPY_VALUE_FLAGS;
+    case "mkdir": return MKDIR_VALUE_FLAGS;
+    case "touch": return TOUCH_VALUE_FLAGS;
+    case "truncate": return TRUNCATE_VALUE_FLAGS;
+    case "chmod": return CHMOD_VALUE_FLAGS;
+    case "chown": return CHOWN_VALUE_FLAGS;
+    case "rsync": return RSYNC_VALUE_FLAGS;
+    case "tar": return TAR_VALUE_FLAGS;
+    case "unzip": return UNZIP_VALUE_FLAGS;
+    default: return new Set<string>();
+  }
+}
+
+/**
+ * The words that name files for the credential rule: redirects, write
+ * destinations, and the path-role operands of the verb — never free text
+ * (commit messages, grep patterns, echo arguments) and never option values
+ * that contain whitespace.
+ */
+function credentialTargetsFor(peeled: Peeled, seg: Segment): string[] {
+  const targets: string[] = [];
+  for (const r of seg.redirects) if (r.target) targets.push(r.target);
+  targets.push(...writeTargetsFor(peeled, seg));
+  const verb = peeled.verb;
+  if (TEXT_ONLY_VERBS.has(verb)) return targets;
+  const parsed = parsedVerbArgs(peeled.args, valueFlagsFor(verb));
+  const values = parsed.flags.map((f) => f.value).filter((v): v is string => typeof v === "string");
+  if (verb === "grep" || verb === "egrep" || verb === "fgrep" || verb === "rg") {
+    const patternFlag = hasFlag(parsed, ["-e", "--regexp", "-f", "--file"]);
+    targets.push(...(patternFlag ? parsed.operands : parsed.operands.slice(1)));
+  } else if (verb === "sed" || verb === "awk" || verb === "gawk" || verb === "mawk") {
+    const scriptFlag = hasFlag(parsed, ["-e", "--expression", "-f", "--file", "--source"]);
+    targets.push(...(scriptFlag ? parsed.operands : parsed.operands.slice(1)));
+  } else if (verb === "git") {
+    const sub = parsed.operands[0] ?? "";
+    const rest = parsed.operands.slice(1);
+    if (sub === "grep") {
+      const patternFlag = hasFlag(parsed, ["-e", "--regexp", "-f", "--file"]);
+      targets.push(...(patternFlag ? rest : rest.slice(1)));
+    } else if (sub === "config") {
+      // The key is named; the value it sets is data, not a path.
+      targets.push(...rest.slice(0, 1));
+    } else if (["checkout", "switch", "branch", "tag", "remote", "stash"].includes(sub)) {
+      targets.push(...rest.filter((a) => a.includes("/") || a.startsWith(".") || a.includes(":")));
+    } else {
+      targets.push(...rest);
+    }
+  } else if (READ_PATH_VERBS.has(verb)) {
+    targets.push(...parsed.operands, ...values);
+  } else if (verb === "find") {
+    targets.push(...parsed.operands);
+  } else {
+    targets.push(...parsed.operands.filter((a) => !/\s/.test(a) && (a.includes("/") || a.startsWith(".") || isCredentialWord(a))));
+    targets.push(...values.filter((v) => !/\s/.test(v)));
+  }
+  return targets;
+}
+
 /**
  * Reduce a segment's words to the command that will actually run: leading
  * assignments and shell keywords aside, common wrappers peel (`env`,
@@ -689,24 +864,10 @@ function shellPayload(peeled: Peeled): string | undefined {
   return undefined;
 }
 
-/** First non-option words (subcommand-shaped), skipping common value-taking flags. */
-const SUBCOMMAND_VALUE_OPTS = new Set(["-C", "-c", "-u", "-g", "-h", "-p", "-f", "-t", "-n", "-k", "-w", "-j", "-a", "-d", "-L", "-m", "-P", "--git-dir", "--work-tree", "--namespace", "--context", "--profile", "--region", "--kubeconfig", "--output", "-o", "--token", "--hostname", "--account", "--project", "--zone", "--prefix", "--filter", "--cwd", "--dir", "--workspace"]);
+/** First non-option words (subcommand-shaped), skipping common value-taking flags (option-aware). */
+const SUBCOMMAND_VALUE_OPTS = new Set(["-C", "-c", "-u", "-g", "-h", "-p", "-f", "-t", "-n", "-k", "-w", "-j", "-a", "-d", "-L", "-m", "-P", "--git-dir", "--work-tree", "--namespace", "--context", "--profile", "--region", "--kubeconfig", "--output", "-o", "--token", "--hostname", "--account", "--project", "--zone", "--prefix", "--filter", "--cwd", "--dir", "--workspace", "-chdir", "--chdir"]);
 function subcommandWords(args: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let k = 0; k < args.length; k++) {
-    const a = args[k];
-    if (a === "--git-dir" || a === "--work-tree" || a === "-C") {
-      k++;
-      continue;
-    }
-    if (a.startsWith("-")) {
-      if ((SUBCOMMAND_VALUE_OPTS.has(a) || (a.length > 2 && !a.startsWith("--") && SUBCOMMAND_VALUE_OPTS.has(a.slice(0, 2)))) && !a.includes("=")) k++;
-      continue;
-    }
-    out.push(a);
-    if (out.length >= 3) break;
-  }
-  return out;
+  return parsedVerbArgs(args, SUBCOMMAND_VALUE_OPTS).operands.slice(0, 3);
 }
 
 /** git's own global options, and where they redirect the effective repo dir. */
@@ -807,29 +968,32 @@ function judgeWriteTarget(target: string, ctx: JudgeContext): Risk | undefined {
   return undefined;
 }
 
-/** Literal destination operands for the common writer verbs. */
+/** Literal destination operands for the common writer verbs (option-aware; `mv` sources are write targets too). */
 function writeTargetsFor(peeled: Peeled, seg: Segment): string[] {
   const targets: string[] = [];
   for (const r of seg.redirects) {
-    if ((r.op.includes(">") ) && r.target && r.target !== "/dev/null" && !r.target.startsWith("&")) targets.push(r.target);
+    if (r.op.includes(">") && r.target && r.target !== "/dev/null" && !r.target.startsWith("&")) targets.push(r.target);
   }
   const { verb, args } = peeled;
-  const operands = args.filter((a) => !a.startsWith("-") || a === "-");
-  const targetDir = (() => {
-    for (let k = 0; k < args.length; k++) {
-      if (args[k] === "-t" || args[k] === "--target-directory") return args[k + 1];
-      if (args[k].startsWith("--target-directory=")) return args[k].slice("--target-directory=".length);
-      if (args[k].startsWith("-t") && args[k].length > 2 && !args[k].startsWith("--")) return args[k].slice(2);
-    }
-    return undefined;
-  })();
+  const copyTargets = (parsed: ParsedVerbArgs): void => {
+    const targetDir = flagValues(parsed, ["-t", "--target-directory"]).at(-1);
+    if (targetDir) targets.push(targetDir);
+    else if (parsed.operands.length > 0) targets.push(parsed.operands[parsed.operands.length - 1]);
+  };
   switch (verb) {
     case "cp":
-    case "mv":
     case "install":
     case "ln": {
-      if (targetDir) targets.push(targetDir);
-      else if (operands.length > 0) targets.push(operands[operands.length - 1]);
+      copyTargets(parsedVerbArgs(args, WRITE_COPY_VALUE_FLAGS));
+      break;
+    }
+    case "mv": {
+      const parsed = parsedVerbArgs(args, WRITE_COPY_VALUE_FLAGS);
+      copyTargets(parsed);
+      // mv removes its sources: moving a file out of the allowed roots is a
+      // write outside them, judged like any other destination.
+      const targetDir = flagValues(parsed, ["-t", "--target-directory"]).at(-1);
+      targets.push(...(targetDir ? parsed.operands : parsed.operands.slice(0, -1)));
       break;
     }
     case "tee":
@@ -837,55 +1001,55 @@ function writeTargetsFor(peeled: Peeled, seg: Segment): string[] {
     case "mkdir":
     case "rmdir":
     case "truncate":
-    case "chmod":
-    case "chown":
     case "rm": {
-      // chmod/chown: last operand is the file (mode/owner come first).
-      targets.push(...operands);
+      // Per-verb value flags: `rm -r path` removes path, it does not pass it to `-r`.
+      targets.push(...parsedVerbArgs(args, valueFlagsFor(verb)).operands);
+      break;
+    }
+    case "chmod":
+    case "chown": {
+      const parsed = parsedVerbArgs(args, valueFlagsFor(verb));
+      // `--reference` replaces the mode/owner operand: every operand is a target.
+      targets.push(...(hasFlag(parsed, ["--reference"]) ? parsed.operands : parsed.operands.slice(1)));
       break;
     }
     case "dd": {
       const of = args.find((a) => a.startsWith("of="));
       if (of) targets.push(of.slice(3));
-      else if (operands.length > 0) targets.push(operands[operands.length - 1]);
       break;
     }
     case "rsync": {
-      if (operands.length > 0) targets.push(operands[operands.length - 1]);
+      const parsed = parsedVerbArgs(args, RSYNC_VALUE_FLAGS);
+      if (parsed.operands.length > 0) targets.push(parsed.operands[parsed.operands.length - 1]);
       break;
     }
     case "sed": {
-      // In-place edits write their file operands (first operand is the script).
-      const inPlace = args.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(a));
-      if (inPlace) targets.push(...operands.slice(1));
+      const parsed = parsedVerbArgs(args, SED_VALUE_FLAGS);
+      const inPlace = hasFlag(parsed, ["-i", "--in-place"]);
+      if (inPlace) {
+        const scriptFlag = hasFlag(parsed, ["-e", "--expression", "-f", "--file"]);
+        targets.push(...(scriptFlag ? parsed.operands : parsed.operands.slice(1)));
+      }
       break;
     }
     case "curl": {
-      for (let k = 0; k < args.length; k++) {
-        if ((args[k] === "-o" || args[k] === "--output") && args[k + 1]) targets.push(args[k + 1]);
-        else if (args[k].startsWith("-o") && args[k].length > 2 && !args[k].startsWith("--")) targets.push(args[k].slice(2));
-        else if (args[k].startsWith("--output=")) targets.push(args[k].slice("--output=".length));
-      }
+      const parsed = parsedVerbArgs(args, CURL_VALUE_FLAGS);
+      targets.push(...flagValues(parsed, ["-o", "--output"]));
       break;
     }
     case "wget": {
-      for (let k = 0; k < args.length; k++) {
-        if ((args[k] === "-O" || args[k] === "--output-document") && args[k + 1]) targets.push(args[k + 1]);
-        else if (args[k].startsWith("--output-document=")) targets.push(args[k].slice("--output-document=".length));
-      }
+      const parsed = parsedVerbArgs(args, WGET_VALUE_FLAGS);
+      targets.push(...flagValues(parsed, ["-O", "--output-document"]));
       break;
     }
     case "tar": {
-      for (let k = 0; k < args.length; k++) {
-        if ((args[k] === "-C" || args[k] === "--directory") && args[k + 1]) targets.push(args[k + 1]);
-        else if (args[k].startsWith("--directory=")) targets.push(args[k].slice("--directory=".length));
-      }
+      const parsed = parsedVerbArgs(args, TAR_VALUE_FLAGS);
+      targets.push(...flagValues(parsed, ["-C", "--directory"]));
       break;
     }
     case "unzip": {
-      for (let k = 0; k < args.length; k++) {
-        if ((args[k] === "-d" || args[k] === "--destination") && args[k + 1]) targets.push(args[k + 1]);
-      }
+      const parsed = parsedVerbArgs(args, UNZIP_VALUE_FLAGS);
+      targets.push(...flagValues(parsed, ["-d", "--destination"]));
       break;
     }
     case "git": {
@@ -924,8 +1088,8 @@ function remoteReason(peeled: Peeled): string | undefined {
   }
   if (verb === "ssh" || verb === "scp") return "writes somewhere remote (not this machine)";
   if (verb === "rsync") {
-    const ops = args.filter((a) => !a.startsWith("-"));
-    const dest = ops[ops.length - 1] ?? "";
+    const parsed = parsedVerbArgs(args, RSYNC_VALUE_FLAGS);
+    const dest = parsed.operands[parsed.operands.length - 1] ?? "";
     if (/^[^/\s]+:/.test(dest)) return "writes somewhere remote (not this machine)";
   }
   if (REMOTE_SUBCOMMANDS[verb]?.has(firstArg)) return "writes somewhere remote (not this machine)";
@@ -947,15 +1111,30 @@ function remoteReason(peeled: Peeled): string | undefined {
   if (verb === "gem" && firstArg === "push") return "writes somewhere remote (not this machine)";
   if (verb === "twine" && firstArg === "upload") return "writes somewhere remote (not this machine)";
   if (verb === "gh") {
-    const words = subcommandWords(args);
+    const parsed = parsedVerbArgs(args, GH_VALUE_FLAGS);
+    const words = parsed.operands.slice(0, 3);
     const joined = words.join(" ");
-    if (words[0] === "api" && args.some((a) => a === "-X" || a.startsWith("--method")) && !args.some((a) => a === "GET" || a === "--method=GET" || a === "--method" )) return "writes somewhere remote (not this machine)";
-    if (/(release upload|release delete|pr merge|pr close|issue (close|delete|comment)|repo delete|gist delete)/.test(joined)) return "writes somewhere remote (not this machine)";
+    if (words[0] === "api") {
+      const method = flagValues(parsed, ["-X", "--method"]).at(-1)?.toUpperCase();
+      const writesBody = hasFlag(parsed, ["-f", "--raw-field", "-F", "--field", "--input"]);
+      if (writesBody || (method !== undefined && method !== "GET")) return "writes somewhere remote (not this machine)";
+    }
+    if (/(release upload|release delete|pr merge|pr close|issue (close|delete|comment)|repo delete|gist delete)/.test(joined)) {
+      return "writes somewhere remote (not this machine)";
+    }
     return undefined;
   }
-  if (verb === "curl" || verb === "wget") {
-    const joined = args.join(" ");
-    if (/\s-T\s|--upload-file|-F\s|--form\s|-d\s|--data|--form-string|--data-raw|--data-binary|--data-urlencode|-X\s+(POST|PUT|PATCH|DELETE)\b|--request\s+(POST|PUT|PATCH|DELETE)\b/.test(` ${joined} `)) {
+  if (verb === "curl") {
+    const parsed = parsedVerbArgs(args, CURL_VALUE_FLAGS);
+    const method = flagValues(parsed, ["-X", "--request"]).at(-1)?.toUpperCase();
+    const uploads = hasFlag(parsed, ["-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "-F", "--form", "--form-string", "-T", "--upload-file"]);
+    if (uploads || (method !== undefined && ["POST", "PUT", "PATCH", "DELETE"].includes(method))) return "writes somewhere remote (not this machine)";
+    return undefined;
+  }
+  if (verb === "wget") {
+    const parsed = parsedVerbArgs(args, WGET_VALUE_FLAGS);
+    const method = flagValues(parsed, ["--method"]).at(-1)?.toUpperCase();
+    if (hasFlag(parsed, ["--post-data", "--post-file", "--body-data", "--body-file"]) || (method !== undefined && method !== "GET")) {
       return "writes somewhere remote (not this machine)";
     }
   }
@@ -976,8 +1155,7 @@ function installRisk(peeled: Peeled): Risk | undefined {
   const payload = (): Risk => ({ reason: `installs software (${verb})`, scope: "global" });
   // --user / --system / --prefix outside the tree are scored as global so
   // scope never claims "local" for an install that lands elsewhere.
-  const globalFlag =
-    args.includes("-g") || args.includes("--global") || args.includes("--user") || args.includes("--system") || args.some((a) => a.startsWith("--prefix"));
+  const globalFlag = hasFlag(parsedVerbArgs(args, INSTALL_VALUE_FLAGS), ["-g", "--global", "--user", "--system", "--prefix"]);
   const execFamily = verb === "npx" || verb === "bunx" || verb === "uvx" || ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && (first === "dlx" || first === "exec"));
   if (execFamily) return userland();
   if ((verb === "npm" || verb === "pnpm" || verb === "yarn" || verb === "bun") && ["install", "add", "i", "ci"].includes(first)) return globalFlag ? payload() : userland();
@@ -1070,10 +1248,11 @@ function judgeSegment(seg: Segment, ctx: JudgeContext): Risk | undefined {
     return { reason: `runs a command named by a variable or substitution (${peeled.verbWord}), whose identity cannot be read from the text` };
   }
   if (peeled.elevation) return { reason: "uses sudo" };
-  const allWords = [...seg.words, ...seg.redirects.map((r) => r.target ?? "")];
-  // Credential paths judged where bytes land (symlink aliases included) —
-  // the shell judge uses the same landing rule as the read tools.
-  if (allWords.some((w) => w && (isCredentialWord(w) || namesCredentialFile(ctx.cwd, w)))) {
+  // Credential paths judged where bytes land (symlink aliases included),
+  // over path-role operands only — free text (commit messages, grep
+  // patterns, echo arguments) and option values with whitespace are not
+  // paths and never ask.
+  if (credentialTargetsFor(peeled, seg).some((w) => w && !/\s/.test(w) && (isCredentialWord(w) || namesCredentialFile(ctx.cwd, w)))) {
     return { reason: "touches a credential file" };
   }
   // Text-as-code executors: the payload is the command; a human sees it.

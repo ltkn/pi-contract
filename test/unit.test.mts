@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, runGate, hygieneIssues, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
+import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
 import { EXPLORER_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
@@ -1329,6 +1329,23 @@ test("a fail-before run that dies on a missing export this change adds to an exi
   assert.equal(gate.failBefore[0]?.proved, true);
   assert.match(gate.failBefore[0]?.detail ?? "", /proved by missing surface.*src\/app\.mjs/);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a report that names no tests from an existing file proves nothing, even on exit 0", () => {
+  const verdict = failBeforeVerdict({
+    rel: "test/legacy.test.mjs",
+    run: { exitCode: 0, output: "" },
+    baseline: { exitCode: 0, output: "" },
+    declaredNames: new Set(["legacy"]),
+    addedFiles: [],
+    changedFiles: ["test/legacy.test.mjs"],
+    overlay: { tests: [{ file: "test/other.test.mjs", name: "other", status: "passed" as const }] },
+    base: { tests: [{ file: "test/legacy.test.mjs", name: "legacy", status: "passed" as const }] },
+    baseFileExists: true,
+  });
+  assert.equal(verdict.proved, false);
+  assert.equal(verdict.reason, "no-file-tests");
+  assert.equal(verdict.weakPreservation, undefined, "a file whose tests the report never names cannot claim preservation");
 });
 
 test("fail-before builds the base first, so build-to-test pipelines prove honestly", async () => {
@@ -4106,5 +4123,109 @@ test("state root refuses a .pi symlink escaping the project", () => {
   fs.rmSync(path.join(dir, ".pi"), { force: true });
   assert.equal(stateRoot(dir), path.join(dir, ".pi", "contract"));
   fs.rmSync(outside, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("commandRisk: credential paths are path operands only, and option spellings still reach the hard classes", () => {
+  const opts = { cwd: "/work/proj", writableRoots: ["/work/proj"] };
+  // Free text (commit messages, grep patterns, echo arguments) is prose, not a credential path.
+  assert.equal(commandRisk('git commit -m "fix .env loading"', opts)?.reason ?? "", "modifies git state in the repository (git commit)");
+  assert.equal(commandRisk('echo "the .env file"', opts), undefined);
+  assert.equal(commandRisk("grep -rn credentials src", opts), undefined);
+  assert.equal(commandRisk("rg API_KEY docs", opts), undefined);
+  // Path operands still ask.
+  assert.match(commandRisk("cat .env", opts)?.reason ?? "", /credential/);
+  assert.match(commandRisk("git add .env", opts)?.reason ?? "", /credential/);
+  assert.match(commandRisk("grep -rn pattern .env", opts)?.reason ?? "", /credential/);
+  // Remote writes in attached, separate and `=` option spellings.
+  for (const cmd of ["gh api --method POST repos/x", "gh api -XPOST repos/x", "gh api -f q=1 repos/x", "curl -XPOST https://x", "curl -d@data.json https://x", "curl --request=DELETE https://x"]) {
+    assert.match(commandRisk(cmd, opts)?.reason ?? "", /remote/, cmd);
+  }
+  assert.equal(commandRisk("gh api --method GET repos/x", opts), undefined);
+  assert.equal(commandRisk('curl -s -H "Authorization: Bearer $API_KEY" https://x', opts), undefined);
+  // Moving a file out of the allowed roots removes it there: judged as a write outside.
+  assert.match(commandRisk("mv ~/Documents/important /tmp/x", opts)?.reason ?? "", /outside/);
+  assert.equal(commandRisk("mv src/a.txt src/b.txt", opts), undefined);
+  // Separate short flags never swallow the operands they precede, and `--reference`
+  // replaces the mode/owner operand rather than preceding it.
+  for (const cmd of ["rm -r /outside/x", "rm -d /outside/x", "chmod -c 755 /outside/x", "chmod --reference /etc/passwd /outside/dir", "chown --reference=/etc/passwd /outside/dir"]) {
+    assert.match(commandRisk(cmd, opts)?.reason ?? "", /outside/, cmd);
+  }
+  assert.match(commandRisk("rm -r node_modules", opts)?.reason ?? "", /installed dependencies/);
+});
+
+test("workspace detection runs only subpackages its patterns cover; unmatched packages keep their own stack", () => {
+  const dir = tempRepo();
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  for (const sub of ["packages/core", "apps/web"]) {
+    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    fs.writeFileSync(path.join(dir, sub, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  }
+  const stacks = detectStacks(dir, {}, ["apps/web/x.ts"]);
+  assert.ok(
+    stacks.some((s) => s.label === "node" && s.commands.test === "npm run test --workspaces --if-present"),
+    JSON.stringify(stacks),
+  );
+  const web = stacks.find((s) => s.label === "apps/web");
+  assert.ok(web, JSON.stringify(stacks));
+  assert.equal(web.commands.test, "npm --prefix apps/web run test");
+  assert.equal(owningStackIndex(stacks, "apps/web/web.test.mjs"), stacks.indexOf(web), "the unmatched package's test is owned by its own stack");
+  assert.equal(owningStackIndex(stacks, "packages/core/core.test.mjs"), 0, "a matched package's test is owned by the workspace stack");
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  const empty = tempRepo();
+  fs.writeFileSync(path.join(empty, "package.json"), JSON.stringify({ workspaces: [] }));
+  fs.mkdirSync(path.join(empty, "apps/web"), { recursive: true });
+  fs.writeFileSync(path.join(empty, "apps/web/package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  assert.equal(detectCommands(empty, {}, ["apps/web/x.ts"]).test, "npm --prefix apps/web run test", "an empty workspaces list does not suppress the package stack");
+  fs.rmSync(empty, { recursive: true, force: true });
+});
+
+test("a gate verdict is not persisted once the contract it judged moved on", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gate-ident-"));
+  try {
+    writeActive(dir, { name: "x", phase: "planning", baseSha: null, createdAt: 1 });
+    const verdict = { at: 1, ok: true, checks: [], failures: [], changedFiles: [], hygiene: [], failBefore: [] };
+    writeGate(dir, "x", verdict, () => false);
+    assert.equal(fs.existsSync(path.join(changeDir(dir, "x"), "gate.json")), false, "a moved contract never inherits the stale verdict");
+    writeGate(dir, "x", verdict, () => true);
+    assert.equal(readGate(dir, "x")?.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an adapter report proves a new export by missing surface, not no-file-tests", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node run.mjs" } }));
+  fs.writeFileSync(
+    path.join(dir, "run.mjs"),
+    "import fs from 'node:fs';\nconst out = process.env.CONTRACT_REPORT;\nlet tests = [];\nif (fs.existsSync('./test/mul.test.mjs')) {\n  try {\n    const app = await import('./src/app.mjs');\n    if (!app.mul) throw new SyntaxError(\"The requested module '../src/app.mjs' does not provide an export named 'mul'\");\n    tests = [{ file: 'test/mul.test.mjs', name: 'mul', status: 'passed' }];\n  } catch (err) {\n    console.error(String(err));\n    process.exitCode = 1;\n  }\n}\nif (out) fs.writeFileSync(out, JSON.stringify({ tests }));\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "contract.adapter.json"),
+    JSON.stringify({
+      stacks: [
+        { kind: "node", label: "web", commands: { test: "node run.mjs" }, tests: ["test/**"], report: { format: "json", path: ".contract/report.json" } },
+      ],
+      harness: ["test/**", "run.mjs"],
+      instruments: ["package.json", "contract.adapter.json"],
+    }),
+  );
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n");
+  fs.writeFileSync(path.join(dir, "test/mul.test.mjs"), "import { mul } from '../src/app.mjs';\nexport const ok = mul(2, 3) === 6;\n");
+  fs.mkdirSync(path.join(dir, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- mul(2, 3) is 6\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/mul.test.mjs"] });
+  assert.equal(gate.ok, true, gate.failures.join("\n"));
+  assert.equal(gate.failBefore[0]?.proved, true, JSON.stringify(gate.failBefore));
+  assert.equal(gate.failBefore[0]?.weak, true, JSON.stringify(gate.failBefore));
+  assert.equal(gate.failBefore[0]?.kind, "missing-surface", JSON.stringify(gate.failBefore));
+  assert.match(gate.failBefore[0]?.detail ?? "", /proved by missing surface.*src\/app\.mjs/);
   fs.rmSync(dir, { recursive: true, force: true });
 });

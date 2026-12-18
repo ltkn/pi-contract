@@ -245,9 +245,22 @@ export function forgetPlanningSession(ctx: ExtensionContext): void {
 /** NUL-separated listing from one git command (porcelain text quotes spacey paths and collapses untracked dirs — both silently missed changes). */
 function gitListedZ(cwd: string, args: string[]): string[] {
   try {
-    return execFileSync("git", args, { cwd, timeout: 10_000, encoding: "utf8" }).split("\0").filter(Boolean);
+    return execFileSync("git", args, { cwd, timeout: 10_000, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0").filter(Boolean);
   } catch {
     return [];
+  }
+}
+
+/** Cheap metadata fingerprint for ignored files: the listing walks them, but their bytes never enter the change. */
+function metaFingerprint(abs: string): string {
+  try {
+    const stat = fs.lstatSync(abs);
+    if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(abs)}`;
+    if (!stat.isFile()) return "other";
+    const mode = (stat.mode & 0o111) !== 0 ? "x" : "-";
+    return `meta:${mode}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return "absent";
   }
 }
 
@@ -290,15 +303,18 @@ function snapshotTrees(repos: readonly { rel: string; root: string }[]): TreeSna
     // Ignored files are measured too (outside install trees, capped):
     // planning's promise is that a shell change is *named*, and an
     // ignored local database/.env mutated silently broke it.
+    const ignored = new Set<string>();
     let ignoredMeasured = 0;
     for (const f of gitListedZ(repo.root, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])) {
       if (ignoredMeasured >= 2_000) break;
-      if (f.split("/").some((s) => INSTALL_SEGMENTS.includes(s))) continue;
+      if (f.split("/").some((s) => INSTALL_SEGMENTS.includes(s.toLowerCase()))) continue;
       dirty.add(f);
+      ignored.add(f);
       ignoredMeasured++;
     }
     for (const file of dirty) {
-      values.set(`${repo.root}\0${shownRepoPath(repo.rel, file)}`, fileFingerprint(path.join(repo.root, file)));
+      const abs = path.join(repo.root, file);
+      values.set(`${repo.root}\0${shownRepoPath(repo.rel, file)}`, ignored.has(file) ? metaFingerprint(abs) : fileFingerprint(abs));
     }
   }
   return { values, relOf };
@@ -317,13 +333,18 @@ export async function startBuild(
   pi: ExtensionAPI,
   onPhaseChange?: (ctx: ExtensionCommandContext) => void,
 ): Promise<boolean> {
-  const active = readActive(ctx.cwd);
+  // Captured before any replacement: ctx and pi are invalidated by
+  // ctx.newSession(), so nothing after that call may read them; the
+  // withSession callback gets the live next ctx.
+  const key = sessionKey(ctx);
+  const cwd = ctx.cwd;
+  const active = readActive(cwd);
   if (!active) {
     ctx.ui.notify("Contract: no frozen contract to build. Plan first with /c:plan, then /c:build.", "warning");
     return false;
   }
-  const contract = readContract(ctx.cwd, active.name);
-  const change = readChange(ctx.cwd, active.name);
+  const contract = readContract(cwd, active.name);
+  const change = readChange(cwd, active.name);
   if (!contract || !change?.specReady) {
     ctx.ui.notify("Contract: the spec is not frozen yet. The planner freezes it with ct_spec after /c:build.", "warning");
     return false;
@@ -332,7 +353,7 @@ export async function startBuild(
   // the human's explicit choice (the displaced builder loses its guards and
   // ct_done), never a silent side effect of typing the command again. The
   // owning session restarting itself needs no confirmation.
-  if (active.phase === "building" && active.builderSession && active.builderSession !== sessionKey(ctx)) {
+  if (active.phase === "building" && active.builderSession && active.builderSession !== key) {
     if (!ctx.hasUI) {
       ctx.ui.notify(`Contract: "${active.name}" is already building in another session; refusing to start a second builder without anyone to ask.`, "warning");
       return false;
@@ -352,7 +373,7 @@ export async function startBuild(
     ctx.hasUI &&
     (active.phase === "building" || active.phase === "paused") &&
     active.builderSession &&
-    active.builderSession === sessionKey(ctx)
+    active.builderSession === key
   ) {
     const choice = await ctx.ui.select(
       `This session ${active.phase === "building" ? "is" : "was"} the builder for "${active.name}". Starting a fresh builder in a new session leaves this tab unguarded (plain Pi — no ct_done, no write guards). Continue here instead with /c:build --here, or start fresh?`,
@@ -366,79 +387,83 @@ export async function startBuild(
   // silently lose its guards and ct_done).
   const expectedClaim = { phase: active.phase, builderSession: active.builderSession };
   const resuming = active.phase === "paused" || active.phase === "building";
-  const lastGate = resuming ? readGate(ctx.cwd, active.name) : undefined;
+  const lastGate = resuming ? readGate(cwd, active.name) : undefined;
   const prompt = builderPrompt({
     title: change.title,
     contract,
     doneWhen: doneWhenItems(contract),
-    repos: resolveRepos(ctx.cwd, change.repos ?? []).map((r) => r.rel),
+    repos: resolveRepos(cwd, change.repos ?? []).map((r) => r.rel),
     testsFromPreviousAttempt: change.attempts > 0 ? change.tests : undefined,
     direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
     previousGate: lastGate ? gateSummary(lastGate, { maxFailures: 6, maxChars: 4_000 }) : undefined,
     assumptions: resuming && change.assumptions.length > 0 ? change.assumptions : undefined,
     dirtyAtFreeze: change.dirtyAtFreeze && change.dirtyAtFreeze.length > 0 ? change.dirtyAtFreeze : undefined,
-    extra: readConfig(ctx.cwd).config.extra.build,
+    extra: readConfig(cwd).config.extra.build,
   });
-  const markBuilding = (cwd: string, builderSession: string) => {
+  const markBuilding = (buildCwd: string, builderSession: string) => {
     // Compare-and-swap on the claim captured at entry, held under the
     // cross-process state lock: if the phase or owning builder moved
     // while dialogs/session creation ran — or in the final instant from
     // another process — that start lost the race and claims nothing.
-    return withStateLockSync(cwd, () => {
-      const current = readActive(cwd);
+    return withStateLockSync(buildCwd, () => {
+      const current = readActive(buildCwd);
       if (!current || current.name !== active.name) return false;
       if (current.phase !== expectedClaim.phase || current.builderSession !== expectedClaim.builderSession) return false;
-      writeActive(cwd, { ...current, phase: "building", builderSession });
+      writeActive(buildCwd, { ...current, phase: "building", builderSession });
       // A human-started pass gets a fresh stall budget; the prompt above was
       // built from the pre-reset state, so the handoff still names prior tests.
-      const fresh = readChange(cwd, active.name);
-      if (fresh) writeChange(cwd, { ...fresh, attempts: 0, bestFailures: null });
+      const fresh = readChange(buildCwd, active.name);
+      if (fresh) writeChange(buildCwd, { ...fresh, attempts: 0, bestFailures: null });
       return true;
     });
   };
   if (options.here) {
-    if (!markBuilding(ctx.cwd, sessionKey(ctx))) {
+    if (!markBuilding(cwd, key)) {
       ctx.ui.notify(`Contract: the build claim for "${active.name}" was lost while starting; this session did not become the builder.`, "warning");
       return false;
     }
     setPlanning(pi, ctx, false);
-    clearPlanningOwner(ctx.cwd, sessionKey(ctx));
+    clearPlanningOwner(cwd, key);
     onPhaseChange?.(ctx);
     pi.sendUserMessage(prompt);
     return true;
   }
   let claimLost = false;
-  pendingBuilderSpawns.add(sessionKey(ctx));
+  const currentSessionFile = ctx.sessionManager.getSessionFile();
+  pendingBuilderSpawns.add(key);
   let result: Awaited<ReturnType<typeof ctx.newSession>>;
   try {
     result = await ctx.newSession({
-      ...(ctx.sessionManager.getSessionFile() ? { parentSession: ctx.sessionManager.getSessionFile() as string } : {}),
+      ...(currentSessionFile ? { parentSession: currentSessionFile } : {}),
       withSession: async (next) => {
         if (!markBuilding(next.cwd, sessionKey(next))) {
           claimLost = true;
+          try {
+            next.ui?.notify(
+              `Contract: another builder claimed "${active.name}" while this build session was starting, so this start claimed nothing and sent no prompt. Planning stays on in the session you came from.`,
+              "warning",
+            );
+          } catch {
+            /* diagnostics must never break the replacement session */
+          }
           return;
         }
+        onPhaseChange?.(next);
         await next.sendUserMessage(prompt);
       },
     });
   } finally {
-    pendingBuilderSpawns.delete(sessionKey(ctx));
+    pendingBuilderSpawns.delete(key);
   }
+  // result.cancelled means no replacement happened (the old ctx is still
+  // live); after a replacement the old ctx/pi are stale, so nothing here
+  // reads them. session_shutdown already cleared the planner's mode/owner
+  // and the new session's session_start refreshes the footer.
   if (result.cancelled) {
     ctx.ui.notify("Contract: the build session was not started.", "warning");
     return false;
   }
-  if (claimLost) {
-    ctx.ui.notify(
-      `Contract: another builder claimed "${active.name}" while this build session was starting, so this start claimed nothing and sent no prompt. Planning stays on here.`,
-      "warning",
-    );
-    return false;
-  }
-  setPlanning(pi, ctx, false);
-  clearPlanningOwner(ctx.cwd, sessionKey(ctx));
-  onPhaseChange?.(ctx);
-  return true;
+  return !claimLost;
 }
 
 export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: ExtensionContext) => void): void {

@@ -20,7 +20,10 @@ programmatic gate decide "done" (`ct_done`).
   `/c:build` dispatch (fresh session via `ctx.newSession`, or
   `--here` in-session; builder claim is compare-and-swap, a frozen spec
   builds from any session — owner-aware routing, so a displaced planner
-  builds directly; pending dispatches arm only their own session's freeze
+  builds directly; after `ctx.newSession()` the captured ctx/pi are stale,
+  so all post-replacement work runs inside `withSession`'s next ctx and
+  pre-replacement data (session key, cwd) is captured first;
+  pending dispatches arm only their own session's freeze
   generation and expire with their contract; `/c:plan` refuses
   inside the live builder session; one intent table (`buildIntentFor`) routes
   `/c:build` — freeze vs resume vs build-frozen vs close-first, so a new-topic
@@ -52,17 +55,23 @@ programmatic gate decide "done" (`ct_done`).
   byte-for-byte. Auto-detection remains only as the legacy starter path
   when no adapter file exists.
 - `report.ts` — structured test reports (JUnit XML, generic Contract JSON
-  `{tests:[{file,name,status}]}`, Vitest/Jest JSON) and the report-only
-  fail-before rule (`failBeforeFromReports`): failed identities come from
-  reports written at `$CONTRACT_REPORT`, never from stdout grammar. Absolute
-  paths compare canonical roots (macOS `/var` vs `/private/var`); JUnit
-  classnames attribute by path for Vitest, package suffix for Java and
-  class suffix for Python. Truncated, unclosed or count-mismatched JUnit
-  reports and malformed Vitest/Jest JSON fail closed (no smaller suite is
-  read from them). A runner without a report proves nothing at fail-before;
-  a new failing test on base proves strong, a pre-existing file with no
-  test-count growth and no new failure is weak preservation, and a new file
-  passing on base is unproved.
+  `{tests:[{file,name,status}]}`, Vitest/Jest JSON): test identities come
+  from reports written at `$CONTRACT_REPORT`, never from stdout grammar.
+  Absolute paths compare canonical roots (macOS `/var` vs `/private/var`);
+  JUnit classnames attribute by path for Vitest, package suffix for Java and
+  class suffix for Python; XML text containers (CDATA, comments, PIs,
+  system-out/err) are stripped before tag scanning; suite-load rows
+  (`Test suite failed to run`, path-shaped names) are not executed test
+  identities (`isSuiteLoadIdentity`). Truncated, unclosed or count-mismatched
+  JUnit reports and malformed Vitest/Jest JSON fail closed (no smaller suite
+  is read from them). Fail-before is one rule in gate.ts (`failBeforeVerdict`)
+  over stdout identities or report identities alike: compile/load deaths
+  prove only weak missing-surface when the change provides the missing
+  file/export/symbol; a new failing test on base proves strong; a
+  pre-existing file with no test-count growth and no new failure is weak
+  preservation; a new file passing on base is unproved. A runner without a
+  report (legacy path) keeps its stdout proof; an adapter stack declaring
+  no report proves nothing.
 - `gate.ts` — per contract repository (adapter repos use their declared
   stacks/harness/instruments and structured reports; legacy repos keep the
   starter heuristics): format check in a throwaway copy
@@ -104,19 +113,24 @@ programmatic gate decide "done" (`ct_done`).
   stays the test bootstrap shape) overlaid, each
   file alone over that, and a genuine
   no-overlay baseline whose failing identities subtract by file+leaf
-  (`failBeforeVerdict`: an attributable failing identity whose name the file
+  (`failBeforeVerdict`, one rule for stdout identities and report
+  identities alike: an attributable failing identity whose name the file
   did not declare at base — deletion-only consolidation excepted — with
-  output file attribution vetoing name-matching, compile/load deaths
+  output file attribution vetoing name-matching; compile/load deaths
   unproved in every detected runner's spelling unless the death is
   missing surface this change provides (`missingSurface` + today's
-  `providedIdentifiers` — then it proves, named as such, in the verdict
+  `providedIdentifiers` — then it proves weak, named as such, in the verdict
   and in the rebuild-after-overlay path alike; a baseline itself
   compile/load-dead lends nothing), and bare `error:` never a
-  death signal: cargo's failure trailer is one);
+  death signal: cargo's failure trailer is one; suite-load report rows
+  are never executed identities);
   proofs cached per file
   by hash of base + adapter + build/test commands + test and harness contents in
   `gate.json`; judged-bytes hashes are taken immediately before each repo's
-  copy). Main-gate tool caches are reusable under `os.tmpdir()/contract-gate-cache`,
+  copy; the verdict write re-proves under the state lock that the active
+  contract name and freeze generation are still the ones the gate judged,
+  so a contract committed, abandoned or re-frozen mid-gate never inherits
+  the verdict or its proofs). Main-gate tool caches are reusable under `os.tmpdir()/contract-gate-cache`,
   keyed by repository + adapter + lockfile bytes + gateEnv/config commands
   (base proofs keep per-run caches). One aggregate gate deadline (`gateDeadlineSec`) bounds the whole
   run across per-command timeouts. One gate at a
@@ -153,8 +167,13 @@ programmatic gate decide "done" (`ct_done`).
   simple shell lexer (quote removal/concatenation, `${IFS}`, basic wrapper
   peeling with elevation recorded, shell-keyword prefixes, fd redirects,
   heredoc-to-executor, substitutions judged recursively, literal write
-  destinations landed via symlink resolution, credential paths judged at
-  the landing path like the read tools, pipes from a fetch into an
+  destinations landed via symlink resolution, `mv` sources judged as write
+  targets, credential paths judged at the landing path like the read tools
+  and only on path-role operands (redirects, write destinations, file
+  operands — free text such as commit messages, grep patterns and echo
+  arguments never ask), one option/operand split (`--opt=value`,
+  `--opt value`, `-Xvalue`, short clusters, `--`) feeding the remote,
+  install, git and write checks, pipes from a fetch into an
   executor, inline-code payloads, mutating-git verbs askable everywhere —
   exempt only in a disposable temp copy, keyed on the *effective* repo dir
   so `-C`/`--git-dir` redirections out of scratch are judged); deliberately
@@ -181,7 +200,9 @@ programmatic gate decide "done" (`ct_done`).
   for every entry point; submodule and
   symlinked-dir aware, links recreated, every entry containment-checked;
   change detection mode/type-aware so chmod and file↔link swaps stay
-  changes, `--no-renames` so moves surface as delete+add; base submodules
+  changes, `--no-renames` so moves surface as delete+add; base blob/path
+  lookups are path-scoped to the changed/reported paths (batched `ls-tree
+  -- <paths>`; `pathsAt`), never a whole-tree listing; base submodules
   materialised at their recorded commits at any depth; `freezeBase` throws
   rather than falling back to HEAD, anchors snapshots under
   `refs/contract/base-<sha>` (deleted when the contract replaces/closes it, never by namespace sweep) and snapshots
@@ -192,7 +213,9 @@ programmatic gate decide "done" (`ct_done`).
   nested `node --test` runs actually run); `notify.ts` — desktop ping when
   a build passes or pauses. `stack.ts` detects stacks per toolchain (never
   precedence-merged): Node scripts/subpackages (scaffold placeholders
-  skipped), Cargo, Maven/Gradle wrapper-aware, evidence-based Python
+  skipped; declared workspace patterns cover exactly the subpackages they
+  match, and unmatched packages keep their own per-package stacks,
+  selected by changed paths), Cargo, Maven/Gradle wrapper-aware, evidence-based Python
   (pytest only when evidenced anywhere in the bounded tree walk, else
   unittest — or `manage.py test` for Django; venv interpreters from the
   one `PYTHON_VENV_DIRS` inventory copy-mirroring also uses, venv-named

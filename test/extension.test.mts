@@ -2281,3 +2281,53 @@ test("a Contract-spawned fresh builder is not greeted as a stray fork", async ()
   fs.rmSync(repo.dir, { recursive: true, force: true });
   fs.rmSync(repo2.dir, { recursive: true, force: true });
 });
+
+test("/c:build survives a replacement that invalidates the old ctx (Pi's real newSession)", async () => {
+  const { dir, builderFile } = builderRepo();
+  const activePath = path.join(dir, ".pi/contract/active.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(activePath, JSON.stringify({ ...active, phase: "planning", builderSession: undefined }));
+  const { pi, commands } = fakePi();
+  contract(pi);
+  let live = true;
+  const stale = (): void => {
+    if (!live) throw new Error("This extension ctx is stale after session replacement");
+  };
+  const sent: string[] = [];
+  const ctx = {
+    get cwd() {
+      stale();
+      return dir;
+    },
+    get hasUI() {
+      stale();
+      return true;
+    },
+    get sessionManager() {
+      stale();
+      return { getSessionFile: () => path.join(dir, "old-plan.jsonl"), getEntries: () => [] };
+    },
+    get ui() {
+      stale();
+      return { notify: () => {}, select: async () => "Build it now", setStatus: () => {} };
+    },
+    newSession: async (opts: { withSession?: (next: unknown) => Promise<void> }) => {
+      live = false; // Pi invalidates the replaced session's runner before withSession runs
+      await opts.withSession?.({
+        cwd: dir,
+        hasUI: true,
+        sessionManager: { getSessionFile: () => path.join(dir, "new-builder.jsonl"), getEntries: () => [] },
+        ui: { notify: () => {}, setStatus: () => {} },
+        sendUserMessage: (t: unknown) => sent.push(String(t)),
+      });
+      return { cancelled: false };
+    },
+  };
+  await (commands.get("c:build") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx as never);
+  assert.equal(sent.length, 1, "the builder prompt is sent from the live next ctx");
+  const after = JSON.parse(fs.readFileSync(activePath, "utf8")) as { phase: string; builderSession?: string };
+  assert.equal(after.phase, "building");
+  assert.equal(after.builderSession, path.join(dir, "new-builder.jsonl"));
+  assert.notEqual(builderFile, after.builderSession);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

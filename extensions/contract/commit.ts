@@ -322,7 +322,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
             ctx.ui.notify(`Contract: could not prepare the commit index in ${repo.rel}; nothing (further) committed.`, "error");
             return;
           }
-          const added = await git(repo.root, ["add", "--", ...repo.files], { allowFail: true, env: idxEnv });
+          const added = await git(repo.root, ["--literal-pathspecs", "add", "--", ...repo.files], { allowFail: true, env: idxEnv });
           if (added.exitCode !== 0) {
             ctx.ui.notify(`Contract: git add failed in ${repo.rel}; nothing (further) committed.`, "error");
             return;
@@ -332,7 +332,7 @@ export function registerCommit(pi: ExtensionAPI, onPhaseChange?: (ctx: Extension
           const stagedEntries = new Map<string, { mode: string; oid: string }>();
           let stagedMoved: string | undefined;
           for (const file of repo.files) {
-            const listing = await git(repo.root, ["ls-files", "-s", "-z", "--", file], { allowFail: true, env: idxEnv });
+            const listing = await git(repo.root, ["--literal-pathspecs", "ls-files", "-s", "-z", "--", file], { allowFail: true, env: idxEnv });
             const entry = listing.stdout.split("\0").filter(Boolean)[0] ?? "";
             const m = /^(\d+) ([0-9a-f]{40}) \d+\t/.exec(entry);
             if (!m) {

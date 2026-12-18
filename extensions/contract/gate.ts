@@ -23,7 +23,6 @@ import {
   MAX_COPY_BYTES,
   changedFiles,
   copyWorktree,
-  filesAt,
   git,
   hashFileContent,
   headSha,
@@ -31,6 +30,7 @@ import {
   mirrorInstalls,
   listedFiles,
   materialiseSubmodulesAt,
+  pathsAt,
   readAt,
   realPathOrSelf,
   repoProblem,
@@ -40,9 +40,9 @@ import {
 } from "./git.ts";
 import { cacheEnvFor, cacheRedirectPrefix, envNameAllowed, privateTempRoot, shellQuote } from "./execenv.ts";
 import { detectStacks, detectStacksEx, type DetectedStack, type StackCommands } from "./stack.ts";
-import { assertStateFileContained, changeDir, doneWhenItems, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
+import { assertStateFileContained, changeDir, doneWhenItems, readActive, readChange, readContract, resolveRepos, shownRepoPath, stateRoot, withStateLockSync, writeJson } from "./state.ts";
 import { ADAPTER_FILE, adapterHarness, adapterInstrument, adapterMatchesAny, adapterReportPath, loadAdapter, type Adapter } from "./adapter.ts";
-import { failBeforeFromReports, readStructuredReport } from "./report.ts";
+import { isSuiteLoadIdentity, readStructuredReport, reportTestKey, testsForFile, type StructuredReport } from "./report.ts";
 
 export interface CheckOutcome {
   check: "format" | "build" | "tests" | "lint" | "fail-before";
@@ -144,8 +144,13 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   return lines.join("\n").slice(0, opts.maxChars ?? 12_000);
 }
 
-export function writeGate(cwd: string, name: string, gate: GateResult): void {
+export function writeGate(cwd: string, name: string, gate: GateResult, still?: () => boolean): void {
   withStateLockSync(cwd, () => {
+    // Identity-bound verdict: the caller's `still` re-proves under the state
+    // lock that the contract this gate judged is still the active one and at
+    // the same freeze generation; a contract committed, abandoned or
+    // re-frozen while the gate ran never inherits this verdict or its proofs.
+    if (still && !still()) return;
     fs.mkdirSync(path.dirname(gatePath(cwd, name)), { recursive: true });
     const tmp = `${gatePath(cwd, name)}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(gate, null, 2)}\n`);
@@ -948,17 +953,6 @@ export function failingForFile(
  */
 const ASSERT_SIGNATURE = /AssertionError|ERR_ASSERTION|panicked at|Assertion failed|XCTAssert\w* failed|Expectation failed|recorded an issue|Assert\.\w+\(\)\s+Failure/i;
 
-export type FailBeforeReason =
-  | "proved"
-  | "missing-surface"
-  | "timeout"
-  | "aborted"
-  | "baseline-interrupted"
-  | "load"
-  | "compile"
-  | "passes-on-base"
-  | "unattributed";
-
 /** Whether `current` is its base text with lines only removed (a move/consolidation edit). Pure. */
 export function onlyRemovals(base: string, current: string): boolean {
   const counts = new Map<string, number>();
@@ -976,25 +970,30 @@ export function onlyRemovals(base: string, current: string): boolean {
   return true;
 }
 
+export type FailBeforeReason =
+  | "proved"
+  | "missing-surface"
+  | "timeout"
+  | "aborted"
+  | "baseline-interrupted"
+  | "load"
+  | "compile"
+  | "passes-on-base"
+  | "unattributed"
+  | "no-file-tests"
+  | "no-new-failure"
+  | "unproved";
+
 /**
- * The one fail-before proof rule, for every runner: the overlaid run must
- * carry a failing test identity attributable to this file whose name this
- * file did not already declare at the base — a delta against the file's own
- * base, so a suite already red at baseline cannot lend its failures to a
- * vacuous test (which produces no identity at all). A compile/load death
- * (no executed test) proves nothing either — with one attribution: when
- * the death is missing surface this change itself provides (a file,
- * export or symbol today's changed sources declare, `missingSurface`),
- * the death is sensitivity to the change's new API, the only proof a
- * new-entry-point behaviour can offer on the base code; a death on
- * surface the change never provides proves nothing. Either way the
- * baseline must not itself be compile/load-dead, or the base suite —
- * not this test — is the broken thing. A file edited by removals only
- * (a case moved to a sibling file, which proves there) needs no new name.
- * The sole fallback: a clean baseline plus a hard assertion signature and
- * no parsed identities at all (a plain-script runner Contract has no line
- * grammar for) — with a red baseline that fallback is exactly the hole this
- * rule exists to close. Pure.
+ * The one fail-before proof rule, for every runner and both evidence
+ * shapes (stdout identities or a structured report): the overlaid run
+ * must carry a failing test identity attributable to this file whose name
+ * this file did not already declare at the base, or a missing-surface
+ * death this change itself provides (weak). Timeouts, aborts, a
+ * compile/load death and an interrupted baseline prove nothing; a
+ * compile/load death matching surface this change provides is the weak
+ * missing-surface proof, never a strong one; a report's suite-load rows
+ * (a suite that failed to run) are not executed test identities. Pure.
  */
 export function failBeforeVerdict(args: {
   run: ShellResult;
@@ -1013,39 +1012,100 @@ export function failBeforeVerdict(args: {
   providedNames?: ReadonlySet<string>;
   /** Swift argument labels declared `Set<…>` in the proved file: their bracket printings canonicalize like dictionaries. */
   setParams?: ReadonlySet<string>;
-}): { proved: boolean; reason: FailBeforeReason; loadFile?: string; surfaceName?: string } {
+  /** Structured overlay report when the stack declares one; absent keeps the legacy stdout path. */
+  overlay?: StructuredReport;
+  base?: StructuredReport;
+  baseFileExists?: boolean;
+}): { proved: boolean; reason: FailBeforeReason; loadFile?: string; surfaceName?: string; weakPreservation?: boolean; detail?: string } {
   const { run, baseline } = args;
-  if (run.timedOut) return { proved: false, reason: "timeout" };
-  if (run.aborted) return { proved: false, reason: "aborted" };
-  if (baseline.timedOut || baseline.aborted) return { proved: false, reason: "baseline-interrupted" };
-  if (run.exitCode === 0) return { proved: false, reason: "passes-on-base" };
+  if (run.timedOut) return { proved: false, reason: "timeout", detail: "the fail-before run timed out on the base code; a timeout is not proof" };
+  if (run.aborted) return { proved: false, reason: "aborted", detail: "the fail-before run was aborted; an interruption is not proof" };
+  if (baseline.timedOut || baseline.aborted) {
+    return {
+      proved: false,
+      reason: "baseline-interrupted",
+      detail: `the baseline run without this test was ${baseline.timedOut ? "timed out" : "aborted"}, so no failure can be attributed by delta`,
+    };
+  }
+  const reportMode = args.overlay !== undefined;
+  const overlayTests = reportMode ? testsForFile(args.overlay!, args.rel).filter((t) => !isSuiteLoadIdentity(t)) : [];
+  const baseTests = reportMode && args.base ? testsForFile(args.base, args.rel).filter((t) => !isSuiteLoadIdentity(t)) : [];
+  const overlayFailed = overlayTests.filter((t) => t.status === "failed");
+  const baseFailed = reportMode && args.base ? args.base.tests.filter((t) => t.status === "failed" && !isSuiteLoadIdentity(t)) : [];
+  const runFailures = reportMode ? overlayFailed.map((t) => ({ id: t.name, ...(t.file ? { file: t.file } : {}) })) : failingTests(run.output, args.setParams);
+  const baselineFailures =
+    args.baselineFailures ??
+    (reportMode ? baseFailed.map((t) => ({ id: t.name, ...(t.file ? { file: t.file } : {}) })) : failingTests(baseline.output, args.setParams));
+  const baseNames = args.baseDeclaredNames ?? new Set<string>();
+  const grew = args.declaredNames.size > baseNames.size;
+  const grewDetail = (() => {
+    const newDeclared = [...args.declaredNames].filter((name) => !baseNames.has(name));
+    return `new declared test(s) (${newDeclared.slice(0, 5).join(", ")}${newDeclared.length > 5 ? `, … ${newDeclared.length - 5} more` : ""}) do not fail on the base code beyond the tests already failing there — a new test that passes on the base proves nothing about the behaviour; make it fail before the change (a test file of its own works too)`;
+  })();
+  const reportPass = (): ReturnType<typeof failBeforeVerdict> => {
+    if (args.baseFileExists && overlayTests.length <= baseTests.length) {
+      return { proved: false, reason: "passes-on-base", weakPreservation: true, detail: "this file existed at the base and passes there, so it proves preservation, not new behaviour" };
+    }
+    return { proved: false, reason: "passes-on-base", detail: "the new test passes on the code as it was before this change" };
+  };
+  if (run.exitCode === 0) {
+    if (reportMode) {
+      // A report naming no executed tests from this file proves nothing,
+      // even when the runner exits 0: preservation needs the tests named.
+      if (overlayTests.length === 0) {
+        return { proved: false, reason: "no-file-tests", detail: "the structured report names no executed tests from this file" };
+      }
+      return reportPass();
+    }
+    if (args.baseFileExists && !grew) {
+      return { proved: false, reason: "passes-on-base", weakPreservation: true, detail: "this file existed at the base and passes there, so it proves preservation, not new behaviour" };
+    }
+    if (args.baseFileExists && grew) return { proved: false, reason: "passes-on-base", detail: grewDetail };
+    return { proved: false, reason: "passes-on-base" };
+  }
+
   // Compile/load deaths are anchored to runner/compiler error lines, not
   // matched as words anywhere in output: a test named "… is not defined"
   // or an assertion diff quoting the message is a real executed failure.
-  // A structural death can still carry a pytest short-summary identity
-  // (`FAILED … - AttributeError`), so only the word-shaped matches are
-  // skipped when identities exist.
-  const runFailures = failingTests(run.output, args.setParams);
-  const baselineFailures = args.baselineFailures ?? failingTests(baseline.output, args.setParams);
   const compileRun = compileFailure(run.output);
   const loadOutput = loadFailureFile(run.output, args.addedFiles, args.changedFiles);
   const baselineDead =
     baselineFailures.length === 0 &&
     (compileFailure(baseline.output) || loadFailureFile(baseline.output, args.addedFiles, args.changedFiles) !== undefined);
-  // A structural death (anchored compile/load line) can carry a pytest
-  // short-summary identity too; it still proves nothing by a test
-  // identity. Only word matches inside a test name or assertion diff —
-  // with no structural death — are ignored.
+  // A structural death (anchored compile/load line, or no executed identity
+  // at all) can carry an attribution only when the missing surface is this
+  // change's own (`missingSurface`); suite-load report rows were filtered out
+  // above and are never an executed identity.
   const structuralRun = runFailures.length === 0 || compileRun || loadOutput !== undefined;
-  const surface = structuralRun
-    ? missingSurface(run.output, args.addedFiles, args.changedFiles, args.providedNames)
-    : undefined;
-  if (surface && !baselineDead) {
-    return { proved: true, reason: "missing-surface", loadFile: surface.file, surfaceName: surface.name };
-  }
+  const surface = structuralRun ? missingSurface(run.output, args.addedFiles, args.changedFiles, args.providedNames) : undefined;
+  if (surface && !baselineDead) return { proved: true, reason: "missing-surface", loadFile: surface.file, surfaceName: surface.name };
   const loadFile = run.exitCode !== 0 ? loadOutput : undefined;
   if (loadFile) return { proved: false, reason: "load", loadFile };
   if (compileRun) return { proved: false, reason: "compile" };
+  if (reportMode) {
+    if (overlayTests.length === 0) {
+      return { proved: false, reason: "no-file-tests", detail: "the structured report names no executed tests from this file" };
+    }
+    const baseDeclared = new Set(baseTests.map(reportTestKey));
+    const baseFailedKeys = new Set(baseFailed.map(reportTestKey));
+    const fresh = overlayFailed.some((t) => !baseDeclared.has(reportTestKey(t)) && !baseFailedKeys.has(reportTestKey(t)));
+    if (fresh) return { proved: true, reason: "proved" };
+    if (overlayFailed.length === 0) return reportPass();
+    if (args.baseFileExists && overlayTests.length <= baseTests.length) {
+      return {
+        proved: false,
+        reason: "unproved",
+        weakPreservation: true,
+        detail: "preservation — this file existed at the base and adds no tests, so it proves preservation, not new behaviour",
+      };
+    }
+    return {
+      proved: false,
+      reason: "no-new-failure",
+      detail: "no new test from this file fails on the base code beyond the tests already declared there — a new test that passes on the base proves nothing",
+    };
+  }
+
   const mine = failingForFile(runFailures, args.rel, args.declaredNames);
   // Baseline delta: an identity already failing in the no-overlay baseline
   // (same leaf, file-compatible — attributed to the same file or to
@@ -1055,15 +1115,10 @@ export function failBeforeVerdict(args: {
   const beyondBaseline = (f: FailingTest): boolean =>
     !baselineFailures.some((b) => {
       if (failingKey(b.id) !== failingKey(f.id)) return false;
-      // Both unattributed, or attributed to the same file: the same
-      // identity. Mixed attribution is a different representation of a
-      // failure (runners print some failures twice, once bare) — the
-      // file-attributed copy is the precise one and stays a delta.
       if (b.file === undefined || f.file === undefined) return b.file === undefined && f.file === undefined;
       return b.file.replace(/^\.\//, "") === f.file.replace(/^\.\//, "");
     });
   const delta = mine.filter(beyondBaseline);
-  const baseNames = args.baseDeclaredNames ?? new Set<string>();
   const fresh = delta.some((f) => !baseNames.has(f.id) && !baseNames.has(failingKey(f.id)));
   const subset = args.onlyRemovals === true && delta.length > 0;
   const assertionSignature = ASSERT_SIGNATURE.test(run.output);
@@ -1072,13 +1127,19 @@ export function failBeforeVerdict(args: {
   // identity and no assertion/compile signature in its output.
   const baselineClean =
     baseline.exitCode === 0 ||
-    (baselineFailures.length === 0 &&
-      !ASSERT_SIGNATURE.test(baseline.output) &&
-      !compileFailure(baseline.output));
+    (baselineFailures.length === 0 && !ASSERT_SIGNATURE.test(baseline.output) && !compileFailure(baseline.output));
   const fallback = baselineClean && runFailures.length === 0 && assertionSignature;
-  return fresh || subset || fallback
-    ? { proved: true, reason: "proved" }
-    : { proved: false, reason: "unattributed" };
+  if (fresh || subset || fallback) return { proved: true, reason: "proved" };
+  if (args.baseFileExists && !grew) {
+    return {
+      proved: false,
+      reason: "unattributed",
+      weakPreservation: true,
+      detail: "preservation — this file existed at the base and adds no tests, so it proves preservation, not new behaviour",
+    };
+  }
+  if (args.baseFileExists && grew) return { proved: false, reason: "unattributed", detail: grewDetail };
+  return { proved: false, reason: "unattributed" };
 }
 
 function tail(text: string, chars = 1_500): string {
@@ -1728,6 +1789,11 @@ async function runGateInner(
   config: Config,
   options: RunGateOptions = {},
 ): Promise<GateResult> {
+  // The contract this run judges (absent for an ad-hoc check): the verdict
+  // is persisted only if the same contract record is still active at the
+  // same freeze generation when the gate ends.
+  const activeAtStart = readActive(cwd);
+  const generationAtStart = activeAtStart ? (readChange(cwd, name)?.specGeneration ?? 0) : undefined;
   let state: StateFile = {};
   if (options.baseSha !== undefined) {
     state = { baseSha: options.baseSha, baseShas: { ".": options.baseSha }, repos: [] };
@@ -1881,16 +1947,21 @@ async function runGateInner(
   // command; format-created files are judged and named below. An
   // ephemeral check formats nothing: it
   // must not mutate the tree it only came to measure.
-  // Base file listings, also reused by the fail-before loop: a reported
-  // path missing now but present at the base is a deletion/rename (visible
-  // in the commit list), not a typo; a path never at the base is a named
-  // failure.
-  const baseFilesByRepo = new Map<string, Set<string>>();
-  for (const repo of repos) {
-    if (badRepos.has(repo.rel)) continue;
+  // Base-path existence, asked per path on demand (path-scoped ls-tree, no
+  // whole-tree listing): a reported path missing now but present at the base
+  // is a deletion/rename (visible in the commit list), not a typo; a path
+  // never at the base is a named failure.
+  const baseExistsCache = new Map<string, boolean>();
+  const hasAtBase = async (repo: { rel: string; root: string }, rel: string): Promise<boolean> => {
     const sha = validSha(baseFor(repo.rel));
-    if (sha) baseFilesByRepo.set(repo.rel, await filesAt(repo.root, sha));
-  }
+    if (!sha) return false;
+    const cacheKey = `${repo.rel}\0${rel}`;
+    const hit = baseExistsCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const found = (await pathsAt(repo.root, sha, [rel])).has(rel);
+    baseExistsCache.set(cacheKey, found);
+    return found;
+  };
   // Builder-reported tests resolved once against the contract's repos:
   // every reported path must map to a declared repository, exist in the
   // judged tree (or be a deletion of a base file), and be in its listed
@@ -1928,7 +1999,7 @@ async function runGateInner(
       // A reported file deleted against the base (a rename or removal) is
       // visible as a deletion in the commit list; only a path that never
       // existed at the base is a report typo and fails by name.
-      if (baseFilesByRepo.get(hit.repo.rel)?.has(rel)) continue;
+      if (await hasAtBase(hit.repo, rel)) continue;
       failures.push(`${shownPath}: reported test does not exist in the tree — report a test file that exists`);
       continue;
     }
@@ -2397,7 +2468,10 @@ async function runGateInner(
       // Every reported path was resolved, existence-checked and
       // listed-checked above; a bad path already failed by name.
       const reportedHere = reportedByRepo.get(repo.rel) ?? [];
-      const baseFiles = baseFilesByRepo.get(repo.rel) ?? new Set<string>();
+      // Base existence for the changed and reported paths only (path-scoped,
+      // batched): a reported test file unchanged vs the base still owes
+      // its preservation proof and must count as present at the base.
+      const baseSet = baseSha ? await pathsAt(repo.root, baseSha, [...changed, ...reportedHere]) : new Set<string>();
       // Obligation (simplified): every reported test file owes fail-before
       // proof — no case counting, no corpus deltas. Verdicts below:
       // strong (fails on base by a new identity), weak (missing-surface,
@@ -2427,15 +2501,15 @@ async function runGateInner(
       // was deleted from another test path is a move, not new behaviour.
       const deletedBaseTexts = new Set<string>();
       if (baseSha) {
-        for (const rel of baseFiles) {
-          if (!isTestPath(rel) || fs.existsSync(path.join(repo.root, rel))) continue;
+        for (const rel of changed) {
+          if (!isTestPath(rel) || fs.existsSync(path.join(repo.root, rel)) || !baseSet.has(rel)) continue;
           const gone = await readAt(repo.root, baseSha, rel);
           if (gone !== null) deletedBaseTexts.add(gone);
         }
       }
       const toProve: string[] = [];
       for (const rel of counted) {
-        if (!baseFiles.has(rel)) {
+        if (!baseSet.has(rel)) {
           const text = readTextFile(repo.root, rel);
           if (text !== undefined && deletedBaseTexts.has(text)) continue; // a move, not new behaviour
         }
@@ -2462,7 +2536,7 @@ async function runGateInner(
       // overlaid on the base below, so a base run dying on a missing
       // *remaining* file dies on real provided surface — crediting the
       // harness file itself let a stubbing helper prove by load death.
-      const addedFilesAll = changed.filter((rel) => !baseFiles.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
+      const addedFilesAll = changed.filter((rel) => !baseSet.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
       // Proof-key inputs beyond this repo: workspace-sibling mirrors are
       // copied at their *current* contents (no recorded base), and
       // gateEnv changes what the base suite sees — all belong
@@ -2743,7 +2817,7 @@ async function runGateInner(
                 // that would make an old test look new.
                 const baselineReport =
                   baseReport ??
-                  (structuredReport && baseline.exitCode === 0 && !groupFiles.some((rel) => baseFiles.has(rel)) ? { tests: [] } : undefined);
+                  (structuredReport && baseline.exitCode === 0 && !groupFiles.some((rel) => baseSet.has(rel)) ? { tests: [] } : undefined);
                 if (structuredReport && !baselineReport) {
                   for (const rel of uncached) {
                     const shown = shownRepoPath(repo.rel, rel);
@@ -2761,9 +2835,47 @@ async function runGateInner(
                   if (t) for (const l of declaredSetParams(t)) setParams.add(l);
                 }
                 const baselineFailures = failingTests(baseline.output, setParams);
+                const baselineReportFailed = structuredReport
+                  ? (baselineReport?.tests.filter((t) => t.status === "failed" && !isSuiteLoadIdentity(t)).length ?? 0)
+                  : 0;
                 const baselineDead =
                   baselineFailures.length === 0 &&
+                  baselineReportFailed === 0 &&
                   (compileFailure(baseline.output) || loadFailureFile(baseline.output, addedFiles, changed) !== undefined);
+                const outcomeFor = (
+                  verdict: ReturnType<typeof failBeforeVerdict>,
+                  shown: string,
+                ): { proved: boolean; detail?: string; weak?: boolean; kind?: WeakProofKind } => {
+                  if (verdict.proved) {
+                    if (verdict.reason === "missing-surface") {
+                      return {
+                        proved: true,
+                        weak: true,
+                        kind: "missing-surface",
+                        detail: `${shown}: proved by missing surface — the base run dies on ${verdict.loadFile ? shownRepoPath(repo.rel, verdict.loadFile) : `\`${verdict.surfaceName}\``}, which this change provides`,
+                      };
+                    }
+                    return { proved: true };
+                  }
+                  if (verdict.weakPreservation) {
+                    return {
+                      proved: true,
+                      weak: true,
+                      kind: "preservation",
+                      detail: `${shown}: ${verdict.detail ?? "preservation — this file existed at the base and adds no tests, so it proves preservation, not new behaviour"}; weak evidence, named at commit`,
+                    };
+                  }
+                  const detail =
+                    verdict.detail ??
+                    (verdict.reason === "load" && verdict.loadFile
+                      ? `the fail-before run could not load the new tests: they need ${shownRepoPath(repo.rel, verdict.loadFile)}, which this change does not provide (and the baseline is itself dead, so nothing can be attributed) — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
+                      : verdict.reason === "compile"
+                        ? "the fail-before run died compiling or loading the tests on the base code, before any assertion ran, on surface this change does not provide — a compile failure proves nothing about the behaviour. Test through an entry point that existed before the change."
+                        : verdict.reason === "passes-on-base"
+                          ? "the new test passes on the code as it was before this change; it proves nothing about it"
+                          : "no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test");
+                  return { proved: false, detail: `${shown}: ${detail}` };
+                };
                 for (const rel of uncached) {
                   const shown = shownRepoPath(repo.rel, rel);
                   progress?.(`gate: fail-before proof for ${shown} on the base code…`);
@@ -2780,7 +2892,6 @@ async function runGateInner(
                   const target = path.join(baseRoot, rel);
                   const saved = savePathState(target);
                   let outcome: { proved: boolean; detail?: string; weak?: boolean; kind?: WeakProofKind };
-                  let verdictReason: string | undefined;
                   try {
                     if (parentEscapesBoundary(baseParent, target)) {
                       // A parent symlink planted in the base copy (by an
@@ -2804,26 +2915,21 @@ async function runGateInner(
                     // Rebuild so build→test pipelines judge the overlaid test.
                     const rebuilt = await runBuild();
                     if (!rebuilt.ok) {
-                      outcome = structuredReport
+                      // A base build that fails on surface this change
+                      // adds is missing-surface sensitivity in both
+                      // evidence shapes, never only in the legacy one.
+                      const surface = missingSurface(rebuilt.output, addedFiles, changed, providedNames);
+                      outcome = surface && !baselineDead
                         ? {
+                            proved: true,
+                            weak: true,
+                            kind: "missing-surface",
+                            detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
+                          }
+                        : {
                             proved: false,
                             detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
-                          }
-                        : (() => {
-                            // Legacy fallback only when no adapter is present.
-                            const surface = missingSurface(rebuilt.output, addedFiles, changed, providedNames);
-                            return surface && !baselineDead
-                              ? {
-                                  proved: true,
-                                  weak: true,
-                                  kind: "missing-surface",
-                                  detail: `${shown}: proved by missing surface — the base build dies on ${surface.file ? shownRepoPath(repo.rel, surface.file) : `\`${surface.name}\``}, which this change provides`,
-                                }
-                              : {
-                                  proved: false,
-                                  detail: `${shown}: the base build failed with this test overlaid (${buildCommand}): ${tail(rebuilt.output, 400)}`,
-                                };
-                          })();
+                          };
                     } else if (structuredReport) {
                       if (!reportPath) {
                         outcome = { proved: false, detail: `${shown}: no structured report path is declared for stack "${stackLabel}"` };
@@ -2838,19 +2944,24 @@ async function runGateInner(
                             detail: `${shown}: the fail-before run produced no readable structured ${structuredReport.format} report at ${structuredReport.path} — failed identities are compared from reports, not stdout`,
                           };
                         } else {
-                          const verdict = failBeforeFromReports({
-                            rel,
+                          // The one proof rule, with report identities as
+                          // its evidence: compile/load deaths and
+                          // missing surface count here exactly as they do
+                          // on stdout.
+                          const verdict = failBeforeVerdict({
                             run: r,
                             baseline,
+                            rel,
+                            declaredNames: new Set<string>(),
+                            addedFiles,
+                            changedFiles: changed,
+                            providedNames,
+                            setParams,
                             overlay: overlayReport,
                             base: baselineReport,
-                            baseFileExists: baseFiles.has(rel),
+                            baseFileExists: baseSet.has(rel),
                           });
-                          outcome = verdict.proved
-                            ? { proved: true }
-                            : verdict.weakPreservation
-                              ? { proved: true, weak: true, kind: "preservation", detail: `${shown}: ${verdict.detail}` }
-                              : { proved: false, detail: `${shown}: ${verdict.detail}` };
+                          outcome = outcomeFor(verdict, shown);
                         }
                       }
                     } else {
@@ -2873,63 +2984,9 @@ async function runGateInner(
                         changedFiles: changed,
                         providedNames,
                         setParams,
+                        baseFileExists: baseSet.has(rel),
                       });
-                      verdictReason = verdict.reason;
-                      outcome = verdict.proved
-                        ? verdict.reason === "missing-surface"
-                          ? {
-                              proved: true,
-                              weak: true,
-                              kind: "missing-surface",
-                              detail: `${shown}: proved by missing surface — the base run dies on ${verdict.loadFile ? shownRepoPath(repo.rel, verdict.loadFile) : `\`${verdict.surfaceName}\``}, which this change provides`,
-                            }
-                          : { proved: true }
-                        : {
-                            proved: false,
-                            detail:
-                              verdict.reason === "timeout"
-                                ? `${shown}: the fail-before run timed out on the base code; a timeout is not proof`
-                                : verdict.reason === "aborted"
-                                  ? `${shown}: the fail-before run was aborted; an interruption is not proof`
-                                  : verdict.reason === "baseline-interrupted"
-                                    ? `${shown}: the baseline run without this test was ${baseline.timedOut ? "timed out" : "aborted"}, so no failure can be attributed to this test by delta`
-                                    : verdict.reason === "load" && verdict.loadFile
-                                      ? `${shown}: the fail-before run could not load the new tests: they need ${shownRepoPath(repo.rel, verdict.loadFile)}, which this change does not provide (and the baseline is itself dead, so nothing can be attributed) — a load failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
-                                      : verdict.reason === "compile"
-                                        ? `${shown}: the fail-before run died compiling or loading the tests on the base code, before any assertion ran, on surface this change does not provide — a compile failure proves nothing about the behaviour. Test through an entry point that existed before the change.`
-                                        : verdict.reason === "passes-on-base"
-                                          ? `${shown}: the new test passes on the code as it was before this change; it proves nothing about it`
-                                          : `${shown}: no test from this file fails on the base code beyond the tests already failing there — the failure cannot be attributed to this test`,
-                          };
-                      // Preservation: a file that existed at the base with
-                      // no growth in declared test names and either passes
-                      // there or fails only with the base's own baseline
-                      // failures proves preservation, not new behaviour.
-                      const newDeclared = [...todayNames].filter((name) => !baseNames.has(name));
-                      const grew = todayNames.size > baseNames.size;
-                      if (
-                        !outcome.proved &&
-                        baseFiles.has(rel) &&
-                        !grew &&
-                        (verdictReason === "passes-on-base" || verdictReason === "unattributed")
-                      ) {
-                        outcome = {
-                          proved: true,
-                          weak: true,
-                          kind: "preservation",
-                          detail: `${shown}: preservation — this file existed at the base and passes there, so it proves preservation, not new behaviour; weak evidence, named at commit`,
-                        };
-                      } else if (
-                        !outcome.proved &&
-                        baseFiles.has(rel) &&
-                        grew &&
-                        (verdictReason === "passes-on-base" || verdictReason === "unattributed")
-                      ) {
-                        outcome = {
-                          proved: false,
-                          detail: `${shown}: new declared test(s) (${newDeclared.slice(0, 5).join(", ")}${newDeclared.length > 5 ? `, … ${newDeclared.length - 5} more` : ""}) do not fail on the base code beyond the tests already failing there — a new test that passes on the base proves nothing about the behaviour; make it fail before the change (a test file of its own works too)`,
-                        };
-                      }
+                      outcome = outcomeFor(verdict, shown);
                     }
                     } // else: overlay and suite ran contained in the base copy
                   } finally {
@@ -3055,6 +3112,12 @@ async function runGateInner(
   };
   // An aborted run is no verdict: it writes nothing a later reader could
   // mistake for one (the caller still gets the result for its message).
-  if (!options.ephemeral && !signal?.aborted) writeGate(cwd, name, result);
+  if (!options.ephemeral && !signal?.aborted) {
+    writeGate(cwd, name, result, () => {
+      const now = readActive(cwd);
+      if (activeAtStart === undefined) return now === undefined;
+      return now !== undefined && now.name === name && (readChange(cwd, name)?.specGeneration ?? 0) === generationAtStart;
+    });
+  }
   return result;
 }

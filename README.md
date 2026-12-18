@@ -134,9 +134,14 @@ at the repository root to replace auto-detection and name heuristics:
 `report.format` is `junit`, `json` (`{tests:[{file,name,status}]}`),
 `vitest-json` or `jest-json`; the test command writes the report to
 `$CONTRACT_REPORT` (the gate also sets `CONTRACT_REPORT_FORMAT` and
-`CONTRACT_REPORT_PATH`). Fail-before compares failed identities from those
-reports only — no stdout parsing and no source-text test names; a stack
-without a report cannot prove fail-before. Adapter projects also skip the
+`CONTRACT_REPORT_PATH`). Fail-before takes failed test identities from those
+reports only — no stdout identity parsing and no source-text test names; a
+runner without a report keeps the legacy stdout proof for its identities, and
+the one proof rule (`failBeforeVerdict`) applies compile/load deaths and
+missing-surface attribution from the command output in both shapes (a
+suite-load row such as "Test suite failed to run" is not an executed test
+identity). A stack without a report in an adapter project cannot prove
+fail-before. Adapter projects also skip the
 shell-risk dialog/env scrub in plan and builder shells — but only while the
 committed adapter matches the contract base byte-for-byte, and the adapter
 file itself is an instrument, so editing it needs `/c:approve-instruments`.

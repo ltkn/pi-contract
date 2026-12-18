@@ -281,13 +281,10 @@ export async function changedFiles(cwd: string, baseSha: string | null): Promise
   for (const file of await gitListed(cwd, ["diff", "--name-only", "--no-renames", "-z", baseSha])) changed.add(file);
   for (const file of await gitListed(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])) changed.add(file);
 
-  const treeEntries = await gitListed(cwd, ["ls-tree", "-r", "-z", baseSha]);
-  const baseBlobs = new Map<string, { blob: string; mode: string }>();
-  for (const entry of treeEntries) {
-    const tab = entry.indexOf("\t");
-    const meta = entry.slice(0, tab).split(" ");
-    if (meta[1] === "blob" && meta[2] && meta[0]) baseBlobs.set(entry.slice(tab + 1), { blob: meta[2], mode: meta[0] });
-  }
+  // Base blobs only for the candidate paths: a full-tree listing scales
+  // with the repository (and overflows the exec buffer on a big monorepo),
+  // not with the change.
+  const baseBlobs = await baseEntriesAt(cwd, baseSha, [...changed]);
   for (const file of [...changed]) {
     const baseEntry = baseBlobs.get(file);
     if (!baseEntry) continue;
@@ -617,10 +614,34 @@ export async function worktreeBytes(root: string, files: readonly string[], cap:
   return total;
 }
 
-/** Every path present at a revision (blobs and submodule entries). */
-export async function filesAt(cwd: string, sha: string): Promise<Set<string>> {
-  const { stdout } = await git(cwd, ["ls-tree", "-r", "-z", "--name-only", sha], { allowFail: true });
-  return new Set(stdout.split("\0").filter(Boolean));
+/** Which of these paths are present at a revision (path-scoped: no whole-tree listing). */
+export async function pathsAt(cwd: string, sha: string, paths: readonly string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const unique = [...new Set(paths)].sort();
+  for (let i = 0; i < unique.length; i += 200) {
+    const batch = unique.slice(i, i + 200);
+    const { stdout } = await git(cwd, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", sha, "--", ...batch], { allowFail: true });
+    for (const entry of stdout.split("\0").filter(Boolean)) out.add(entry);
+  }
+  return out;
+}
+
+/** Base blob/mode entries for only the candidate paths (batched, path-scoped). */
+async function baseEntriesAt(cwd: string, sha: string, paths: readonly string[]): Promise<Map<string, { blob: string; mode: string }>> {
+  const out = new Map<string, { blob: string; mode: string }>();
+  const unique = [...new Set(paths)].sort();
+  for (let i = 0; i < unique.length; i += 200) {
+    const batch = unique.slice(i, i + 200);
+    const { exitCode, stdout } = await git(cwd, ["--literal-pathspecs", "ls-tree", "-z", sha, "--", ...batch], { allowFail: true });
+    if (exitCode !== 0) continue;
+    for (const entry of stdout.split("\0").filter(Boolean)) {
+      const tab = entry.indexOf("\t");
+      if (tab < 0) continue;
+      const meta = entry.slice(0, tab).split(" ");
+      if (meta[1] === "blob" && meta[2] && meta[0]) out.set(entry.slice(tab + 1), { blob: meta[2], mode: meta[0] });
+    }
+  }
+  return out;
 }
 
 /** File content at a revision, or null when the path did not exist there. */
