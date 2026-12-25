@@ -9,6 +9,7 @@ import { isPlanningSession, pendingBuilderSpawns } from "../extensions/contract/
 import { writeActive } from "../extensions/contract/state.ts";
 import { PLANNER_SECTION } from "../extensions/contract/prompts.ts";
 import { registerBuild } from "../extensions/contract/build.ts";
+import { compactContextIfNeeded, isContractCompaction } from "../extensions/contract/compaction.ts";
 import { setNotifySink } from "../extensions/contract/notify.ts";
 import { exploreGuardFactory, runExplore } from "../extensions/contract/explore.ts";
 import { createFreshLoader, createFreshSession, providerRegistrationsOf, runTry, tryCacheEnv, tryGuardFactory } from "../extensions/contract/try.ts";
@@ -792,67 +793,242 @@ test("ct_done normalises reported test paths and records each file once", async 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("a builder compaction re-anchors the exact contract as a hidden message", async () => {
+test("a builder compaction re-anchors the contract and continues an interrupted active build", async () => {
   const { dir, builderFile } = builderRepo();
   const { pi, handlers, sentMessages } = fakePi();
   contract(pi);
   const ctx = builderCtx(dir, builderFile);
-  for (const handler of handlers.get("session_compact") ?? []) {
-    await (handler as (e: unknown, c: unknown) => unknown)({ type: "session_compact", reason: "threshold" }, ctx);
-  }
-  assert.equal(sentMessages.length, 1, "the builder gets one anchor after compaction");
+  const compact = async (event: Record<string, unknown>, c: unknown = ctx) => {
+    for (const handler of handlers.get("session_compact") ?? []) {
+      await (handler as (e: unknown, x: unknown) => unknown)({ type: "session_compact", ...event }, c);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  await compact({ reason: "threshold", willRetry: false });
+  assert.equal(sentMessages.length, 2, "the builder gets the contract anchor and one continuation");
   const anchor = sentMessages[0].message;
   assert.equal(anchor.customType, "contract-anchor");
   assert.equal(anchor.display, false);
   assert.match(String(anchor.content), /<contract>[\s\S]*## Done when[\s\S]*add\(1, 2\) is 3/);
-  // A non-builder session compacts without a contract anchor.
-  for (const handler of handlers.get("session_compact") ?? []) {
-    await (handler as (e: unknown, c: unknown) => unknown)({ type: "session_compact", reason: "manual" }, builderCtx(dir, path.join(dir, "plain.jsonl")));
-  }
-  assert.equal(sentMessages.length, 1);
+  const continuation = sentMessages[1];
+  assert.equal(continuation.message.customType, "contract-continuation");
+  assert.equal(continuation.message.display, false);
+  assert.deepEqual(continuation.options, { triggerTurn: true });
+  assert.match(String(continuation.message.content), /context was compacted.*b-change[\s\S]*ct_done/);
+
+  // A human's own /compact only re-anchors; Contract's watchdog compaction continues.
+  sentMessages.length = 0;
+  await compact({ reason: "manual", willRetry: false });
+  assert.equal(sentMessages.length, 1, "manual compaction only anchors");
+  let complete: (() => void) | undefined;
+  const watchdogCtx = {
+    ...builderCtx(dir, builderFile),
+    getContextUsage: () => ({ tokens: 800, contextWindow: 1000 }),
+    compact: (o: { onComplete: () => void }) => {
+      complete = o.onComplete;
+    },
+  };
+  compactContextIfNeeded(watchdogCtx as never, builderFile, "KEEP");
+  assert.equal(isContractCompaction(builderFile), true);
+  sentMessages.length = 0;
+  await compact({ reason: "manual", willRetry: false }, watchdogCtx);
+  assert.equal(sentMessages.length, 2, "Contract's own watchdog compaction continues the build");
+  complete?.();
+  assert.equal(isContractCompaction(builderFile), false);
+
+  // A non-builder session compacts without a contract anchor or continuation.
+  sentMessages.length = 0;
+  await compact({ reason: "manual", willRetry: false }, builderCtx(dir, path.join(dir, "plain.jsonl")));
+  assert.equal(sentMessages.length, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("identical repeated builder tool failures get a change-approach note", async () => {
+test("builder compaction continuation is skipped for paused builds, Pi's own retry, pending human input and the cap", async () => {
   const { dir, builderFile } = builderRepo();
-  const { pi, handlers } = fakePi();
+  const { pi, handlers, sentMessages } = fakePi();
+  contract(pi);
+  const ctx = builderCtx(dir, builderFile);
+  const compact = async (event: Record<string, unknown>, c: unknown = ctx) => {
+    for (const handler of handlers.get("session_compact") ?? []) {
+      await (handler as (e: unknown, x: unknown) => unknown)({ type: "session_compact", ...event }, c);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  await compact({ reason: "overflow", willRetry: true });
+  assert.equal(sentMessages.length, 1, "Pi retries an overflow compaction itself");
+
+  sentMessages.length = 0;
+  await compact({ reason: "threshold", willRetry: false }, { ...ctx, hasPendingMessages: () => true });
+  assert.equal(sentMessages.length, 1, "a waiting human message wins over auto-continuation");
+
+  const cont = { type: "custom_message", customType: "contract-continuation" };
+  const user = { type: "message", message: { role: "user", content: [] } };
+  const capped = {
+    ...ctx,
+    sessionManager: { getSessionFile: () => builderFile, getEntries: () => [user, cont, cont, cont], getBranch: () => [user, cont, cont, cont] },
+  };
+  sentMessages.length = 0;
+  await compact({ reason: "threshold", willRetry: false }, capped);
+  assert.equal(sentMessages.length, 1, "the continuation cap stops the build for the human");
+
+  const active = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/active.json"), "utf8")) as Record<string, unknown>;
+  writeActive(dir, { ...active, phase: "paused" } as never);
+  sentMessages.length = 0;
+  await compact({ reason: "threshold", willRetry: false });
+  assert.equal(sentMessages.length, 1, "a paused build is not auto-continued");
+  fs.writeFileSync(path.join(dir, ".pi/contract/active.json"), JSON.stringify(active));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a resumed builder session continues once when the last turn was interrupted", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, handlers, sentMessages } = fakePi();
+  contract(pi);
+  const start = async (entries: unknown[], extra: Record<string, unknown> = {}, event: Record<string, unknown> = { type: "session_start", reason: "resume" }) => {
+    const ctx = {
+      ...builderCtx(dir, builderFile),
+      sessionManager: { getSessionFile: () => builderFile, getEntries: () => entries, getBranch: () => entries },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      ...extra,
+    };
+    for (const handler of handlers.get("session_start") ?? []) {
+      await (handler as (e: unknown, c: unknown) => unknown)(event, ctx);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  const user = { type: "message", message: { role: "user", content: [] } };
+  const interrupted = { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "1", name: "bash" }], stopReason: "toolUse" } };
+
+  // Pi labels a resumed session loaded at launch "startup" and one opened later "resume".
+  await start([user, interrupted], {}, { type: "session_start", reason: "startup" });
+  assert.equal(sentMessages.length, 2, "a startup-resumed builder continues too");
+  sentMessages.length = 0;
+  await start([user, interrupted]);
+  assert.equal(sentMessages.length, 2, "the resumed builder gets the contract anchor and one continuation");
+  assert.equal(sentMessages[0].message.customType, "contract-anchor");
+  assert.equal(sentMessages[1].message.customType, "contract-continuation");
+  assert.deepEqual(sentMessages[1].options, { triggerTurn: true });
+  assert.match(String(sentMessages[1].message.content), /resumed after it was interrupted.*b-change[\s\S]*ct_done/);
+
+  // A completed answer or a user cancellation is left for the human.
+  sentMessages.length = 0;
+  await start([user, { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } }]);
+  assert.equal(sentMessages.length, 0, "a completed turn is not continued");
+  await start([user, { type: "message", message: { role: "assistant", content: [], stopReason: "aborted" } }]);
+  assert.equal(sentMessages.length, 0, "a user-cancelled turn is not continued");
+
+  // The continuation cap, pending human input, pause and non-resume starts all skip it.
+  const cont = { type: "custom_message", customType: "contract-continuation" };
+  await start([user, cont, cont, cont, interrupted]);
+  assert.equal(sentMessages.length, 0, "the continuation cap stops the resumed build");
+  await start([user, interrupted], { hasPendingMessages: () => true });
+  assert.equal(sentMessages.length, 0, "pending human input wins");
+  await start([user, interrupted], { isIdle: () => false });
+  assert.equal(sentMessages.length, 0, "a running session is not continued");
+  await start([user, interrupted], {}, { type: "session_start", reason: "new" });
+  assert.equal(sentMessages.length, 0, "only a resume starts continuation");
+  for (const handler of handlers.get("session_start") ?? []) {
+    await (handler as (e: unknown, c: unknown) => unknown)(
+      { type: "session_start", reason: "resume" },
+      { ...builderCtx(dir, path.join(dir, "plain.jsonl")), sessionManager: { getSessionFile: () => path.join(dir, "plain.jsonl"), getEntries: () => [user, interrupted] } },
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(sentMessages.length, 0, "a non-builder session is not continued");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("repeated identical builder tool calls remind at 3, 5 and 8 without rewriting the result", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, handlers, sentMessages } = fakePi();
   contract(pi);
   const ctx = builderCtx(dir, builderFile);
   const toolResultHandlers = handlers.get("tool_result") ?? [];
   const apply = async (event: Record<string, unknown>, c: unknown = ctx) => {
-    let out: { content?: { type?: string; text?: string }[]; structuredContent?: unknown } | undefined;
     for (const handler of toolResultHandlers) {
       const res = await (handler as (e: unknown, x: unknown) => unknown)(event, c);
-      if (res && typeof res === "object") out = res as typeof out;
+      assert.equal(res, undefined, "the reminder is a separate notice, not a rewritten result");
     }
-    return out;
   };
-  const fail = (toolCallId: string, command = "npm test") => ({
+  const call = (toolName: string, input: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
     type: "tool_result",
-    toolCallId,
-    toolName: "bash",
-    input: { command, timeout: 30 },
-    content: [{ type: "text", text: "Command exited with code 1" }],
-    structuredContent: { exit_code: 1 },
-    isError: true,
+    toolCallId: `call-${Math.random()}`,
+    toolName,
+    input,
+    content: [{ type: "text", text: "result" }],
+    isError: false,
+    ...extra,
   });
-  assert.equal(await apply(fail("1")), undefined);
-  assert.equal(await apply(fail("2")), undefined);
-  const third = await apply(fail("3"));
-  assert.ok(third, "the third identical failure carries a note");
-  assert.match(third.content?.map((part) => part.text ?? "").join("\n") ?? "", /Identical failure repeated 3 times/);
-  assert.deepEqual(third.structuredContent, { exit_code: 1 });
-  // A different failure restarts the count; a success clears it.
-  assert.equal(await apply(fail("4", "npm run lint")), undefined);
-  assert.equal(await apply(fail("5", "npm run lint")), undefined);
-  assert.ok(await apply(fail("6", "npm run lint")));
-  const ok = { ...fail("7"), isError: false, content: [{ type: "text", text: "ok" }] };
-  assert.equal(await apply(ok), undefined);
-  assert.equal(await apply(fail("8")), undefined);
-  assert.equal(await apply(fail("9")), undefined);
-  assert.ok(await apply(fail("10")));
-  // A non-builder session is left to its own recovery.
-  assert.equal(await apply(fail("11"), builderCtx(dir, path.join(dir, "plain.jsonl"))), undefined);
+  const bash = (command = "npm test") => call("bash", { command, timeout: 30 }, { isError: true, content: [{ type: "text", text: "Command exited with code 1" }] });
+  const resetHuman = async () => {
+    for (const handler of handlers.get("message_start") ?? []) {
+      await (handler as (e: unknown, c: unknown) => unknown)({ type: "message_start", message: { role: "user", content: [] } }, ctx);
+    }
+  };
+
+  await apply(bash());
+  await apply(bash());
+  assert.equal(sentMessages.length, 0, "no reminder before the first threshold");
+  await apply(bash());
+  assert.equal(sentMessages.length, 1);
+  const first = sentMessages[0];
+  assert.equal(first.message.customType, "contract-repeat-reminder");
+  assert.equal(first.message.display, false);
+  assert.deepEqual(first.options, { deliverAs: "steer" });
+  assert.match(String(first.message.content), /repeating the exact same tool call/);
+  await apply(bash());
+  assert.equal(sentMessages.length, 1, "count 4 is between thresholds");
+  await apply(bash());
+  assert.equal(sentMessages.length, 2);
+  const fifth = String(sentMessages[1].message.content);
+  assert.match(fifth, /Repeated tool call detected:/);
+  assert.match(fifth, /- tool: bash/);
+  assert.match(fifth, /- consecutive_calls: 5/);
+  assert.match(fifth, /- arguments: .*npm test/);
+  await apply(bash());
+  await apply(bash());
+  assert.equal(sentMessages.length, 2);
+  await apply(bash());
+  assert.equal(sentMessages.length, 3, "the eighth repeat reminds once more");
+  assert.match(String(sentMessages[2].message.content), /- consecutive_calls: 8/);
+  await apply(bash());
+  assert.equal(sentMessages.length, 3, "past the last threshold the chain stays quiet");
+
+  // Successful calls count too, and a different call resets the chain.
+  sentMessages.length = 0;
+  const read = call("read", { path: "src/app.mjs" });
+  await apply(read);
+  await apply(read);
+  assert.equal(sentMessages.length, 0);
+  await apply(read);
+  assert.equal(sentMessages.length, 1, "identical successful calls are a loop too");
+
+  // ct_done is transparent: it neither counts nor resets the chain.
+  await resetHuman();
+  sentMessages.length = 0;
+  await apply(bash("npm run lint"));
+  await apply(call("ct_done", { tests: ["test/add.test.mjs"] }));
+  await apply(bash("npm run lint"));
+  await apply(bash("npm run lint"));
+  assert.equal(sentMessages.length, 1, "ct_done between repeats does not hide the loop");
+
+  // A human message resets the chain.
+  await resetHuman();
+  sentMessages.length = 0;
+  await apply(bash("npm run lint"));
+  await apply(bash("npm run lint"));
+  assert.equal(sentMessages.length, 0);
+  await apply(bash("npm run lint"));
+  assert.equal(sentMessages.length, 1, "the human's message started a fresh chain");
+
+  // Nested calls and non-builder sessions are ignored.
+  await resetHuman();
+  sentMessages.length = 0;
+  for (let i = 0; i < 3; i++) await apply(call("bash", { command: "nested" }, { parentToolCallId: "parent" }));
+  assert.equal(sentMessages.length, 0, "nested calls do not count");
+  for (let i = 0; i < 3; i++) await apply(bash("npm run lint"), builderCtx(dir, path.join(dir, "plain.jsonl")));
+  assert.equal(sentMessages.length, 0, "a non-builder session is never reminded");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

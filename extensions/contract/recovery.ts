@@ -1,18 +1,21 @@
 /**
- * Recovery helpers for agent-loop failure modes, in the shape Mistral Vibe's
- * harness uses:
+ * Recovery helpers for agent-loop failure modes:
  * - a reply whose tool call was written as text (so no tool ran) is detected
  *   and retried with a schema reminder instead of accepted as the answer;
  * - a completion cut at the output token limit is classified by where it
  *   stopped, so the retry asks for the right shorter move;
- * - identical failed tool calls repeated in a row are counted, so the builder
- *   can be told to change approach before it loops.
+ * - exact repeated tool calls are counted and reminded at 3, 5 and 8 repeats,
+ *   so the builder changes approach instead of looping.
  */
 import crypto from "node:crypto";
 
 export const MAX_OUTPUT_LIMIT_RETRIES = 2;
 export const MAX_TEXT_TOOL_CALL_RETRIES = 3;
-export const REPEAT_FAILURE_THRESHOLD = 3;
+export const REPEAT_REMINDER_THRESHOLDS: readonly number[] = [3, 5, 8];
+export const REPEAT_ARGUMENT_PREVIEW_CHARS = 500;
+/** Contract's own gate tool has its stall accounting and verdict reuse; it neither counts nor resets the chain. */
+export const REPEAT_REMINDER_EXCLUDED: ReadonlySet<string> = new Set(["ct_done"]);
+export const REPEAT_REMINDER_TYPE = "contract-repeat-reminder";
 
 type Part = { type?: unknown; text?: unknown };
 
@@ -258,8 +261,8 @@ export function textToolCallFeedback(found: FoundTextToolCall): string {
   return `Your previous response was discarded because it contained ${call} written as text, which could not be read, so no tool ran. If you meant to call a tool, call it with its arguments as one valid JSON object that matches its input schema. If you meant to show tool-call syntax, put it in a code block.`;
 }
 
-export interface RepeatFailureState {
-  signature: string;
+export interface RepeatCallState {
+  key: string;
   count: number;
 }
 
@@ -275,15 +278,29 @@ function canonical(value: unknown, depth = 0): string {
     .join(",")}}`;
 }
 
-/** Stable identity of one failed tool call: tool, arguments (key order ignored) and result text. */
-export function repeatFailureSignature(toolName: string, input: unknown, content: readonly unknown[] | undefined): string {
-  const text = textParts(content).join("\n");
-  return crypto.createHash("sha256").update(`${toolName}\0${canonical(input)}\0${text}`).digest("hex");
+/** Canonical JSON for tool arguments: object key order ignored, so equivalent calls match. */
+export function canonicalToolArguments(input: unknown): string {
+  return canonical(input);
 }
 
-/** A note appended to a failed tool result once the same call fails identically in a row. */
-export function repeatFailureNote(count: number, toolName: string): string | undefined {
-  if (count < REPEAT_FAILURE_THRESHOLD) return undefined;
+/** Stable identity of one tool call (tool + canonical arguments); the result is deliberately not part of it. */
+export function repeatCallKey(toolName: string, canonicalArguments: string): string {
+  return crypto.createHash("sha256").update(`${toolName}\0${canonicalArguments}`).digest("hex");
+}
+
+function previewArguments(canonicalArguments: string): string {
+  const chars = [...canonicalArguments];
+  if (chars.length <= REPEAT_ARGUMENT_PREVIEW_CHARS) return canonicalArguments;
+  const omitted = chars.length - REPEAT_ARGUMENT_PREVIEW_CHARS;
+  return `${chars.slice(0, REPEAT_ARGUMENT_PREVIEW_CHARS).join("")}… (+${omitted} more chars)`;
+}
+
+/** The advisory reminder at one of the configured exact repeat counts, or undefined. */
+export function repeatReminder(toolName: string, canonicalArguments: string, count: number): string | undefined {
+  if (!REPEAT_REMINDER_THRESHOLDS.includes(count)) return undefined;
+  if (count === REPEAT_REMINDER_THRESHOLDS[0]) {
+    return "You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call; if it is complete, call ct_done.";
+  }
   const name = toolName.replace(/[\r\n]+/g, " ").slice(0, 60);
-  return `\n\n[Contract] Identical failure repeated ${count} times in a row for ${name}: same arguments and same result. Change the command, the arguments, or the approach before trying again; if nothing helps, report the blocker when you call ct_done.`;
+  return `Repeated tool call detected:\n- tool: ${name}\n- consecutive_calls: ${count}\n- arguments: ${previewArguments(canonicalArguments)}\nThe repeated calls are not making progress. Do not call this tool with these exact arguments again. Inspect the latest result and choose a different action, different arguments, or call ct_done if the work is complete.`;
 }

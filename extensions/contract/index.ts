@@ -26,7 +26,7 @@ import { readConfig } from "./config.ts";
 import { forgetPlanningSession, registerPlan, sessionIntent, type SessionIntent } from "./plan.ts";
 import { computeTreeHash, readGate } from "./gate.ts";
 import { registerTry } from "./research.ts";
-import { readActive, readChange } from "./state.ts";
+import { cleanupSpillFiles, readActive, readChange } from "./state.ts";
 import { syncContractTools } from "./toolscope.ts";
 
 /**
@@ -176,8 +176,19 @@ export default function contract(pi: ExtensionAPI): void {
     },
   });
 
+  const sweptSpill = new Set<string>();
+  const sweepSpillOnce = (cwd: string): void => {
+    if (sweptSpill.has(cwd)) return;
+    sweptSpill.add(cwd);
+    try {
+      cleanupSpillFiles(cwd);
+    } catch {
+      /* cleanup must never break session start */
+    }
+  };
   pi.on("session_start", (_e, ctx) => {
     refresh(ctx);
+    sweepSpillOnce(ctx.cwd);
   });
   // Phase-scoped declarations are settled before every run — and only
   // there: a restored plan, a builder claim that landed after session_start

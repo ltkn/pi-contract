@@ -60,10 +60,12 @@ parts that actually buy quality and drops the ceremony:
    session; a build that stops getting less red pauses for you. The full
    gate report is kept beside the verdict (`gate.txt`): a truncated summary
    names that path, and an over-cap `ct_explore`/`ct_try` answer is saved
-   under `.pi/contract/spill/` with its path in the excerpt. A builder
-   compaction re-anchors the exact contract text, and a built-in tool that
-   fails identically three times in a row gets a change-approach note in its
-   result.
+   under `.pi/contract/spill/` (owner-only files, swept after 30 days) with
+   its path in the excerpt. A builder compaction re-anchors the exact
+   contract text; an active build continues automatically after compaction
+   or an interrupted resume, bounded to three continuations since the last
+   human message; repeated identical tool calls get a hidden reminder at 3,
+   5 and 8 calls.
 5. **Commit when ready.** `/c:commit` commits exactly the contract's
    files, after you confirm.
 
@@ -247,7 +249,8 @@ pi -e ./             # run Pi with this checkout loaded
 State layout: `.pi/contract/active.json`, plus per change
 `.pi/contract/changes/<name>/` holding `contract.md`, `state.json`,
 `gate.json` and `gate.txt` (the full gate report); large subagent answers
-that overflow the inline cap are kept under `.pi/contract/spill/`.
+that overflow the inline cap are kept as private files under
+`.pi/contract/spill/` and swept after 30 days.
 
 ## License
 

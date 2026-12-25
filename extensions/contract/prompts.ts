@@ -48,6 +48,7 @@ export const BUILDER_SUMMARY_INSTRUCTIONS =
   "Preserve the contract's whole text exactly as written (Goal, Decisions, Out of scope, Done when, Not covered by tests, Pointers, Facts) — the builder builds to it and to nothing inferred beyond it. Also preserve: any direction from the human, the status of every Done-when line (implemented, tested, proven, unproven, remaining), every test path already reported through ct_done and what was proved for each (strong, missing surface, preservation, unproved), the assumptions recorded, the files already changed so far, the files already dirty at freeze (not this contract's changes), the last gate's failure list with what has been fixed since and what remains red, and the paths and commands the work relies on. Exploration that led nowhere may be dropped.";
 
 export const CONTRACT_ANCHOR_TYPE = "contract-anchor";
+export const CONTRACT_CONTINUATION_TYPE = "contract-continuation";
 
 /**
  * A hidden custom message appended after compaction in the builder session:
@@ -56,6 +57,16 @@ export const CONTRACT_ANCHOR_TYPE = "contract-anchor";
  */
 export function contractAnchor(contract: string): string {
   return `[contract:anchor] Compaction replaced earlier messages. The exact active contract is repeated below — the summary may have shortened or paraphrased it; this text is authoritative.\n\n<contract>\n${safeBlock(contract).trim()}\n</contract>`;
+}
+
+/** The hidden prompt that resumes an active build after compaction or an interrupted session resume. */
+export function continuationPrompt(name: string, reason: "compaction" | "resume"): string {
+  const safeName = safeLine(name);
+  const lead =
+    reason === "compaction"
+      ? `The context was compacted while you were building "${safeName}". Compaction only replaced older messages — the contract was re-anchored above and the files in the tree are unchanged.`
+      : `This builder session resumed after it was interrupted while building "${safeName}". The contract was re-anchored above.`;
+  return `[contract:continue] ${lead} Review the conversation, check the outcome of any interrupted tool calls before repeating them, and inspect the current tree and test results. Continue from where you stopped; call ct_done when every "Done when" line has a passing test.`;
 }
 
 const PRODUCTION_RULE =

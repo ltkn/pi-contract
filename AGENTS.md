@@ -8,6 +8,8 @@ programmatic gate decide "done" (`ct_done`).
   commit/status and the footer status line. Its one refresh callback (footer
   + config notes) is passed to plan/build/commit and fired after every
   command phase write, since commands run at idle with no turn_end redraw.
+  Its `session_start` also runs the one-shot age sweep of `.pi/contract/spill/`
+  (`cleanupSpillFiles`, once per cwd per process).
   A `before_agent_start` handler syncs phase-scoped tool declarations
   (`toolscope.ts`) before every run — and only there, so restored pending
   tools survive the startup window — covering a restored plan and a builder
@@ -56,10 +58,21 @@ programmatic gate decide "done" (`ct_done`).
   keeps the contract and proof state, and every builder `session_compact`
   re-anchors the exact contract text as a hidden custom message
   (`contractAnchor`, `CONTRACT_ANCHOR_TYPE`) so it survives compaction as an
-  invariant rather than a summary's best effort; `tool_result` counts
-  identical consecutive failures of built-in tools with the same arguments
-  and result and appends a change-approach note from the third one on
-  (`recovery.ts`; Contract's own tools are left to their own accounting);
+  invariant rather than a summary's best effort; after a compaction that
+  interrupted an active build (Contract's watchdog compaction or Pi's own
+  threshold pass — never Pi's in-flight overflow retry, a human's manual
+  `/compact`, a paused build or waiting human input), the same handler queues
+  one hidden continuation prompt (`continuationPrompt`, bounded by
+  `continuation.ts`: at most three continuations since the last human user
+  message, counted from the session log); a resumed/started builder session
+  whose last turn was interrupted gets one bounded continuation the same way
+  (`session_start` reason `startup`/`resume`, deferred out of the event so Pi
+  finishes binding before the run starts); `tool_result` tracks exact
+  repeated tool calls (tool + canonical arguments, result ignored) in a
+  per-session chain and sends a hidden steering reminder (`REPEAT_REMINDER_TYPE`)
+  at 3, 5 and 8 consecutive repeats, with `ct_done` transparent to the chain,
+  nested calls ignored, and a fresh chain after a human user message; a
+  different tool call resets the chain (`recovery.ts`);
   an aborted gate records nothing; PASS/pause ping via `notify.ts`; file
   guard also refuses installed-dependency trees (`node_modules`/.venv/site-packages) the gate clones
   into its copies rather than judging in place), `/c:check`
@@ -224,8 +237,15 @@ programmatic gate decide "done" (`ct_done`).
   stopped/changed suffix is appended after truncation.
 - `recovery.ts` — pure agent-loop recovery helpers: text-form tool-call
   detection (ignores reasoning and code fences/inline code), output-limit
-  cut feedback by where the reply stopped, and identical-failure signatures
-  and notes for the builder's repeated-tool-failure guard.
+  cut feedback by where the reply stopped, canonical tool-call identity
+  (object key order ignored) and the 3/5/8-repeat advisory reminders.
+- `continuation.ts` — pure builder-continuation decisions: session branch
+  entries (branch preferred, entries fallback), continuation count since the
+  last human user message (`CONTRACT_CONTINUATION_TYPE` custom messages),
+  the cap (`MAX_BUILDER_CONTINUATIONS = 3`), and interruption detection for
+  a resume (pending user/tool result, custom message or compaction boundary,
+  or assistant with unfinished tool calls; completed/aborted/error turns are
+  left to the human).
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule, a short hard-class table over a
@@ -297,8 +317,12 @@ programmatic gate decide "done" (`ct_done`).
   names validated before paths; every path component under
   `.pi/contract` is resolved and containment-checked (a symlink at
   `changes`, `changes/<name>` or a state file cannot escape); large derived
-  outputs spill to `.pi/contract/spill/` (`writeSpillFile`, contained,
-  project-relative path returned, failure returns undefined); Done-when caps are refused at freeze
+  outputs spill to `.pi/contract/spill/` (`writeSpillFile`: owner-only 0700
+  directory, exclusive `wx` create with 0600 mode and a random suffix so a
+  planted symlink cannot redirect it, project-relative path returned, failure
+  returns undefined; `cleanupSpillFiles` one-shot age sweep reclaims regular
+  `.txt` files older than 30 days without following symlinks, skipping
+  dirs/unsafe owners); Done-when caps are refused at freeze
   (`doneWhenOverflow`), never silently truncated. Persisted JSON is
   schema-validated on read (unknown phase/malformed verdict reads as
   absent), and every write plus the CAS sections (builder claim,

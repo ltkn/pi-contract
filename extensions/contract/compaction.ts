@@ -40,3 +40,8 @@ export function compactContextIfNeeded(ctx: ExtensionContext, key: string, instr
 export function forgetCompaction(key: string): void {
   compacting.delete(key);
 }
+
+/** Whether a compaction is in flight because Contract's watchdog started it (not a human's /compact). */
+export function isContractCompaction(key: string): boolean {
+  return compacting.has(key);
+}

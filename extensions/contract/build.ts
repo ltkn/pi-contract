@@ -11,26 +11,34 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { adapterTrustedAtBase } from "./adapter.ts";
-import { compactContextIfNeeded, forgetCompaction } from "./compaction.ts";
+import { compactContextIfNeeded, forgetCompaction, isContractCompaction } from "./compaction.ts";
 import { readConfig } from "./config.ts";
+import { canAutoContinue, lastTurnInterrupted, sessionBranchEntries } from "./continuation.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
 import { approveCurrentInstruments, currentInstrumentHashes, gateFullOutputPath, gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
-import { BUILDER_SUMMARY_INSTRUCTIONS, CONTRACT_ANCHOR_TYPE, contractAnchor } from "./prompts.ts";
+import { BUILDER_SUMMARY_INSTRUCTIONS, CONTRACT_ANCHOR_TYPE, CONTRACT_CONTINUATION_TYPE, contractAnchor, continuationPrompt } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
-import { repeatFailureNote, repeatFailureSignature, type RepeatFailureState } from "./recovery.ts";
+import {
+  canonicalToolArguments,
+  repeatCallKey,
+  repeatReminder,
+  REPEAT_REMINDER_EXCLUDED,
+  REPEAT_REMINDER_TYPE,
+  type RepeatCallState,
+} from "./recovery.ts";
 import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, hygienePrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
 
-const repeatedFailures = new Map<string, RepeatFailureState>();
+const repeatChains = new Map<string, RepeatCallState>();
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
   const key = sessionKey(ctx);
   forgetCompaction(key);
   forgetDecidedCommands(key);
-  repeatedFailures.delete(key);
+  repeatChains.delete(key);
 }
 
 export function isBuilderSession(ctx: ExtensionContext): boolean {
@@ -126,6 +134,11 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   // elsewhere may fork from a live builder: notice only, and name adoption.
   pi.on("session_start", (e, ctx) => {
     try {
+      repeatChains.delete(sessionKey(ctx));
+    } catch {
+      /* a session key must never break restore */
+    }
+    try {
       const active = readActive(ctx.cwd);
       if (!active?.builderSession) return;
       const key = sessionKey(ctx);
@@ -183,8 +196,12 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   // A summary is the model's best effort at keeping the contract, even with
   // instructions to copy it; after every compaction in the builder session,
   // restate the exact frozen text as a hidden custom message so the contract
-  // survives as an invariant, not as a summary's best effort.
-  pi.on("session_compact", (_e, ctx) => {
+  // survives as an invariant, not as a summary's best effort. When the
+  // compaction interrupted an active build (Contract's watchdog or Pi's own
+  // threshold pass, not Pi's in-flight overflow retry and not a human's
+  // manual /compact), resume it with one bounded continuation after the
+  // anchor — unless the human already has a message waiting.
+  pi.on("session_compact", (e, ctx) => {
     try {
       if (!isBuilderSession(ctx) || typeof pi.sendMessage !== "function") return;
       const active = readActive(ctx.cwd);
@@ -192,32 +209,105 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
       const contract = readContract(ctx.cwd, active.name);
       if (!contract?.trim()) return;
       pi.sendMessage({ customType: CONTRACT_ANCHOR_TYPE, content: contractAnchor(contract), display: false }, {});
+      if (active.phase !== "building") return;
+      if (e.willRetry) return;
+      if (e.reason === "manual" && !isContractCompaction(sessionKey(ctx))) return;
+      if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
+      const key = sessionKey(ctx);
+      const cwd = ctx.cwd;
+      const name = active.name;
+      if (!canAutoContinue(sessionBranchEntries(ctx.sessionManager))) return;
+      // Defer the continuation out of the compaction event: during a manual
+      // compaction the session is still compacting, and starting a run here
+      // races compaction's own cleanup. The anchor above is already queued.
+      setTimeout(() => {
+        try {
+          if (typeof pi.sendMessage !== "function") return;
+          const now = readActive(cwd);
+          if (!now || now.name !== name || now.phase !== "building" || now.builderSession !== key) return;
+          if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
+          if (!canAutoContinue(sessionBranchEntries(ctx.sessionManager))) return;
+          pi.sendMessage(
+            { customType: CONTRACT_CONTINUATION_TYPE, content: continuationPrompt(name, "compaction"), display: false },
+            { triggerTurn: true },
+          );
+        } catch {
+          /* a replaced session must not throw into the timer */
+        }
+      }, 0);
     } catch {
       /* diagnostics must never break compaction */
     }
   });
 
-  // A built-in tool that fails the same way with the same arguments gets a
-  // note appended to its result after a few tries, before a model burns
-  // another turn on the identical call. Contract's own tools (ct_done's gate
-  // has its stall accounting and verdict reuse) are left out.
+  // After a restart/resume of the builder session, continue once a bounded
+  // time if the last turn was interrupted and the build is still active.
+  // Deferred out of session_start so Pi finishes binding the session before
+  // a triggered run starts; a human message or a pause wins. Pi uses
+  // "startup" for a resumed session loaded at launch and "resume" for one
+  // opened from the session picker later.
+  pi.on("session_start", (e, ctx) => {
+    try {
+      if (e.reason !== "resume" && e.reason !== "startup") return;
+      if (!isBuilderSession(ctx)) return;
+      const active = readActive(ctx.cwd);
+      if (!active || active.phase !== "building") return;
+      const key = sessionKey(ctx);
+      const cwd = ctx.cwd;
+      const entries = sessionBranchEntries(ctx.sessionManager);
+      if (!lastTurnInterrupted(entries) || !canAutoContinue(entries)) return;
+      const contract = readContract(cwd, active.name);
+      if (!contract?.trim()) return;
+      setTimeout(() => {
+        try {
+          if (typeof pi.sendMessage !== "function") return;
+          const now = readActive(cwd);
+          if (!now || now.name !== active.name || now.phase !== "building" || now.builderSession !== key) return;
+          if (ctx.isIdle?.() === false) return;
+          if (ctx.hasPendingMessages?.()) return;
+          if (!canAutoContinue(sessionBranchEntries(ctx.sessionManager))) return;
+          pi.sendMessage({ customType: CONTRACT_ANCHOR_TYPE, content: contractAnchor(contract), display: false }, {});
+          pi.sendMessage(
+            { customType: CONTRACT_CONTINUATION_TYPE, content: continuationPrompt(active.name, "resume"), display: false },
+            { triggerTurn: true },
+          );
+        } catch {
+          /* a replaced session must not throw into the timer */
+        }
+      }, 0);
+    } catch {
+      /* restore must never throw */
+    }
+  });
+
+  // Exact repeated tool calls get an advisory reminder at 3, 5 and 8 in a
+  // row, delivered as a hidden steering notice rather than rewriting the
+  // tool result. Arguments are canonicalised; Contract's own gate call is
+  // transparent to the chain. A human user message starts a fresh chain.
+  pi.on("message_start", (e, ctx) => {
+    try {
+      if (e.message?.role === "user") repeatChains.delete(sessionKey(ctx));
+    } catch {
+      /* diagnostics must never break a run */
+    }
+  });
+
   pi.on("tool_result", (e, ctx) => {
     if (!isBuilderSession(ctx)) return undefined;
     try {
-      const key = sessionKey(ctx);
       const toolName = e.toolName;
-      if (!e.isError || toolName.startsWith("ct_")) {
-        repeatedFailures.delete(key);
-        return undefined;
+      if (e.parentToolCallId || REPEAT_REMINDER_EXCLUDED.has(toolName)) return undefined;
+      const key = sessionKey(ctx);
+      const canonical = canonicalToolArguments(e.input);
+      const callKey = repeatCallKey(toolName, canonical);
+      const prev = repeatChains.get(key);
+      const next: RepeatCallState = prev?.key === callKey ? { key: callKey, count: prev.count + 1 } : { key: callKey, count: 1 };
+      repeatChains.set(key, next);
+      const reminder = repeatReminder(toolName, canonical, next.count);
+      if (reminder && typeof pi.sendMessage === "function") {
+        pi.sendMessage({ customType: REPEAT_REMINDER_TYPE, content: reminder, display: false }, { deliverAs: "steer" });
       }
-      const signature = repeatFailureSignature(toolName, e.input, e.content);
-      const prev = repeatedFailures.get(key);
-      const next: RepeatFailureState = prev?.signature === signature ? { signature, count: prev.count + 1 } : { signature, count: 1 };
-      repeatedFailures.set(key, next);
-      const note = repeatFailureNote(next.count, toolName);
-      if (!note) return undefined;
-      const content = [...e.content, { type: "text" as const, text: note }];
-      return { content, ...(e.structuredContent !== undefined ? { structuredContent: e.structuredContent } : {}) };
+      return undefined;
     } catch {
       return undefined;
     }

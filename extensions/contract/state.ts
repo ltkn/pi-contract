@@ -3,6 +3,7 @@
  * change holding `contract.md` (the approved spec), `state.json`, and
  * `gate.json`. Names are validated before they ever become paths.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -479,30 +480,124 @@ export function writeContract(cwd: string, name: string, markdown: string): void
   fs.renameSync(tmp, target);
 }
 
-let spillSerial = 0;
+/** How long spilled answers stay on disk before the one-shot startup sweep reclaims them. */
+export const SPILL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
- * Write a large derived output (a subagent's full answer) under
- * `.pi/contract/spill/` and return its project-relative path for the model to
- * read. State stays outside every judged tree, and a failed write returns
- * undefined so the caller keeps its inline excerpt rather than failing.
+ * Write a large derived output (a subagent's full answer) under the private
+ * `.pi/contract/spill/` directory and return its project-relative path for
+ * the model to read. The directory is owner-only, each file is created
+ * exclusively (a planted symlink cannot redirect it) with a random suffix and
+ * owner-only mode; a failed write returns undefined so the caller keeps its
+ * inline excerpt rather than failing.
  */
 export function writeSpillFile(cwd: string, label: string, body: string): { file: string; rel: string } | undefined {
   try {
     const safe = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "output";
-    const stamp = new Date().toISOString().replace(/[^0-9a-z]/gi, "").slice(0, 14);
     const dir = path.join(stateRoot(cwd), "spill");
-    const file = path.join(dir, `${safe}-${stamp}-${process.pid}-${++spillSerial}.txt`);
-    assertStateFileContained(cwd, file);
-    fs.mkdirSync(dir, { recursive: true });
-    assertStateFileContained(cwd, file);
-    const tmp = path.join(dir, `${path.basename(file)}.tmp`);
-    fs.writeFileSync(tmp, body.endsWith("\n") ? body : `${body}\n`);
-    fs.renameSync(tmp, file);
-    return { file, rel: path.relative(cwd, file).split(path.sep).join("/") };
+    assertStateFileContained(cwd, dir);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      /* platform without POSIX modes */
+    }
+    assertStateFileContained(cwd, dir);
+    const content = body.endsWith("\n") ? body : `${body}\n`;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const file = path.join(dir, `${safe}-${crypto.randomBytes(6).toString("hex")}.txt`);
+      assertStateFileContained(cwd, file);
+      let fd: number | undefined;
+      let created = false;
+      try {
+        fd = fs.openSync(file, "wx", 0o600);
+        created = true;
+        try {
+          fs.fchmodSync(fd, 0o600);
+        } catch {
+          /* platform without POSIX modes */
+        }
+        fs.writeFileSync(fd, content);
+        fs.closeSync(fd);
+        fd = undefined;
+        return { file, rel: path.relative(cwd, file).split(path.sep).join("/") };
+      } catch (err) {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* already closed */
+          }
+        }
+        if (created) {
+          try {
+            fs.rmSync(file, { force: true });
+          } catch {
+            /* best effort cleanup of our own partial file */
+          }
+        }
+        if ((err as { code?: unknown }).code === "EEXIST") continue;
+        throw err;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * One-shot age sweep for spilled answers: removes regular `.txt` files
+ * older than the retention cutoff from a safe owner-only spill directory,
+ * never follows or deletes symlinks, and leaves subdirectories alone.
+ * Returns how many files were removed; filesystem problems are contained.
+ */
+export function cleanupSpillFiles(cwd: string, options: { maxAgeMs?: number; now?: number } = {}): number {
+  const maxAgeMs = options.maxAgeMs ?? SPILL_RETENTION_MS;
+  const cutoff = (options.now ?? Date.now()) - maxAgeMs;
+  const posix = process.platform !== "win32";
+  let removed = 0;
+  try {
+    const dir = path.join(stateRoot(cwd), "spill");
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(dir);
+    } catch {
+      return 0;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 0;
+    assertStateFileContained(cwd, dir);
+    if (posix) {
+      const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      if (uid !== undefined && dirStat.uid !== uid) return 0;
+      if ((dirStat.mode & 0o022) !== 0) return 0;
+    }
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".txt")) continue;
+      const file = path.join(dir, name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(file);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (posix) {
+        const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+        if (uid !== undefined && stat.uid !== uid) continue;
+      }
+      if (stat.mtimeMs >= cutoff) continue;
+      try {
+        fs.rmSync(file, { force: true });
+        removed++;
+      } catch {
+        /* keep sweeping */
+      }
+    }
+  } catch {
+    /* cleanup must never fail the caller */
+  }
+  return removed;
 }
 
 /** The most Done-when behaviours a contract may carry (tracked for prompts, the freeze preview and the gate's behaviour count). */

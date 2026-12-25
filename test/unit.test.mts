@@ -6,10 +6,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
 import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateFullOutputPath, gateFullSummary, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, removeGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
-import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, PLANNER_SUMMARY_INSTRUCTIONS, builderPrompt, exploreBrief, freezeNowPrompt, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, PLANNER_SUMMARY_INSTRUCTIONS, builderPrompt, continuationPrompt, exploreBrief, freezeNowPrompt, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { limitSubagentAnswer } from "../extensions/contract/research.ts";
-import { cutOffFeedback, findTextToolCall, repeatFailureNote, repeatFailureSignature, textToolCallFeedback } from "../extensions/contract/recovery.ts";
-import { compactContextIfNeeded, forgetCompaction } from "../extensions/contract/compaction.ts";
+import { canonicalToolArguments, cutOffFeedback, findTextToolCall, repeatCallKey, repeatReminder, textToolCallFeedback, REPEAT_REMINDER_THRESHOLDS } from "../extensions/contract/recovery.ts";
+import { canAutoContinue, countContinuationsSinceHuman, lastTurnInterrupted, MAX_BUILDER_CONTINUATIONS, sessionBranchEntries } from "../extensions/contract/continuation.ts";
+import { compactContextIfNeeded, forgetCompaction, isContractCompaction } from "../extensions/contract/compaction.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
 import { nextStepFor } from "../extensions/contract/index.ts";
@@ -19,7 +20,7 @@ import { commandRisk, namesCredentialFile, riskKindScope } from "../extensions/c
 import { changedFiles, copyWorktree, deleteBaseRefs, freezeBase, hashFileContent, landingPath, mirrorInstalls, listedFiles, materialiseSubmodulesAt, readAt, repoProblem, runShell, venvRootRels, worktreeBytes } from "../extensions/contract/git.ts";
 import { channelFor, clean, notifyDesktop, setNotifySink } from "../extensions/contract/notify.ts";
 import { detectStacks, detectStacksEx } from "../extensions/contract/stack.ts";
-import { changeDir, clearActiveIf, doneWhenItems, doneWhenOverflow, readActive, readChange, readContract, stateRoot, withStateLockSync, writeActive, writeChange, writeContract } from "../extensions/contract/state.ts";
+import { changeDir, cleanupSpillFiles, clearActiveIf, doneWhenItems, doneWhenOverflow, readActive, readChange, readContract, SPILL_RETENTION_MS, stateRoot, withStateLockSync, writeActive, writeChange, writeContract, writeSpillFile } from "../extensions/contract/state.ts";
 
 function tempRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-test-"));
@@ -1083,10 +1084,46 @@ test("subagent answers over the cap keep head, tail and a truncation marker", ()
     assert.ok(spilled.length <= 1_000, `spilled length ${spilled.length}`);
     const match = /full answer saved to (\.pi\/contract\/spill\/[^;]+\.txt)/.exec(spilled);
     assert.ok(match, spilled);
-    const saved = fs.readFileSync(path.join(dir, match[1]), "utf8");
+    const savedPath = path.join(dir, match[1]);
+    const saved = fs.readFileSync(savedPath, "utf8");
     assert.ok(saved.startsWith(text), "the spill holds the whole answer");
     assert.ok(spilled.startsWith("HEAD-"));
     assert.ok(spilled.endsWith("-TAIL"));
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(path.join(dir, ".pi/contract/spill")).mode & 0o777, 0o700, "the spill directory is owner-only");
+      assert.equal(fs.statSync(savedPath).mode & 0o077, 0, "the spill file is owner-only");
+    }
+    // Names carry an unpredictable suffix: the same label never collides.
+    const second = writeSpillFile(dir, "ct_try", "second");
+    assert.ok(second, "second spill written");
+    assert.notEqual(second.file, savedPath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spill cleanup removes old regular files, leaving fresh files, symlinks and directories", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-spill-sweep-"));
+  try {
+    const old = writeSpillFile(dir, "ct_try", "old");
+    const fresh = writeSpillFile(dir, "ct_try", "fresh");
+    assert.ok(old && fresh);
+    const spillRoot = path.join(dir, ".pi/contract/spill");
+    const outside = path.join(dir, "outside.txt");
+    fs.writeFileSync(outside, "keep me\n");
+    const link = path.join(spillRoot, "linked.txt");
+    fs.symlinkSync(outside, link);
+    const subdir = path.join(spillRoot, "nested");
+    fs.mkdirSync(subdir);
+    const oldTime = new Date(Date.now() - SPILL_RETENTION_MS - 60_000);
+    fs.utimesSync(old.file, oldTime, oldTime);
+    fs.utimesSync(link, oldTime, oldTime);
+    assert.equal(cleanupSpillFiles(dir, { now: Date.now() }), 1, "only the old regular file is reclaimed");
+    assert.equal(fs.existsSync(old.file), false);
+    assert.equal(fs.existsSync(fresh.file), true);
+    assert.equal(fs.existsSync(link), true, "symlinks are never followed or deleted");
+    assert.equal(fs.readFileSync(outside, "utf8"), "keep me\n");
+    assert.equal(fs.existsSync(subdir), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1168,16 +1205,64 @@ test("a text-form tool call is detected unless shown in code or accompanied by a
   assert.match(textToolCallFeedback({}), /a tool call written as text/);
 });
 
-test("cut-off feedback names where the reply stopped; repeated identical failures are counted", () => {
+test("cut-off feedback names where the reply stopped; repeated tool calls remind at 3, 5 and 8", () => {
   assert.match(cutOffFeedback("answer", 32_000), /output token limit after 32000 tokens.*shorter answer/);
   assert.match(cutOffFeedback("reasoning"), /one concrete next step/);
   assert.equal(cutOffFeedback("answer"), cutOffFeedback("answer", 0));
-  const first = repeatFailureSignature("bash", { command: "npm test", timeout: 10 }, [{ type: "text", text: "boom" }]);
-  const reordered = repeatFailureSignature("bash", { timeout: 10, command: "npm test" }, [{ type: "text", text: "boom" }]);
-  assert.equal(first, reordered);
-  assert.notEqual(first, repeatFailureSignature("bash", { command: "npm run lint" }, [{ type: "text", text: "boom" }]));
-  assert.equal(repeatFailureNote(2, "bash"), undefined);
-  assert.match(repeatFailureNote(3, "bash") ?? "", /Identical failure repeated 3 times/);
+
+  const args = canonicalToolArguments({ command: "npm test", timeout: 10 });
+  assert.equal(args, canonicalToolArguments({ timeout: 10, command: "npm test" }), "argument key order is canonicalised");
+  const key = repeatCallKey("bash", args);
+  assert.equal(key, repeatCallKey("bash", args));
+  assert.notEqual(key, repeatCallKey("bash", canonicalToolArguments({ command: "npm run lint", timeout: 10 })));
+  assert.notEqual(key, repeatCallKey("read", args), "the tool name is part of the identity");
+  assert.deepEqual([...REPEAT_REMINDER_THRESHOLDS], [3, 5, 8]);
+  assert.equal(repeatReminder("bash", args, 1), undefined);
+  assert.equal(repeatReminder("bash", args, 2), undefined);
+  assert.match(repeatReminder("bash", args, 3) ?? "", /repeating the exact same tool call/);
+  assert.equal(repeatReminder("bash", args, 4), undefined);
+  const fifth = repeatReminder("bash", args, 5) ?? "";
+  assert.match(fifth, /Repeated tool call detected:/);
+  assert.match(fifth, /- tool: bash/);
+  assert.match(fifth, /- consecutive_calls: 5/);
+  assert.match(fifth, /- arguments: .*npm test/);
+  assert.equal(repeatReminder("bash", args, 6), undefined);
+  assert.match(repeatReminder("bash", args, 8) ?? "", /- consecutive_calls: 8/);
+  assert.equal(repeatReminder("bash", args, 9), undefined);
+  const long = canonicalToolArguments({ content: "x".repeat(900) });
+  const detailed = repeatReminder("write", long, 5) ?? "";
+  assert.match(detailed, /… \(\+\d+ more chars\)/);
+  assert.ok(!detailed.includes("x".repeat(600)), "the argument preview is bounded");
+});
+
+test("continuation helpers detect interrupted turns and cap continuations since the last human message", () => {
+  const cont = { type: "custom_message", customType: "contract-continuation" };
+  const user = { type: "message", message: { role: "user", content: [] } };
+  const done = { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } };
+  const tooling = { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "1", name: "bash" }], stopReason: "toolUse" } };
+  const result = { type: "message", message: { role: "toolResult", content: [] } };
+  assert.equal(countContinuationsSinceHuman([user, cont, done, cont, result]), 2);
+  assert.equal(countContinuationsSinceHuman([cont, user, cont]), 1, "a human message resets the count");
+  assert.equal(countContinuationsSinceHuman([user, { type: "custom_message", customType: "contract-anchor" }]), 0);
+  assert.equal(canAutoContinue([user, cont, cont, cont]), false);
+  assert.equal(canAutoContinue([user, cont, cont, cont], 4), true);
+  assert.equal(MAX_BUILDER_CONTINUATIONS, 3);
+
+  assert.equal(lastTurnInterrupted([]), false);
+  assert.equal(lastTurnInterrupted([user]), true, "a prompt with no response never finished");
+  assert.equal(lastTurnInterrupted([user, done]), false, "a completed answer is left alone");
+  assert.equal(lastTurnInterrupted([user, tooling]), true, "tool calls with no results never finished");
+  assert.equal(lastTurnInterrupted([user, tooling, result]), true, "tool results with no follow-up answer never finished");
+  assert.equal(lastTurnInterrupted([user, { type: "message", message: { role: "assistant", content: [], stopReason: "aborted" } }]), false);
+  assert.equal(lastTurnInterrupted([user, { type: "message", message: { role: "assistant", content: [], stopReason: "error" } }]), false);
+  assert.equal(lastTurnInterrupted([user, cont]), true);
+  assert.equal(lastTurnInterrupted([user, { type: "compaction" }]), true);
+  assert.equal(lastTurnInterrupted([user, done, { type: "custom", customType: "state" }]), false, "plain custom state entries are ignored");
+  assert.deepEqual(sessionBranchEntries({ getBranch: () => [user], getEntries: () => [done] }), [user]);
+  assert.deepEqual(sessionBranchEntries({ getEntries: () => [done] }), [done]);
+  assert.deepEqual(sessionBranchEntries(undefined), []);
+  assert.match(continuationPrompt("fix-login", "compaction"), /context was compacted.*fix-login[\s\S]*re-anchored[\s\S]*ct_done/);
+  assert.match(continuationPrompt("fix-login", "resume"), /resumed after it was interrupted.*fix-login[\s\S]*ct_done/);
 });
 
 test("a fail-before run that cannot load the tests because they import a file this change adds proves by missing surface", async () => {
@@ -4610,6 +4695,8 @@ test("one context watchdog compacts each near-full session once, in its role's o
   compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
   assert.equal(compacted, 1);
   assert.equal(instructions, "KEEP A");
+  assert.equal(isContractCompaction("session-a"), true, "the event can tell Contract's watchdog compaction from a human /compact");
+  assert.equal(isContractCompaction("session-b"), false);
   compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
   assert.equal(compacted, 1, "one compaction in flight per session");
   // A session under the threshold (default 0.7) compacts nothing and never throws into the turn.
@@ -4637,6 +4724,7 @@ test("one context watchdog compacts each near-full session once, in its role's o
   // The error exit clears the guard: one transient failure must not disable
   // compaction for the rest of the session.
   failed?.();
+  assert.equal(isContractCompaction("session-a"), false, "the error exit clears the watchdog flag too");
   compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
   assert.equal(compacted, 2);
   failed?.();
