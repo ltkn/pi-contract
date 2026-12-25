@@ -82,34 +82,108 @@ export function getAgentDir() {
 }
 export async function createAgentSession(options) {
   globalThis.__contractSessionOptions = options;
+  globalThis.__contractFakePrompts = [];
   const listeners = new Set();
+  let promptCount = 0;
+  let scenario = "normal";
+  const emit = (event) => {
+    for (const fn of listeners) fn(event);
+  };
+  const message = (body) => ({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: body }], stopReason: "stop" },
+  });
   const session = {
     async prompt(text = "") {
-      if (String(text).includes("hang")) {
-        const emitHang = (event) => {
-          for (const fn of listeners) fn(event);
-        };
-        emitHang({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial finding before the hang" }] } });
+      promptCount++;
+      globalThis.__contractFakePrompts = [...(globalThis.__contractFakePrompts ?? []), String(text)];
+      if (promptCount === 1) {
+        const first = String(text);
+        if (first.includes("cutoff-answer")) scenario = "cutoff-answer";
+        else if (first.includes("cutoff-reasoning")) scenario = "cutoff-reasoning";
+        else if (first.includes("cutoff-forever")) scenario = "cutoff-forever";
+        else if (first.includes("autoretried")) scenario = "autoretried";
+        else if (first.includes("textcall")) scenario = "textcall";
+        else if (first.includes("codeblock")) scenario = "codeblock";
+        else if (first.includes("hang")) scenario = "hang";
+        else if (first.includes("slow")) scenario = "slow";
+        else if (first.includes("chatty")) scenario = "chatty";
+      }
+      if (scenario === "hang") {
+        emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial finding before the hang" }] } });
         await new Promise(() => {});
       }
-      if (String(text).includes("slow")) {
+      if (scenario === "slow") {
         globalThis.__contractFakeActive = (globalThis.__contractFakeActive ?? 0) + 1;
         globalThis.__contractFakeMax = Math.max(globalThis.__contractFakeMax ?? 0, globalThis.__contractFakeActive);
         await new Promise((r) => setTimeout(r, 250));
         globalThis.__contractFakeActive--;
       }
-      const emit = (event) => {
-        for (const fn of listeners) fn(event);
-      };
-      const message = (body) => ({
-        type: "message_end",
-        message: { role: "assistant", content: [{ type: "text", text: body }] },
-      });
-      if (String(text).includes("chatty")) {
+      if (scenario === "autoretried") {
+        // Pi's own recoverable-length compaction retries inside one prompt:
+        // the cut message is followed by an accepted answer before prompt() resolves.
+        emit({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "PARTIAL CUT ANSWER" }], stopReason: "length", usage: { output: 1000 } },
+        });
+        emit(message("## Conclusion\nRecovered answer."));
+        return;
+      }
+      if (scenario === "cutoff-forever") {
+        emit({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "PARTIAL CUT ANSWER" }], stopReason: "length" },
+        });
+        return;
+      }
+      if (scenario === "cutoff-answer" && promptCount === 1) {
+        emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "PARTIAL CUT ANSWER" }],
+            stopReason: "length",
+            usage: { output: 32000 },
+          },
+        });
+        return;
+      }
+      if (scenario === "cutoff-reasoning" && promptCount === 1) {
+        emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "thinking", thinking: "still thinking..." }],
+            stopReason: "length",
+            usage: { output: 16000 },
+          },
+        });
+        return;
+      }
+      if (scenario === "textcall" && promptCount === 1) {
+        emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: '<tool_call>\n{"name": "bash", "arguments": {"command": "ls"}}\n</tool_call>' }],
+            stopReason: "stop",
+          },
+        });
+        return;
+      }
+      if (scenario === "codeblock") {
+        emit(message('Example:\n```json\n{"name": "bash", "arguments": {}}\n```\nDone.'));
+        return;
+      }
+      if (scenario === "chatty") {
         // Narration before a tool call, then the real answer after it.
         emit(message("Let me check that for you — running a quick probe now."));
         emit({ type: "tool_execution_start", toolName: "bash", toolCallId: "chatty-call" });
         emit(message("## Conclusion\nIt works."));
+        return;
+      }
+      if (scenario === "cutoff-answer" || scenario === "cutoff-reasoning" || scenario === "textcall") {
+        emit(message("## Conclusion\nShort answer."));
         return;
       }
       emit(message("## Conclusion\nIt works."));

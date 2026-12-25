@@ -15,18 +15,22 @@ import { compactContextIfNeeded, forgetCompaction } from "./compaction.ts";
 import { readConfig } from "./config.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
 import { INSTALL_SEGMENTS, hasProtectedSegment, headSha, landingPath, realPathOrSelf } from "./git.ts";
-import { approveCurrentInstruments, currentInstrumentHashes, gateProgressScore, gateSummary, runGate } from "./gate.ts";
+import { approveCurrentInstruments, currentInstrumentHashes, gateFullOutputPath, gateProgressScore, gateSummary, runGate } from "./gate.ts";
 import { notifyDesktop } from "./notify.ts";
 import { consumePendingBuilderSpawn, isPlanningSession, sessionKey } from "./plan.ts";
-import { BUILDER_SUMMARY_INSTRUCTIONS } from "./prompts.ts";
+import { BUILDER_SUMMARY_INSTRUCTIONS, CONTRACT_ANCHOR_TYPE, contractAnchor } from "./prompts.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile, riskKindScope } from "./risk.ts";
+import { repeatFailureNote, repeatFailureSignature, type RepeatFailureState } from "./recovery.ts";
 import { ATTENDED_ENV_EXTRA, cacheRedirectPrefix, hygienePrefix, inSiblingCheckout, privateCacheRoot, tempRoots } from "./execenv.ts";
 import { doneWhenItems, readActive, readChange, readContract, resolveRepos, withStateLockSync, writeActive, writeChange } from "./state.ts";
+
+const repeatedFailures = new Map<string, RepeatFailureState>();
 
 export function forgetBuildSession(ctx: ExtensionContext): void {
   const key = sessionKey(ctx);
   forgetCompaction(key);
   forgetDecidedCommands(key);
+  repeatedFailures.delete(key);
 }
 
 export function isBuilderSession(ctx: ExtensionContext): boolean {
@@ -174,6 +178,49 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   pi.on("turn_end", (_e, ctx) => {
     if (!isBuilderSession(ctx)) return;
     compactContextIfNeeded(ctx, sessionKey(ctx), BUILDER_SUMMARY_INSTRUCTIONS, readConfig(ctx.cwd).config.compactAt);
+  });
+
+  // A summary is the model's best effort at keeping the contract, even with
+  // instructions to copy it; after every compaction in the builder session,
+  // restate the exact frozen text as a hidden custom message so the contract
+  // survives as an invariant, not as a summary's best effort.
+  pi.on("session_compact", (_e, ctx) => {
+    try {
+      if (!isBuilderSession(ctx) || typeof pi.sendMessage !== "function") return;
+      const active = readActive(ctx.cwd);
+      if (!active) return;
+      const contract = readContract(ctx.cwd, active.name);
+      if (!contract?.trim()) return;
+      pi.sendMessage({ customType: CONTRACT_ANCHOR_TYPE, content: contractAnchor(contract), display: false }, {});
+    } catch {
+      /* diagnostics must never break compaction */
+    }
+  });
+
+  // A built-in tool that fails the same way with the same arguments gets a
+  // note appended to its result after a few tries, before a model burns
+  // another turn on the identical call. Contract's own tools (ct_done's gate
+  // has its stall accounting and verdict reuse) are left out.
+  pi.on("tool_result", (e, ctx) => {
+    if (!isBuilderSession(ctx)) return undefined;
+    try {
+      const key = sessionKey(ctx);
+      const toolName = e.toolName;
+      if (!e.isError || toolName.startsWith("ct_")) {
+        repeatedFailures.delete(key);
+        return undefined;
+      }
+      const signature = repeatFailureSignature(toolName, e.input, e.content);
+      const prev = repeatedFailures.get(key);
+      const next: RepeatFailureState = prev?.signature === signature ? { signature, count: prev.count + 1 } : { signature, count: 1 };
+      repeatedFailures.set(key, next);
+      const note = repeatFailureNote(next.count, toolName);
+      if (!note) return undefined;
+      const content = [...e.content, { type: "text" as const, text: note }];
+      return { content, ...(e.structuredContent !== undefined ? { structuredContent: e.structuredContent } : {}) };
+    } catch {
+      return undefined;
+    }
   });
 
   pi.on("tool_call", async (e, ctx) => {
@@ -430,6 +477,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         };
       }
       const freshChange = readChange(ctx.cwd, active.name) ?? change;
+      const fullGatePath = gateFullOutputPath(ctx.cwd, active.name);
       const reusedNote = gate.reused ? "\n\nNo files changed since this verdict — edit something before calling ct_done again." : "";
       // Stall accounting on the weighted score (bestFailures stores the
       // best score seen): breaking the build scores worse, never better.
@@ -458,7 +506,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         const report = [
           `CONTRACT PASS — gate green.`,
           ``,
-          gateSummary(gate),
+          gateSummary(gate, { fullPath: fullGatePath }),
           assumptions.length ? `\nAssumptions recorded:\n${assumptions.map((a) => `- ${a}`).join("\n")}` : "",
           params.notes?.trim() ? `\nBuilder notes: ${params.notes.trim().slice(0, 1_000)}` : "",
           dropNote,
@@ -482,7 +530,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${reusedNote}${dropNote}`,
+              text: `${gateSummary(gate, { fullPath: fullGatePath })}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${reusedNote}${dropNote}`,
             },
           ],
           details: { ok: false },
@@ -496,7 +544,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: `${gateSummary(gate)}\n\nThis gate is red after a PASS, so Contract has moved the contract back to paused: ct_done here no longer gates. Stop here. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${dropNote}`,
+              text: `${gateSummary(gate, { fullPath: fullGatePath })}\n\nThis gate is red after a PASS, so Contract has moved the contract back to paused: ct_done here no longer gates. Stop here. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${dropNote}`,
             },
           ],
           details: { ok: false },
@@ -506,7 +554,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         content: [
           {
             type: "text",
-            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${reusedNote}${dropNote}`,
+            text: `${gateSummary(gate, { fullPath: fullGatePath })}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${reusedNote}${dropNote}`,
           },
         ],
         details: { ok: false },

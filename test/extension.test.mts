@@ -23,6 +23,7 @@ function fakePi() {
   const tools = new Map<string, { name: string }>();
   const handlers = new Map<string, unknown[]>();
   const sent: string[] = [];
+  const sentMessages: { message: { customType?: string; content?: unknown; display?: boolean }; options?: unknown }[] = [];
   const active = ["read", "ct_explore", "ct_try", "ct_spec", "ct_done"];
   const pi = {
     registerCommand: (name: string, def: unknown) => commands.set(name, def),
@@ -31,13 +32,16 @@ function fakePi() {
     sendUserMessage: (text: unknown) => {
       sent.push(String(text));
     },
+    sendMessage: (message: { customType?: string; content?: unknown; display?: boolean }, options?: unknown) => {
+      sentMessages.push({ message, options });
+    },
     appendEntry: () => {},
     getActiveTools: () => [...active],
     setActiveTools: (names: string[]) => {
       active.splice(0, active.length, ...names);
     },
   };
-  return { pi: pi as never, commands, tools, handlers, sent, active };
+  return { pi: pi as never, commands, tools, handlers, sent, sentMessages, active };
 }
 
 test("the extension registers the Contract commands and tools, with no pb names", () => {
@@ -785,6 +789,70 @@ test("ct_done normalises reported test paths and records each file once", async 
   assert.doesNotMatch(result.content[0].text, /were dropped/, "pure spelling duplicates collapse silently");
   const state = JSON.parse(fs.readFileSync(path.join(dir, ".pi/contract/changes/b-change/state.json"), "utf8")) as { tests: string[] };
   assert.deepEqual(state.tests, ["test/add.test.mjs"]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a builder compaction re-anchors the exact contract as a hidden message", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, handlers, sentMessages } = fakePi();
+  contract(pi);
+  const ctx = builderCtx(dir, builderFile);
+  for (const handler of handlers.get("session_compact") ?? []) {
+    await (handler as (e: unknown, c: unknown) => unknown)({ type: "session_compact", reason: "threshold" }, ctx);
+  }
+  assert.equal(sentMessages.length, 1, "the builder gets one anchor after compaction");
+  const anchor = sentMessages[0].message;
+  assert.equal(anchor.customType, "contract-anchor");
+  assert.equal(anchor.display, false);
+  assert.match(String(anchor.content), /<contract>[\s\S]*## Done when[\s\S]*add\(1, 2\) is 3/);
+  // A non-builder session compacts without a contract anchor.
+  for (const handler of handlers.get("session_compact") ?? []) {
+    await (handler as (e: unknown, c: unknown) => unknown)({ type: "session_compact", reason: "manual" }, builderCtx(dir, path.join(dir, "plain.jsonl")));
+  }
+  assert.equal(sentMessages.length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("identical repeated builder tool failures get a change-approach note", async () => {
+  const { dir, builderFile } = builderRepo();
+  const { pi, handlers } = fakePi();
+  contract(pi);
+  const ctx = builderCtx(dir, builderFile);
+  const toolResultHandlers = handlers.get("tool_result") ?? [];
+  const apply = async (event: Record<string, unknown>, c: unknown = ctx) => {
+    let out: { content?: { type?: string; text?: string }[]; structuredContent?: unknown } | undefined;
+    for (const handler of toolResultHandlers) {
+      const res = await (handler as (e: unknown, x: unknown) => unknown)(event, c);
+      if (res && typeof res === "object") out = res as typeof out;
+    }
+    return out;
+  };
+  const fail = (toolCallId: string, command = "npm test") => ({
+    type: "tool_result",
+    toolCallId,
+    toolName: "bash",
+    input: { command, timeout: 30 },
+    content: [{ type: "text", text: "Command exited with code 1" }],
+    structuredContent: { exit_code: 1 },
+    isError: true,
+  });
+  assert.equal(await apply(fail("1")), undefined);
+  assert.equal(await apply(fail("2")), undefined);
+  const third = await apply(fail("3"));
+  assert.ok(third, "the third identical failure carries a note");
+  assert.match(third.content?.map((part) => part.text ?? "").join("\n") ?? "", /Identical failure repeated 3 times/);
+  assert.deepEqual(third.structuredContent, { exit_code: 1 });
+  // A different failure restarts the count; a success clears it.
+  assert.equal(await apply(fail("4", "npm run lint")), undefined);
+  assert.equal(await apply(fail("5", "npm run lint")), undefined);
+  assert.ok(await apply(fail("6", "npm run lint")));
+  const ok = { ...fail("7"), isError: false, content: [{ type: "text", text: "ok" }] };
+  assert.equal(await apply(ok), undefined);
+  assert.equal(await apply(fail("8")), undefined);
+  assert.equal(await apply(fail("9")), undefined);
+  assert.ok(await apply(fail("10")));
+  // A non-builder session is left to its own recovery.
+  assert.equal(await apply(fail("11"), builderCtx(dir, path.join(dir, "plain.jsonl"))), undefined);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -2075,6 +2143,46 @@ test("ct_try and ct_explore return only the post-tool answer, not the narration 
     fs.rmSync(dir, { recursive: true, force: true });
   } finally {
     void 0; // sdk injected via options
+  }
+});
+
+test("ct_try retries cut-off answers and reasoning and text-form tool calls, bounded", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-recovery-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
+  fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+  const fakeSdk = await loadFakeSdk();
+  const prompts = () => (globalThis as { __contractFakePrompts?: string[] }).__contractFakePrompts ?? [];
+  try {
+    const cut = await runTry({ cwd: dir, question: "cutoff-answer: what is it?", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+    assert.match(cut.answer, /Short answer/);
+    assert.equal(prompts().length, 2);
+    assert.match(prompts()[1], /output token limit after 32000 tokens/);
+    assert.match(prompts()[1], /shorter answer/);
+
+    const reasoning = await runTry({ cwd: dir, question: "cutoff-reasoning: why?", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+    assert.match(reasoning.answer, /Short answer/);
+    assert.equal(prompts().length, 2);
+    assert.match(prompts()[1], /one concrete next step/);
+
+    const textCall = await runTry({ cwd: dir, question: "textcall: check it", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+    assert.match(textCall.answer, /Short answer/);
+    assert.equal(prompts().length, 2);
+    assert.match(prompts()[1], /`bash` tool call written as text/);
+
+    const forever = await runTry({ cwd: dir, question: "cutoff-forever: keep going", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+    assert.match(forever.answer, /PARTIAL CUT ANSWER/);
+    assert.equal(prompts().length, 3, "output-limit retries are bounded at two");
+    // Pi's own recoverable-length retry lands as a second assistant message
+    // inside one prompt; it must be accepted without another recovery prompt.
+    const auto = await runTry({ cwd: dir, question: "autoretried: answer it", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+    assert.match(auto.answer, /Recovered answer/);
+    assert.equal(prompts().length, 1, "an internal retry is not retried again by Contract");
+    // Tool-call syntax shown in a code block is an answer, not a call.
+    const code = await runTry({ cwd: dir, question: "codeblock: explain", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+    assert.match(code.answer, /Example/);
+    assert.equal(prompts().length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

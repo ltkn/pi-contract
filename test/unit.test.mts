@@ -5,9 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
-import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
+import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateFullOutputPath, gateFullSummary, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, removeGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
 import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, PLANNER_SUMMARY_INSTRUCTIONS, builderPrompt, exploreBrief, freezeNowPrompt, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
 import { limitSubagentAnswer } from "../extensions/contract/research.ts";
+import { cutOffFeedback, findTextToolCall, repeatFailureNote, repeatFailureSignature, textToolCallFeedback } from "../extensions/contract/recovery.ts";
 import { compactContextIfNeeded, forgetCompaction } from "../extensions/contract/compaction.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
@@ -1074,6 +1075,109 @@ test("subagent answers over the cap keep head, tail and a truncation marker", ()
   assert.ok(cut.startsWith("HEAD-"));
   assert.ok(cut.endsWith("-TAIL"));
   assert.equal(limitSubagentAnswer("short", 1_000), "short");
+
+  // With a state directory, the full answer is spilled and the excerpt points at it.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-spill-"));
+  try {
+    const spilled = limitSubagentAnswer(text, 1_000, { cwd: dir, label: "ct_try" });
+    assert.ok(spilled.length <= 1_000, `spilled length ${spilled.length}`);
+    const match = /full answer saved to (\.pi\/contract\/spill\/[^;]+\.txt)/.exec(spilled);
+    assert.ok(match, spilled);
+    const saved = fs.readFileSync(path.join(dir, match[1]), "utf8");
+    assert.ok(saved.startsWith(text), "the spill holds the whole answer");
+    assert.ok(spilled.startsWith("HEAD-"));
+    assert.ok(spilled.endsWith("-TAIL"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gate spill writes the full report beside gate.json and truncated summaries point at it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-gatespill-"));
+  try {
+    const failures = Array.from({ length: 15 }, (_, i) => `failure ${i}`);
+    const gate = {
+      at: 1,
+      ok: false,
+      checks: [{ check: "tests" as const, repo: ".", status: "failed" as const }],
+      failures,
+      changedFiles: ["src/a.ts"],
+      hygiene: ["hygiene hit"],
+      failBefore: [{ test: "test/a.test.ts", proved: true, weak: true, kind: "preservation" as const, detail: "same test" }],
+      formatChanged: Array.from({ length: 25 }, (_, i) => `f${i}.ts`),
+      instrumentChanged: [],
+    };
+    const full = gateFullSummary(gate);
+    assert.match(full, /failure 14/);
+    assert.match(full, /Fail-before proofs:/);
+    assert.match(full, /test\/a\.test\.ts: weak \(preservation\)/);
+    assert.match(full, /f24\.ts/);
+    assert.match(full, /src\/a\.ts/);
+    assert.match(full, /hygiene hit/);
+
+    writeGate(dir, "x", gate);
+    const rel = gateFullOutputPath(dir, "x");
+    assert.equal(rel, ".pi/contract/changes/x/gate.txt");
+    const saved = fs.readFileSync(path.join(dir, ".pi/contract/changes/x/gate.txt"), "utf8");
+    assert.match(saved, /failure 14/);
+
+    const pointed = gateSummary(gate, { maxFailures: 2, fullPath: rel });
+    assert.match(pointed, /showing 2 of 15/);
+    assert.match(pointed, /Full gate output: \.pi\/contract\/changes\/x\/gate\.txt/);
+
+    const formatPointed = gateSummary(
+      { at: 1, ok: false, checks: [], failures: [], changedFiles: [], hygiene: [], failBefore: [], formatChanged: Array.from({ length: 25 }, (_, i) => `f${i}.ts`) },
+      { fullPath: rel },
+    );
+    assert.match(formatPointed, /f19\.ts and 5 more/);
+    assert.match(formatPointed, /Full gate output: \.pi\/contract\/changes\/x\/gate\.txt/);
+
+    const clipped = gateSummary(gate, { maxChars: 500, fullPath: rel });
+    assert.ok(clipped.length <= 500, `clipped length ${clipped.length}`);
+    assert.match(clipped, /summary truncated at 500 chars/);
+    assert.match(clipped, /full gate output: \.pi\/contract\/changes\/x\/gate\.txt/i);
+
+    removeGate(dir, "x");
+    assert.equal(gateFullOutputPath(dir, "x"), undefined, "re-freezing clears the full report with the verdict");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a text-form tool call is detected unless shown in code or accompanied by a structured call", () => {
+  const names = ["bash", "read"];
+  assert.deepEqual(findTextToolCall([{ type: "text", text: '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>' }], names), { name: "bash" });
+  assert.deepEqual(findTextToolCall([{ type: "text", text: '{"name": "read", "parameters": {"path": "a"}}' }], names), { name: "read" });
+  assert.deepEqual(findTextToolCall([{ type: "text", text: 'bash{"command": "ls"}' }], names), { name: "bash" });
+  assert.deepEqual(findTextToolCall([{ type: "text", text: "<tool_call>\n<function=bash>" }], names), {});
+  assert.equal(findTextToolCall([{ type: "text", text: 'Example:\n```json\n{"name": "bash", "arguments": {}}\n```\nDone.' }], names), undefined);
+  assert.equal(findTextToolCall([{ type: "text", text: 'Run `bash{"command": "ls"}` in a shell' }], names), undefined);
+  assert.equal(
+    findTextToolCall(
+      [{ type: "text", text: '<tool_call>{"name": "bash", "arguments": {}}</tool_call>' }, { type: "toolCall", name: "bash", arguments: {} }],
+      names,
+    ),
+    undefined,
+  );
+  assert.equal(
+    findTextToolCall([{ type: "thinking", thinking: '<tool_call>{"name": "bash", "arguments": {}}</tool_call>' }, { type: "text", text: "All tests pass." }], names),
+    undefined,
+  );
+  assert.equal(findTextToolCall([{ type: "text", text: "I ran bash and read the file." }], names), undefined);
+  assert.match(textToolCallFeedback({ name: "bash" }), /`bash` tool call written as text/);
+  assert.match(textToolCallFeedback({}), /a tool call written as text/);
+});
+
+test("cut-off feedback names where the reply stopped; repeated identical failures are counted", () => {
+  assert.match(cutOffFeedback("answer", 32_000), /output token limit after 32000 tokens.*shorter answer/);
+  assert.match(cutOffFeedback("reasoning"), /one concrete next step/);
+  assert.equal(cutOffFeedback("answer"), cutOffFeedback("answer", 0));
+  const first = repeatFailureSignature("bash", { command: "npm test", timeout: 10 }, [{ type: "text", text: "boom" }]);
+  const reordered = repeatFailureSignature("bash", { timeout: 10, command: "npm test" }, [{ type: "text", text: "boom" }]);
+  assert.equal(first, reordered);
+  assert.notEqual(first, repeatFailureSignature("bash", { command: "npm run lint" }, [{ type: "text", text: "boom" }]));
+  assert.equal(repeatFailureNote(2, "bash"), undefined);
+  assert.match(repeatFailureNote(3, "bash") ?? "", /Identical failure repeated 3 times/);
 });
 
 test("a fail-before run that cannot load the tests because they import a file this change adds proves by missing surface", async () => {

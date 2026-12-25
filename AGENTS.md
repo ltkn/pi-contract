@@ -53,9 +53,15 @@ programmatic gate decide "done" (`ct_done`).
   so an obligation cannot be dropped by omission, and vanished paths are
   named; assumptions merged the same way; builder compaction on Contract's
   own summary instructions (`compaction.ts`, `BUILDER_SUMMARY_INSTRUCTIONS`)
-  keeps the contract and proof state; an aborted gate
-  records nothing; PASS/pause ping via `notify.ts`; file guard also refuses
-  installed-dependency trees (`node_modules`/.venv/site-packages) the gate clones
+  keeps the contract and proof state, and every builder `session_compact`
+  re-anchors the exact contract text as a hidden custom message
+  (`contractAnchor`, `CONTRACT_ANCHOR_TYPE`) so it survives compaction as an
+  invariant rather than a summary's best effort; `tool_result` counts
+  identical consecutive failures of built-in tools with the same arguments
+  and result and appends a change-approach note from the third one on
+  (`recovery.ts`; Contract's own tools are left to their own accounting);
+  an aborted gate records nothing; PASS/pause ping via `notify.ts`; file
+  guard also refuses installed-dependency trees (`node_modules`/.venv/site-packages) the gate clones
   into its copies rather than judging in place), `/c:check`
   (asks before gating another session's build; verdict moves the phase
   both ways — paused↔done, and building→done only from the owning session —
@@ -161,7 +167,10 @@ programmatic gate decide "done" (`ct_done`).
   instruments) reuses the last verdict without
   re-copying or rebuilding, so a no-op ct_done or /c:check answers
   instantly; `gateSummary` narrates truncated failure lists
-  (`showing X of Y`) and char cuts; judged-bytes hashes are taken immediately before each repo's
+  (`showing X of Y`) and char cuts, and with `fullPath` points a truncated
+  model-facing summary at the full report (`gate.txt` written beside
+  `gate.json` with every failure, changed file and proof; `gate.json` is
+  the fallback path; re-freeze `removeGate` clears both); judged-bytes hashes are taken immediately before each repo's
   copy; the verdict write re-proves under the state lock that the active
   contract name and freeze generation are still the ones the gate judged,
   so a contract committed, abandoned or re-frozen mid-gate never inherits
@@ -194,7 +203,16 @@ programmatic gate decide "done" (`ct_done`).
   planner's reasoning budget. Runs are step-budgeted, not time-capped
   (Esc still stops them, races the prompt, and salvages partial answers);
   at most two scratch copies run at once; the guard defaults every bash
-  call's timeout (600s) so one hung step cannot hold the asking turn. Known
+  call's timeout (600s) so one hung step cannot hold the asking turn. The
+  shared `runFreshSession` runner recovers bounded failures (`recovery.ts`):
+  a completion cut at the output token limit with no tool call is discarded
+  and retried with feedback aimed at where it stopped (answer or reasoning,
+  at most `MAX_OUTPUT_LIMIT_RETRIES`), and a final reply containing a tool
+  call written as text is discarded and retried with a schema reminder (at
+  most `MAX_TEXT_TOOL_CALL_RETRIES`); the last discarded text stays as the
+  answer of last resort. Answers over the cap keep head and tail with a
+  marker and spill the full text to `.pi/contract/spill/`, naming its path
+  in the marker. Known
   gap: no OS sandbox (shared process) — script-file writes outside the
   copy are not kernel-contained.
 - `explore.ts` — `ct_explore`: read-only SDK session in the real project
@@ -202,8 +220,12 @@ programmatic gate decide "done" (`ct_done`).
   shared temp excluded). Both fresh tools run through the one
   `runFreshSession` runner in `try.ts` (deadline, step budget, salvage, usage
   recorded with `pi.appendUsage` for both). Answers over the cap keep head
-  and tail with a truncation marker; the stopped/changed suffix is appended
-  after truncation.
+  and tail with a truncation marker and their saved path; the
+  stopped/changed suffix is appended after truncation.
+- `recovery.ts` — pure agent-loop recovery helpers: text-form tool-call
+  detection (ignores reasoning and code fences/inline code), output-limit
+  cut feedback by where the reply stopped, and identical-failure signatures
+  and notes for the builder's repeated-tool-failure guard.
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule, a short hard-class table over a
@@ -274,7 +296,9 @@ programmatic gate decide "done" (`ct_done`).
 - `state.ts` — `.pi/contract/` state (incl. the planning owner); change
   names validated before paths; every path component under
   `.pi/contract` is resolved and containment-checked (a symlink at
-  `changes`, `changes/<name>` or a state file cannot escape); Done-when caps are refused at freeze
+  `changes`, `changes/<name>` or a state file cannot escape); large derived
+  outputs spill to `.pi/contract/spill/` (`writeSpillFile`, contained,
+  project-relative path returned, failure returns undefined); Done-when caps are refused at freeze
   (`doneWhenOverflow`), never silently truncated. Persisted JSON is
   schema-validated on read (unknown phase/malformed verdict reads as
   absent), and every write plus the CAS sections (builder claim,

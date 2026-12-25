@@ -479,6 +479,32 @@ export function writeContract(cwd: string, name: string, markdown: string): void
   fs.renameSync(tmp, target);
 }
 
+let spillSerial = 0;
+
+/**
+ * Write a large derived output (a subagent's full answer) under
+ * `.pi/contract/spill/` and return its project-relative path for the model to
+ * read. State stays outside every judged tree, and a failed write returns
+ * undefined so the caller keeps its inline excerpt rather than failing.
+ */
+export function writeSpillFile(cwd: string, label: string, body: string): { file: string; rel: string } | undefined {
+  try {
+    const safe = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "output";
+    const stamp = new Date().toISOString().replace(/[^0-9a-z]/gi, "").slice(0, 14);
+    const dir = path.join(stateRoot(cwd), "spill");
+    const file = path.join(dir, `${safe}-${stamp}-${process.pid}-${++spillSerial}.txt`);
+    assertStateFileContained(cwd, file);
+    fs.mkdirSync(dir, { recursive: true });
+    assertStateFileContained(cwd, file);
+    const tmp = path.join(dir, `${path.basename(file)}.tmp`);
+    fs.writeFileSync(tmp, body.endsWith("\n") ? body : `${body}\n`);
+    fs.renameSync(tmp, file);
+    return { file, rel: path.relative(cwd, file).split(path.sep).join("/") };
+  } catch {
+    return undefined;
+  }
+}
+
 /** The most Done-when behaviours a contract may carry (tracked for prompts, the freeze preview and the gate's behaviour count). */
 export const DONE_WHEN_MAX_ITEMS = 60;
 export const DONE_WHEN_MAX_CHARS = 500;

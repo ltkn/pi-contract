@@ -15,6 +15,7 @@ import { MAX_COPY_BYTES, copyWorktree, initSnapshotRepo, landingPath, listedFile
 import { DEFAULT_BASH_TIMEOUT_SEC, defaultBashTimeout } from "./dialog.ts";
 import { cacheEnvFor, hygienePrefixWithCacheEnv } from "./execenv.ts";
 import { trierSystem, tryBrief } from "./prompts.ts";
+import { MAX_OUTPUT_LIMIT_RETRIES, MAX_TEXT_TOOL_CALL_RETRIES, cutOffFeedback, cutOffWhere, findTextToolCall, textToolCallFeedback } from "./recovery.ts";
 import { commandRisk, globNamesCredential, namesCredentialFile } from "./risk.ts";
 
 export interface TryResult {
@@ -328,6 +329,16 @@ export async function runFreshSession(options: {
   // across tool boundaries: a stop that lands right after a tool starts
   // clears `texts` but must not discard an answer already given.
   let lastAnswer = "";
+  // A discarded completion kept as the answer of last resort if retries run
+  // out or stop: a truncated answer is more useful than none.
+  let discarded = "";
+  let cutOutputTokens: number | undefined;
+  let recovery:
+    | { kind: "length"; where: "reasoning" | "answer" }
+    | { kind: "text-call"; found: { name?: string } }
+    | undefined;
+  let outputRetries = 0;
+  let textCallRetries = 0;
   const stop = (by: NonNullable<FreshRunResult["stoppedBy"]>): void => {
     stoppedBy ??= by;
     void Promise.resolve(session?.abort()).catch(() => {});
@@ -381,31 +392,82 @@ export async function runFreshSession(options: {
         result.costs.cacheWrite += Number(u.cost?.cacheWrite ?? 0);
         if (typeof ev.message.provider === "string") result.provider = ev.message.provider;
         if (typeof ev.message.model === "string") result.model = ev.message.model;
-        {
-          const msgTexts = (ev.message.content ?? []).filter((p: any) => p.type === "text" && typeof p.text === "string" && p.text.trim()).map((p: any) => p.text);
-          const hasToolCall = (ev.message.content ?? []).some((p: any) => p.type === "toolCall");
-          if (!hasToolCall && msgTexts.length > 0) lastAnswer = msgTexts.join("\n").trim();
+        const parts: any[] = Array.isArray(ev.message.content) ? ev.message.content : [];
+        const msgTexts = parts
+          .filter((p: any) => p.type === "text" && typeof p.text === "string" && p.text.trim())
+          .map((p: any) => p.text as string);
+        const hasToolCall = parts.some((p: any) => p.type === "toolCall");
+        const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
+        // Pi can auto-compact and retry a length stop inside the same prompt
+        // (recoverableLength: output below the model's max), producing another
+        // assistant message before prompt() resolves. Each message decides
+        // recovery on its own, so a stale flag from the discarded one cannot
+        // hide the accepted answer or force an extra retry prompt.
+        recovery = undefined;
+        if (!hasToolCall && stopReason === "length") {
+          // A completion cut at the output limit is discarded and retried with
+          // feedback aimed at where it stopped, instead of accepted as a
+          // fragment; its text stays as the last-resort answer.
+          recovery = { kind: "length", where: cutOffWhere(parts) === "answer" ? "answer" : "reasoning" };
+          const outputTokens = Number(u.output ?? 0);
+          cutOutputTokens = Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : undefined;
+          discarded = msgTexts.join("\n").trim();
+          texts.length = 0;
+          lastAnswer = "";
+        } else if (!hasToolCall && stopReason !== "error" && stopReason !== "aborted") {
+          // A final reply whose tool call was written as text means no tool
+          // ran; discard it and ask again with the schema reminder.
+          const visible = msgTexts.join("\n").trim();
+          const textCall = visible ? findTextToolCall(parts, options.tools) : undefined;
+          if (textCall) {
+            recovery = { kind: "text-call", found: textCall };
+            discarded = visible;
+            texts.length = 0;
+            lastAnswer = "";
+          } else if (msgTexts.length > 0) {
+            lastAnswer = msgTexts.join("\n").trim();
+          }
+        } else if (!hasToolCall && msgTexts.length > 0) {
+          lastAnswer = msgTexts.join("\n").trim();
         }
-        for (const part of ev.message.content ?? []) {
-          if (part.type === "text" && typeof part.text === "string" && part.text.trim()) texts.push(part.text);
-          if (part.type === "toolCall" && part.name === "bash") {
-            const cmd = String(part.arguments?.command ?? "").replace(/\s+/g, " ").trim();
-            if (cmd) result.commandsRun.push(cmd.slice(0, 160));
+        if (!recovery) {
+          for (const part of parts) {
+            if (part.type === "text" && typeof part.text === "string" && part.text.trim()) texts.push(part.text);
+            if (part.type === "toolCall" && part.name === "bash") {
+              const cmd = String(part.arguments?.command ?? "").replace(/\s+/g, " ").trim();
+              if (cmd) result.commandsRun.push(cmd.slice(0, 160));
+            }
           }
         }
       }
     });
     try {
-      await Promise.race([session.prompt(options.promptText), deadline.expired]);
+      let nextPrompt = options.promptText;
+      for (;;) {
+        recovery = undefined;
+        cutOutputTokens = undefined;
+        await Promise.race([session.prompt(nextPrompt), deadline.expired]);
+        if (stoppedBy || !recovery) break;
+        const pending = recovery as { kind: "length"; where: "reasoning" | "answer" } | { kind: "text-call"; found: { name?: string } };
+        if (pending.kind === "length") {
+          if (outputRetries >= MAX_OUTPUT_LIMIT_RETRIES) break;
+          outputRetries++;
+          nextPrompt = cutOffFeedback(pending.where, cutOutputTokens);
+          continue;
+        }
+        if (textCallRetries >= MAX_TEXT_TOOL_CALL_RETRIES) break;
+        textCallRetries++;
+        nextPrompt = textToolCallFeedback(pending.found);
+      }
     } finally {
       unsubscribe();
     }
-    result.answer = texts.join("\n").trim() || lastAnswer;
+    result.answer = texts.join("\n").trim() || lastAnswer || discarded;
     if (result.unresolvedModel) result.answer = `(model ${result.unresolvedModel} unavailable in the fresh session — ran on the default model)\n\n${result.answer}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } catch (e) {
     // Salvage whatever the sub-session managed to say before the failure/stop.
-    result.answer = result.answer || texts.join("\n").trim() || lastAnswer || `${options.label} failed: ${e instanceof Error ? e.message : String(e)}`;
+    result.answer = result.answer || texts.join("\n").trim() || lastAnswer || discarded || `${options.label} failed: ${e instanceof Error ? e.message : String(e)}`;
     if (result.unresolvedModel) result.answer = `(model ${result.unresolvedModel} unavailable in the fresh session — ran on the default model)\n\n${result.answer}`;
     if (stoppedBy) result.stoppedBy = stoppedBy;
   } finally {

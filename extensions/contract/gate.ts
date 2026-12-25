@@ -125,17 +125,30 @@ export function gateProgressScore(gate: GateResult): number {
   return score;
 }
 
-/** One-block human/builder summary of a gate result; bounds keep prompts lean. */
-export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxChars?: number } = {}): string {
+export interface GateSummaryOptions {
+  maxFailures?: number;
+  maxChars?: number;
+  /** Full report to point at when this summary is truncated (written beside gate.json). */
+  fullPath?: string;
+}
+
+function gateSummaryLines(gate: GateResult, full: boolean, maxFailures: number): { lines: string[]; truncated: boolean } {
   const multiStack = new Set(gate.checks.map((c) => c.stack).filter(Boolean)).size > 1;
   const checks = gate.checks.map((c) => `${c.check}${multiStack && c.stack ? ` (${c.stack})` : ""}: ${c.status}`).join(" · ");
   const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
   if (gate.reused) lines.push("Reused the last verdict: the tree, contract and config are unchanged since it was judged.");
+  let truncated = false;
   if (gate.formatChanged?.length) {
-    lines.push(`Format would change: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
+    const shown = full ? gate.formatChanged : gate.formatChanged.slice(0, 20);
+    if (!full && gate.formatChanged.length > shown.length) truncated = true;
+    lines.push(`Format would change: ${shown.join(", ")}${!full && gate.formatChanged.length > shown.length ? ` and ${gate.formatChanged.length - shown.length} more` : ""}`);
   }
   if (gate.instrumentChanged?.length) {
-    lines.push(`Measurement changed vs base: ${gate.instrumentChanged.slice(0, 20).join(", ")}${gate.instrumentChanged.length > 20 ? ` and ${gate.instrumentChanged.length - 20} more` : ""} (test/build scripts or runner config differ from the contract base)`);
+    const shown = full ? gate.instrumentChanged : gate.instrumentChanged.slice(0, 20);
+    if (!full && gate.instrumentChanged.length > shown.length) truncated = true;
+    lines.push(
+      `Measurement changed vs base: ${shown.join(", ")}${!full && gate.instrumentChanged.length > shown.length ? ` and ${gate.instrumentChanged.length - shown.length} more` : ""} (test/build scripts or runner config differ from the contract base)`,
+    );
   }
   const weakMissing = gate.failBefore.filter((f) => f.weak && f.kind !== "preservation").length;
   const weakPreservation = gate.failBefore.filter((f) => f.weak && f.kind === "preservation").length;
@@ -145,20 +158,79 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   if (weakPreservation > 0) {
     lines.push(`Preservation only (these files existed at the base and stay green there): ${weakPreservation} test file(s) — weak evidence, named at commit`);
   }
-  const maxFailures = opts.maxFailures ?? 12;
+  if (full) {
+    if (gate.changedFiles.length > 0) {
+      lines.push("", "Changed files:", ...gate.changedFiles.map((file) => `- ${file}`));
+    }
+    if (gate.hygiene.length > 0) {
+      lines.push("", "Hygiene:", ...gate.hygiene.map((issue) => `- ${issue}`));
+    }
+    if (gate.failBefore.length > 0) {
+      lines.push("", "Fail-before proofs:");
+      for (const proof of gate.failBefore) {
+        const outcome = proof.proved ? (proof.weak ? `weak${proof.kind ? ` (${proof.kind})` : ""}` : "strong") : "unproved";
+        lines.push(`- ${proof.test}: ${outcome}${proof.detail ? ` — ${proof.detail}` : ""}`);
+      }
+    }
+  }
   if (gate.failures.length > 0) {
-    const shown = gate.failures.slice(0, maxFailures);
+    const shown = full ? gate.failures : gate.failures.slice(0, maxFailures);
     lines.push("", ...shown.map((f) => `- ${f}`));
     if (gate.failures.length > shown.length) {
+      truncated = true;
       lines.push(`- … and ${gate.failures.length - shown.length} more failure(s) (showing ${shown.length} of ${gate.failures.length})`);
     }
   }
+  return { lines, truncated };
+}
+
+/** One-block human/builder summary of a gate result; bounds keep prompts lean and point at the full report when cut. */
+export function gateSummary(gate: GateResult, opts: GateSummaryOptions = {}): string {
+  const maxFailures = opts.maxFailures ?? 12;
   const maxChars = opts.maxChars ?? 12_000;
-  const text = lines.join("\n");
-  if (text.length <= maxChars) return text;
-  const marker = `\n… summary truncated at ${maxChars} chars; fix the shown failures first`;
-  if (maxChars <= marker.length) return text.slice(0, maxChars);
-  return `${text.slice(0, maxChars - marker.length)}${marker}`;
+  const { lines, truncated } = gateSummaryLines(gate, false, maxFailures);
+  let body = lines.join("\n");
+  if (body.length <= maxChars && truncated && opts.fullPath) {
+    body += `\nFull gate output: ${opts.fullPath}`;
+    if (body.length <= maxChars) return body;
+  }
+  if (body.length <= maxChars) return body;
+  const pathNote = opts.fullPath ? `; full gate output: ${opts.fullPath}` : "";
+  const marker = `\n… summary truncated at ${maxChars} chars; fix the shown failures first${pathNote}`;
+  if (maxChars <= marker.length) {
+    const plain = `\n… summary truncated at ${maxChars} chars; fix the shown failures first`;
+    if (maxChars <= plain.length) return body.slice(0, maxChars);
+    return `${body.slice(0, maxChars - plain.length)}${plain}`;
+  }
+  return `${body.slice(0, maxChars - marker.length)}${marker}`;
+}
+
+/** The full gate report saved beside gate.json: every failure, changed file and proof, unprefixed. */
+export function gateFullSummary(gate: GateResult): string {
+  return gateSummaryLines(gate, true, Number.MAX_SAFE_INTEGER).lines.join("\n");
+}
+
+export function gateTextPath(cwd: string, name: string): string {
+  const file = path.join(changeDir(cwd, name), "gate.txt");
+  assertStateFileContained(cwd, file);
+  return file;
+}
+
+/** The full report's project-relative path for prompts, preferring gate.txt and falling back to a stored gate.json. */
+export function gateFullOutputPath(cwd: string, name: string): string | undefined {
+  try {
+    const text = gateTextPath(cwd, name);
+    if (fs.existsSync(text)) return path.relative(cwd, text).split(path.sep).join("/");
+  } catch {
+    /* containment or invalid name: try gate.json below */
+  }
+  try {
+    const json = gatePath(cwd, name);
+    if (fs.existsSync(json)) return path.relative(cwd, json).split(path.sep).join("/");
+  } catch {
+    /* no readable path */
+  }
+  return undefined;
 }
 
 export function writeGate(cwd: string, name: string, gate: GateResult, still?: () => boolean): void {
@@ -172,6 +244,22 @@ export function writeGate(cwd: string, name: string, gate: GateResult, still?: (
     const tmp = `${gatePath(cwd, name)}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(gate, null, 2)}\n`);
     fs.renameSync(tmp, gatePath(cwd, name));
+    // The full report sits beside the verdict so a truncated summary can
+    // point the builder at every failure without a second gate run.
+    try {
+      const text = gateTextPath(cwd, name);
+      const textTmp = `${text}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+      fs.writeFileSync(textTmp, `${gateFullSummary(gate)}\n`);
+      fs.renameSync(textTmp, text);
+    } catch {
+      // Best effort: gate.json still holds the complete verdict, and a stale
+      // gate.txt from an earlier verdict must not be pointed at.
+      try {
+        fs.rmSync(gateTextPath(cwd, name), { force: true });
+      } catch {
+        /* nothing stale to remove */
+      }
+    }
   });
 }
 
@@ -179,6 +267,11 @@ export function writeGate(cwd: string, name: string, gate: GateResult, still?: (
 export function removeGate(cwd: string, name: string): void {
   try {
     fs.rmSync(gatePath(cwd, name), { force: true });
+  } catch {
+    /* already gone */
+  }
+  try {
+    fs.rmSync(gateTextPath(cwd, name), { force: true });
   } catch {
     /* already gone */
   }

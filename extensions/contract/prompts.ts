@@ -41,10 +41,22 @@ export const PLANNER_SUMMARY_INSTRUCTIONS =
  * The builder's compaction instructions: the contract was its first user
  * message, and a generic summary would drop the very terms it builds to.
  * The whole contract text (Done when included) is kept verbatim, with
- * the proof state and the last gate's red lines.
+ * the proof state and the last gate's red lines. The exact contract is also
+ * re-anchored deterministically after every compaction (contractAnchor).
  */
 export const BUILDER_SUMMARY_INSTRUCTIONS =
   "Preserve the contract's whole text exactly as written (Goal, Decisions, Out of scope, Done when, Not covered by tests, Pointers, Facts) — the builder builds to it and to nothing inferred beyond it. Also preserve: any direction from the human, the status of every Done-when line (implemented, tested, proven, unproven, remaining), every test path already reported through ct_done and what was proved for each (strong, missing surface, preservation, unproved), the assumptions recorded, the files already changed so far, the files already dirty at freeze (not this contract's changes), the last gate's failure list with what has been fixed since and what remains red, and the paths and commands the work relies on. Exploration that led nowhere may be dropped.";
+
+export const CONTRACT_ANCHOR_TYPE = "contract-anchor";
+
+/**
+ * A hidden custom message appended after compaction in the builder session:
+ * the summary may have shortened or paraphrased the contract, so the exact
+ * frozen text is restated as authoritative.
+ */
+export function contractAnchor(contract: string): string {
+  return `[contract:anchor] Compaction replaced earlier messages. The exact active contract is repeated below — the summary may have shortened or paraphrased it; this text is authoritative.\n\n<contract>\n${safeBlock(contract).trim()}\n</contract>`;
+}
 
 const PRODUCTION_RULE =
   "Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.";

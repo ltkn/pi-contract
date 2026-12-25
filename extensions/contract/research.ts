@@ -2,25 +2,48 @@
  * ct_explore and ct_try, registered in every session: answer a question from
  * a fresh context and get back only the answer, so the asking session stays
  * lean. ct_explore reads the code (no shell); ct_try runs code in a scratch
- * copy. Both are bounded by a tool-step budget.
+ * copy. Both are bounded by a tool-step budget; an over-cap answer is saved
+ * under `.pi/contract/spill/` and returned as an excerpt with its path.
  */
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "./config.ts";
 import { runExplore } from "./explore.ts";
-import { readActive, readChange, resolveRepos } from "./state.ts";
+import { readActive, readChange, resolveRepos, writeSpillFile } from "./state.ts";
 import { providerRegistrationsOf, runTry } from "./try.ts";
 import { hiddenContractToolError } from "./toolscope.ts";
 
-/** Cap for a subagent answer injected back into the asking context; over-cap answers keep head, tail and a marker. */
+/** Cap for a subagent answer injected back into the asking context; over-cap answers keep head, tail and a pointer to the saved full text. */
 export const SUBAGENT_ANSWER_CAP = 16_000;
 
-export function limitSubagentAnswer(text: string, cap: number = SUBAGENT_ANSWER_CAP): string {
+export function limitSubagentAnswer(
+  text: string,
+  cap: number = SUBAGENT_ANSWER_CAP,
+  spill?: { cwd: string; label: string },
+): string {
   if (text.length <= cap) return text;
-  const marker = `\n…[truncated ${text.length - cap} chars]…\n`;
-  const room = Math.max(0, cap - marker.length);
-  const tail = Math.floor(room * 0.35);
-  const head = room - tail;
+  const saved = spill ? writeSpillFile(spill.cwd, spill.label, text) : undefined;
+  const markerFor = (omitted: number, path?: string): string =>
+    path
+      ? `\n…[${omitted} chars omitted — full answer saved to ${path}; read or grep that file for the rest]…\n`
+      : `\n…[truncated ${omitted} chars]…\n`;
+  let path = saved?.rel;
+  let marker = markerFor(text.length - cap, path);
+  if (marker.length > cap) {
+    path = undefined;
+    marker = markerFor(text.length - cap);
+  }
+  if (marker.length >= cap) return text.slice(0, cap);
+  let room = cap - marker.length;
+  let tail = Math.floor(room * 0.35);
+  let head = room - tail;
+  const omitted = text.length - head - tail;
+  marker = markerFor(omitted, path);
+  if (marker.length + head + tail > cap) {
+    room = Math.max(0, cap - marker.length);
+    tail = Math.floor(room * 0.35);
+    head = room - tail;
+  }
   return `${text.slice(0, head)}${marker}${tail > 0 ? text.slice(-tail) : ""}`;
 }
 
@@ -90,7 +113,8 @@ export function registerTry(pi: ExtensionAPI): void {
       });
       recordUsage(result, "ct_explore");
       const suffix = result.stoppedBy ? `\n\n(Stopped by ${result.stoppedBy}.)` : "";
-      return { content: [{ type: "text", text: `${limitSubagentAnswer(result.answer || "(no answer produced)")}${suffix}` }], details: {} };
+      const answer = limitSubagentAnswer(result.answer || "(no answer produced)", SUBAGENT_ANSWER_CAP, { cwd: ctx.cwd, label: "ct_explore" });
+      return { content: [{ type: "text", text: `${answer}${suffix}` }], details: {} };
     },
   });
 
@@ -134,7 +158,8 @@ export function registerTry(pi: ExtensionAPI): void {
         result.filesChanged.length ? `\n\n(Changed in the scratch copy, discarded: ${result.filesChanged.join(", ")})` : "",
         result.stoppedBy ? `\n\n(Stopped by ${result.stoppedBy}.)` : "",
       ].join("");
-      return { content: [{ type: "text", text: `${limitSubagentAnswer(result.answer || "(no answer produced)")}${suffix}` }], details: {} };
+      const answer = limitSubagentAnswer(result.answer || "(no answer produced)", SUBAGENT_ANSWER_CAP, { cwd: ctx.cwd, label: "ct_try" });
+      return { content: [{ type: "text", text: `${answer}${suffix}` }], details: {} };
     },
   });
 }

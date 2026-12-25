@@ -57,7 +57,13 @@ parts that actually buy quality and drops the ceremony:
    proving strongly is the floor; mapping behaviours to files is the
    builder prompt's job and visible at the freeze dialog.)
    Failures come back to the builder in its
-   session; a build that stops getting less red pauses for you.
+   session; a build that stops getting less red pauses for you. The full
+   gate report is kept beside the verdict (`gate.txt`): a truncated summary
+   names that path, and an over-cap `ct_explore`/`ct_try` answer is saved
+   under `.pi/contract/spill/` with its path in the excerpt. A builder
+   compaction re-anchors the exact contract text, and a built-in tool that
+   fails identically three times in a row gets a change-approach note in its
+   result.
 5. **Commit when ready.** `/c:commit` commits exactly the contract's
    files, after you confirm.
 
@@ -239,7 +245,9 @@ pi -e ./             # run Pi with this checkout loaded
 ```
 
 State layout: `.pi/contract/active.json`, plus per change
-`.pi/contract/changes/<name>/` holding `contract.md`, `state.json`, `gate.json`.
+`.pi/contract/changes/<name>/` holding `contract.md`, `state.json`,
+`gate.json` and `gate.txt` (the full gate report); large subagent answers
+that overflow the inline cap are kept under `.pi/contract/spill/`.
 
 ## License
 

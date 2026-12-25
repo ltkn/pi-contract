@@ -20,7 +20,7 @@ import { readConfig } from "./config.ts";
 import { compactContextIfNeeded, forgetCompaction } from "./compaction.ts";
 import { adapterTrustedAt } from "./adapter.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands } from "./dialog.ts";
-import { gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
+import { gateFullOutputPath, gateSummary, instrumentsPath, readGate, removeGate } from "./gate.ts";
 import { INSTALL_SEGMENTS, deleteBaseRefs, freezeBase, headSha, repoProblem } from "./git.ts";
 import {
   PLANNER_SECTION,
@@ -394,7 +394,7 @@ export async function startBuild(
     repos: resolveRepos(cwd, change.repos ?? []).map((r) => r.rel),
     testsFromPreviousAttempt: change.tests.length > 0 ? change.tests : undefined,
     direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
-    previousGate: lastGate ? gateSummary(lastGate, { maxFailures: 6, maxChars: 4_000 }) : undefined,
+    previousGate: lastGate ? gateSummary(lastGate, { maxFailures: 6, maxChars: 4_000, fullPath: gateFullOutputPath(cwd, active.name) }) : undefined,
     assumptions: resuming && change.assumptions.length > 0 ? change.assumptions : undefined,
     dirtyAtFreeze: change.dirtyAtFreeze && change.dirtyAtFreeze.length > 0 ? change.dirtyAtFreeze : undefined,
     extra: readConfig(cwd).config.extra.build,
