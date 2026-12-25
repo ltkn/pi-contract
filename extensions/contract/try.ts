@@ -57,6 +57,8 @@ export interface TrySdk {
       getModel(p: string, id: string): unknown;
       registerProvider?: (id: string, config: unknown) => void;
       registerNativeProvider?: (provider: unknown) => void;
+      /** Pi 1.11: stop catalog refreshes and auth resolution; resolves when in-flight credential writes finish. */
+      dispose?: () => Promise<void>;
     }>;
   };
   getAgentDir(): string;
@@ -213,41 +215,58 @@ export async function createFreshSession(
     modelRef?: string;
     registrations?: readonly ProviderRegistration[];
   },
-): Promise<{ session: TrySdkSession; unresolvedModel?: string }> {
+): Promise<{ session: TrySdkSession; unresolvedModel?: string; disposeRuntime?: () => Promise<void> }> {
   const agentDir = sdk.getAgentDir();
   const runtime = await sdk.ModelRuntime.create({ agentDir });
-  for (const reg of options.registrations ?? []) {
+  // Every fresh session owns its runtime: Pi 1.11's dispose() retires it —
+  // catalog refreshes and auth resolution stop, and credential writes in
+  // progress (an OAuth refresh) finish before the run returns. A failed
+  // creation retires it here; a created session's caller retires it after
+  // the session itself.
+  const disposeRuntime = async (): Promise<void> => {
     try {
-      if (reg.provider && typeof runtime.registerNativeProvider === "function") runtime.registerNativeProvider(reg.provider);
-      else if (reg.config && typeof runtime.registerProvider === "function") runtime.registerProvider(reg.id, reg.config);
+      await runtime.dispose?.();
     } catch {
-      /* a registration that will not replay: resolution below decides */
+      /* already retired */
     }
+  };
+  try {
+    for (const reg of options.registrations ?? []) {
+      try {
+        if (reg.provider && typeof runtime.registerNativeProvider === "function") runtime.registerNativeProvider(reg.provider);
+        else if (reg.config && typeof runtime.registerProvider === "function") runtime.registerProvider(reg.id, reg.config);
+      } catch {
+        /* a registration that will not replay: resolution below decides */
+      }
+    }
+    const slash = options.modelRef?.indexOf("/") ?? -1;
+    const model =
+      options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
+    // Unresolved falls back to the session-default model (no `model` option
+    // below) and is surfaced to the caller as a note, never thrown.
+    const unresolvedModel = options.modelRef && slash > 0 && !model ? options.modelRef : undefined;
+    const { loader, settingsManager } = await createFreshLoader(sdk, {
+      cwd: options.cwd,
+      agentDir,
+      systemPrompt: options.systemPrompt,
+      guardName: options.guardName,
+      guardFactory: options.guardFactory,
+    });
+    const created = await sdk.createAgentSession({
+      cwd: options.cwd,
+      agentDir,
+      modelRuntime: runtime,
+      ...(model ? { model } : {}),
+      settingsManager,
+      tools: options.tools,
+      resourceLoader: loader,
+      sessionManager: sdk.SessionManager.inMemory(),
+    });
+    return { session: created.session, disposeRuntime, ...(unresolvedModel ? { unresolvedModel } : {}) };
+  } catch (err) {
+    await disposeRuntime();
+    throw err;
   }
-  const slash = options.modelRef?.indexOf("/") ?? -1;
-  const model =
-    options.modelRef && slash > 0 ? runtime.getModel(options.modelRef.slice(0, slash), options.modelRef.slice(slash + 1)) : undefined;
-  // Unresolved falls back to the session-default model (no `model` option
-  // below) and is surfaced to the caller as a note, never thrown.
-  const unresolvedModel = options.modelRef && slash > 0 && !model ? options.modelRef : undefined;
-  const { loader, settingsManager } = await createFreshLoader(sdk, {
-    cwd: options.cwd,
-    agentDir,
-    systemPrompt: options.systemPrompt,
-    guardName: options.guardName,
-    guardFactory: options.guardFactory,
-  });
-  const created = await sdk.createAgentSession({
-    cwd: options.cwd,
-    agentDir,
-    modelRuntime: runtime,
-    ...(model ? { model } : {}),
-    settingsManager,
-    tools: options.tools,
-    resourceLoader: loader,
-    sessionManager: sdk.SessionManager.inMemory(),
-  });
-  return { session: created.session, ...(unresolvedModel ? { unresolvedModel } : {}) };
 }
 
 export interface FreshRunResult {
@@ -297,6 +316,7 @@ export async function runFreshSession(options: {
     commandsRun: [],
   };
   let session: TrySdkSession | undefined;
+  let disposeRuntime: (() => Promise<void>) | undefined;
   let stoppedBy: FreshRunResult["stoppedBy"];
   let toolCalls = 0;
   let steered = false;
@@ -327,6 +347,7 @@ export async function runFreshSession(options: {
       registrations: options.registrations,
     });
     session = created.session;
+    disposeRuntime = created.disposeRuntime;
     if (created.unresolvedModel) result.unresolvedModel = created.unresolvedModel;
     if (stoppedBy) void Promise.resolve(session.abort()).catch(() => {});
     const unsubscribe = session.subscribe((ev: any) => {
@@ -390,6 +411,10 @@ export async function runFreshSession(options: {
     } catch {
       /* already gone */
     }
+    // Retire the fresh runtime after its session: its refreshes and auth
+    // resolution stop, and a credential write in progress finishes before
+    // the tool returns instead of outliving the run.
+    await disposeRuntime?.();
   }
   result.ms = Date.now() - started;
   return result;

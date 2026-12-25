@@ -29,7 +29,7 @@ export function forgetBuildSession(ctx: ExtensionContext): void {
   forgetDecidedCommands(key);
 }
 
-function isBuilderSession(ctx: ExtensionContext): boolean {
+export function isBuilderSession(ctx: ExtensionContext): boolean {
   const active = readActive(ctx.cwd);
   return Boolean(active?.builderSession && active.builderSession === sessionKey(ctx));
 }

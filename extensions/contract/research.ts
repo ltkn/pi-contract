@@ -10,6 +10,7 @@ import { readConfig } from "./config.ts";
 import { runExplore } from "./explore.ts";
 import { readActive, readChange, resolveRepos } from "./state.ts";
 import { providerRegistrationsOf, runTry } from "./try.ts";
+import { hiddenContractToolError } from "./toolscope.ts";
 
 export function registerTry(pi: ExtensionAPI): void {
   /** Both sub-sessions spend the asking session's model budget; record either, or the usage view undercounts ct_try. */
@@ -52,6 +53,7 @@ export function registerTry(pi: ExtensionAPI): void {
       }),
     }),
     executionMode: "parallel",
+    directCallError: hiddenContractToolError,
     async execute(_id, params, signal, onUpdate, ctx) {
       const question = params.question.trim();
       if (question.length < 10) {
@@ -91,6 +93,7 @@ export function registerTry(pi: ExtensionAPI): void {
       }),
     }),
     executionMode: "parallel",
+    directCallError: hiddenContractToolError,
     async execute(_id, params, signal, onUpdate, ctx) {
       const question = params.question.trim();
       if (question.length < 10) {

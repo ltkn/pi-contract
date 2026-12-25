@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pi 1.11 adoption (peer/dev dependency raised to 1.11.0):
+  - Phase-scoped tool declarations (`toolscope.ts`): ct_spec is active only in a planning conversation and ct_done only in the active contract's builder session; the always-active ct_explore/ct_try answer the model's direct call of a hidden phase tool through Pi 1.11's `directCallError` with where-and-how guidance instead of `Tool ... not found`. Declarations are synced at session start, after every command phase write and before every agent run (a builder claim landing in `withSession` included).
+  - Fresh ct_try/ct_explore sessions retire their own `ModelRuntime` with Pi 1.11's `dispose()` when the run ends (and when creation fails): catalog refreshes and auth resolution stop, and credential writes in progress finish before the tool returns.
+
 - Review fixes (P0/P1), by family:
   - Session replacement invalidates the captured ctx/pi: `startBuild` captures the session key and cwd before `ctx.newSession()` and does all post-replacement work (builder claim, phase refresh, claim-lost notice) inside `withSession`'s `next` ctx; a fresh `/c:build` no longer throws the stale-ctx error after the builder starts, and a lost claim is narrated in the new session.
   - One fail-before proof rule for stdout and structured-report identities (`failBeforeVerdict`): compile/load deaths and missing-surface attribution apply in both shapes (including a base build failure), suite-load report rows (`Test suite failed to run`, path-shaped names) are not executed identities and never earn strong proof, and a report-mode load death proves weak missing-surface instead of `no-file-tests` (the canonical new-export workflow passes under `contract.adapter.json` again). `failBeforeFromReports` is removed.

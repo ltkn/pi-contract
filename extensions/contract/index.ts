@@ -27,6 +27,7 @@ import { forgetPlanningSession, registerPlan, sessionIntent, type SessionIntent 
 import { computeTreeHash, readGate } from "./gate.ts";
 import { registerTry } from "./research.ts";
 import { readActive, readChange } from "./state.ts";
+import { syncContractTools } from "./toolscope.ts";
 
 /**
  * The one next-step derivation: the footer line and `/c:status` both
@@ -143,6 +144,9 @@ export default function contract(pi: ExtensionAPI): void {
   const refresh = (ctx: ExtensionContext): void => {
     refreshStatus(ctx);
     notifyConfigNotes(ctx);
+    // A command can change who is planning or building (a toggle, a claim,
+    // a commit): the phase-scoped tool declarations follow immediately.
+    syncContractTools(pi, ctx);
   };
   registerPlan(pi, refresh);
   registerBuild(pi, refresh);
@@ -176,9 +180,12 @@ export default function contract(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (_e, ctx) => {
-    refreshStatus(ctx);
-    notifyConfigNotes(ctx);
+    refresh(ctx);
   });
+  // Phase-scoped declarations are settled before every run: a restored
+  // plan, a builder claim that landed after session_start (withSession),
+  // or a phase a command changed is right for the request that follows.
+  pi.on("before_agent_start", (_e, ctx) => syncContractTools(pi, ctx));
   pi.on("turn_end", (_e, ctx) => refreshStatus(ctx));
   pi.on("agent_settled", (_e, ctx) => refreshStatus(ctx));
   pi.on("session_shutdown", (_e, ctx) => {

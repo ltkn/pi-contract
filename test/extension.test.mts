@@ -23,6 +23,7 @@ function fakePi() {
   const tools = new Map<string, { name: string }>();
   const handlers = new Map<string, unknown[]>();
   const sent: string[] = [];
+  const active = ["read", "ct_explore", "ct_try", "ct_spec", "ct_done"];
   const pi = {
     registerCommand: (name: string, def: unknown) => commands.set(name, def),
     registerTool: (def: { name: string }) => tools.set(def.name, def),
@@ -31,8 +32,12 @@ function fakePi() {
       sent.push(String(text));
     },
     appendEntry: () => {},
+    getActiveTools: () => [...active],
+    setActiveTools: (names: string[]) => {
+      active.splice(0, active.length, ...names);
+    },
   };
-  return { pi: pi as never, commands, tools, handlers, sent };
+  return { pi: pi as never, commands, tools, handlers, sent, active };
 }
 
 test("the extension registers the Contract commands and tools, with no pb names", () => {
@@ -45,6 +50,71 @@ test("the extension registers the Contract commands and tools, with no pb names"
     assert.ok(tools.has(name), `missing tool ${name}`);
   }
   assert.ok(![...commands.keys(), ...tools.keys()].some((n) => n.includes("pb")));
+});
+
+test("phase tools are declared only in their phase and hidden calls get guidance", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-toolscope-"));
+  const builderSession = path.join(dir, "builder.jsonl");
+  writeActive(dir, { name: "x", phase: "building", builderSession, baseSha: null, repos: [], createdAt: 1 });
+  const ctxFor = (sessionFile: string, entries: unknown[] = []) => ({
+    cwd: dir,
+    hasUI: true,
+    sessionManager: { getSessionFile: () => sessionFile, getEntries: () => entries },
+    ui: { notify: () => {}, setStatus: () => {}, select: async () => undefined },
+    model: undefined,
+    getContextUsage: () => undefined,
+  });
+  const runHandlers = async (handlers: Map<string, unknown[]>, event: string, e: unknown, ctx: unknown) => {
+    for (const handler of handlers.get(event) ?? []) {
+      await (handler as (e: unknown, c: unknown) => Promise<void>)(e, ctx);
+    }
+  };
+
+  const builder = fakePi();
+  contract(builder.pi);
+  await runHandlers(builder.handlers, "session_start", {}, ctxFor(builderSession));
+  assert.ok(builder.active.includes("ct_done"), "the builder session declares ct_done");
+  assert.ok(!builder.active.includes("ct_spec"), "the builder session does not declare ct_spec");
+  assert.ok(builder.active.includes("ct_explore") && builder.active.includes("ct_try"));
+
+  // A claim that lands after session_start (Contract's fresh spawn via
+  // withSession) is picked up at the run start that sends the builder prompt.
+  const fresh = fakePi();
+  contract(fresh.pi);
+  const freshSession = path.join(dir, "fresh-builder.jsonl");
+  await runHandlers(fresh.handlers, "session_start", {}, ctxFor(freshSession));
+  assert.ok(!fresh.active.includes("ct_done"));
+  writeActive(dir, { name: "x", phase: "building", builderSession: freshSession, baseSha: null, repos: [], createdAt: 1 });
+  await runHandlers(fresh.handlers, "before_agent_start", { systemPromptOptions: { sections: {} } }, ctxFor(freshSession));
+  assert.ok(fresh.active.includes("ct_done"), "a claim landing after session_start is declared before the next run");
+  assert.ok(!fresh.active.includes("ct_spec"));
+
+  // An ordinary session declares neither phase tool and keeps the user's
+  // other tools; a restored planning session declares ct_spec, not ct_done.
+  const plain = fakePi();
+  contract(plain.pi);
+  await runHandlers(plain.handlers, "session_start", {}, ctxFor(path.join(dir, "plain.jsonl")));
+  assert.ok(!plain.active.includes("ct_done") && !plain.active.includes("ct_spec"));
+  assert.ok(plain.active.includes("read"));
+  const planned = fakePi();
+  contract(planned.pi);
+  const planning = ctxFor(path.join(dir, "plan.jsonl"), [{ type: "custom", customType: "contract-planning", data: { on: true } }]);
+  await runHandlers(planned.handlers, "session_start", {}, planning);
+  assert.ok(planned.active.includes("ct_spec"));
+  assert.ok(!planned.active.includes("ct_done"));
+
+  const exploreTool = plain.tools.get("ct_explore") as unknown as {
+    directCallError?: (name: string, loadout: { declared: { name: string }[] }) => string | undefined;
+  };
+  const tryTool = plain.tools.get("ct_try") as unknown as typeof exploreTool;
+  for (const tool of [exploreTool, tryTool]) {
+    assert.equal(typeof tool.directCallError, "function");
+    assert.match(tool.directCallError?.("ct_spec", { declared: [] }) ?? "", /\/c:plan/);
+    assert.match(tool.directCallError?.("ct_done", { declared: [] }) ?? "", /builder session/);
+    assert.equal(tool.directCallError?.("ct_done", { declared: [{ name: "ct_done" }] }), undefined);
+    assert.equal(tool.directCallError?.("ct_unknown", { declared: [] }), undefined);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("the try guard refuses risky shells and writes outside the scratch", () => {
@@ -121,6 +191,45 @@ test("ct_try runs a scratch SDK session and returns its answer", async () => {
   } finally {
     void 0; // sdk injected via options
   }
+});
+
+test("fresh sessions retire their model runtime when the run ends", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-dispose-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
+  fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+  const fakeSdk = await loadFakeSdk();
+  const g = globalThis as { __contractRuntimeDisposed?: number };
+  g.__contractRuntimeDisposed = 0;
+  await runTry({ cwd: dir, question: "does it work?", maxSteps: 5, timeoutSec: 30, sdk: fakeSdk });
+  assert.equal(g.__contractRuntimeDisposed, 1, "ct_try must retire the runtime it created");
+  await runExplore({ cwd: dir, question: "where is the file?", maxSteps: 5, roots: [dir], timeoutSec: 30, sdk: fakeSdk });
+  assert.equal(g.__contractRuntimeDisposed, 2, "ct_explore must retire the runtime it created");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a fresh session that fails to start still retires its runtime", async () => {
+  const fakeSdk = await loadFakeSdk();
+  const g = globalThis as { __contractRuntimeDisposed?: number };
+  g.__contractRuntimeDisposed = 0;
+  const failing = {
+    ...(fakeSdk as object),
+    createAgentSession: async () => {
+      throw new Error("boom");
+    },
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-try-fail-"));
+  await assert.rejects(
+    createFreshSession(failing as never, {
+      cwd: dir,
+      systemPrompt: "x",
+      guardName: "g",
+      guardFactory: () => {},
+      tools: [],
+    }),
+    /boom/,
+  );
+  assert.equal(g.__contractRuntimeDisposed, 1, "a failed fresh session must retire its runtime");
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("the explore guard keeps reads inside the project and refuses writes", () => {

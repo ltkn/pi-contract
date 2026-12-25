@@ -71,6 +71,9 @@ export const ModelRuntime = {
         // like the real SDK: tests that need a model register it.
         return globalThis.__contractFakeModels?.[`${providerId}/${modelId}`];
       },
+      async dispose() {
+        globalThis.__contractRuntimeDisposed = (globalThis.__contractRuntimeDisposed ?? 0) + 1;
+      },
     };
   },
 };

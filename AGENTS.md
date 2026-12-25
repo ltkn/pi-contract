@@ -7,7 +7,16 @@ programmatic gate decide "done" (`ct_done`).
 - `extensions/contract/index.ts` — composition root: registers plan/build/try/
   commit/status and the footer status line. Its one refresh callback (footer
   + config notes) is passed to plan/build/commit and fired after every
-  command phase write, since commands run at idle with no turn_end redraw.
+  command phase write, since commands run at idle with no turn_end redraw,
+  and syncs phase-scoped tool declarations (`toolscope.ts`); a
+  `before_agent_start` handler re-syncs before every run so a restored plan
+  or a builder claim landing in `withSession` is declared to the right turn.
+- `toolscope.ts` — phase-scoped tool declarations: ct_spec is active only in
+  a planning conversation, ct_done only in the active contract's builder
+  session (`pi.setActiveTools`, other tools untouched); hidden tools answer a
+  model's direct call through `directCallError` on the always-active
+  ct_explore/ct_try with where-and-how guidance instead of `Tool ... not
+  found`.
 - `plan.ts` — planning mode (per-session toggle, one recorded owner session
   at a time: takeover asks, only the owner's `ct_spec` freezes): planner
   prompt section, write-block + asked, env-scrubbed shell (every dialog outcome
@@ -167,7 +176,10 @@ programmatic gate decide "done" (`ct_done`).
   does not reload a caller-supplied loader, so it reloads and proves the
   guard and prompt landed, and passes `projectTrusted: false` settings to
   loader and session alike so a scratch copy's `.pi/settings.json` cannot
-  configure shells or installs. Runs are step-budgeted, not time-capped
+  configure shells or installs. Each fresh session's own `ModelRuntime` is
+  retired with `dispose()` when the run ends (or when creation fails):
+  catalog refreshes and auth resolution stop, and in-flight credential
+  writes finish before the tool returns. Runs are step-budgeted, not time-capped
   (Esc still stops them, races the prompt, and salvages partial answers);
   at most two scratch copies run at once; the guard defaults every bash
   call's timeout (600s) so one hung step cannot hold the asking turn. Known
