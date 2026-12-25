@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
 import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateFullOutputPath, gateFullSummary, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, removeGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
 import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, PLANNER_SUMMARY_INSTRUCTIONS, builderPrompt, continuationPrompt, exploreBrief, freezeNowPrompt, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
-import { limitSubagentAnswer } from "../extensions/contract/research.ts";
+import { limitSubagentAnswer, limitSubagentQuestion } from "../extensions/contract/research.ts";
 import { canonicalToolArguments, cutOffFeedback, findTextToolCall, repeatCallKey, repeatReminder, textToolCallFeedback, REPEAT_REMINDER_THRESHOLDS } from "../extensions/contract/recovery.ts";
 import { canAutoContinue, countContinuationsSinceHuman, lastTurnInterrupted, MAX_BUILDER_CONTINUATIONS, sessionBranchEntries } from "../extensions/contract/continuation.ts";
 import { compactContextIfNeeded, forgetCompaction, isContractCompaction } from "../extensions/contract/compaction.ts";
@@ -208,7 +208,10 @@ test("trier prompt and briefs state the containment and step budget as they are"
   assert.match(trierSystem(), /sit beside it under their own names/);
   assert.doesNotMatch(trierSystem(), /sibling-<name>/);
   assert.match(tryBrief("q?", 25), /steers you to answer at 25 and stops you at 30/);
+  assert.match(tryBrief("q?", 25), /further tool calls are refused/);
   assert.match(exploreBrief("q?", 20), /steers you to answer at 20 and stops you at 25/);
+  assert.match(exploreBrief("q?", 20), /further tool calls are refused/);
+  assert.match(exploreBrief("q?", 20), /each read counts against the budget/);
 });
 
 test("mirrorInstalls mirrors absolute install links and .pth files at the scratch roots", () => {
@@ -517,6 +520,7 @@ test("state round-trips the contract and rejects path-shaped names", () => {
   assert.throws(() => changeDir(dir, "../escape"));
   assert.throws(() => changeDir(dir, "Has Spaces"));
   assert.throws(() => changeDir(dir, "-leading"));
+  assert.throws(() => changeDir(dir, "a".repeat(49)), /at most 48/);
 });
 
 test("config defaults, overrides, and unknown-key notes", () => {
@@ -623,14 +627,22 @@ test("prompts match what ct_try and ct_explore actually do", () => {
   assert.match(trier, /may use one/);
   assert.match(trier, /belongs in your answer/);
   assert.match(trier, /installs packages/);
+  assert.match(trier, /heredocs to files/);
+  assert.match(trier, /Inline or stdin code is refused/);
+  assert.match(trier, /scrubbed to an allowlist/);
   // The explorer's confinement and read-only shape.
-  assert.match(EXPLORER_SYSTEM, /confined to this project's repositories/);
+  assert.match(EXPLORER_SYSTEM, /confined to the project and the sibling repositories/);
   assert.match(EXPLORER_SYSTEM, /no shell/);
   // Builder language matches the spec-first flow (frozen contract, not locked tests).
   const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n" });
   assert.match(built, /frozen contract/);
   assert.doesNotMatch(built, /locked contract|locked-in/);
   assert.match(built, /ct_explore/);
+  assert.match(built, /A test for new behaviour that passes/);
+  assert.match(built, /prove only as preservation/);
+  assert.match(built, /Run the project's formatter/);
+  assert.match(built, /passing test in the files you touched/);
+  assert.match(built, /full suite after ct_done/);
 });
 
 test("cache redirect prefix quotes hostile cache roots literally", () => {
@@ -1088,6 +1100,11 @@ test("subagent answers over the cap keep head, tail and a truncation marker", ()
   assert.ok(cut.startsWith("HEAD-"));
   assert.ok(cut.endsWith("-TAIL"));
   assert.equal(limitSubagentAnswer("short", 1_000), "short");
+  assert.equal(limitSubagentQuestion("  a question  "), "a question");
+  const longQuestion = "Q".repeat(9_000);
+  const cutQuestion = limitSubagentQuestion(longQuestion, 8_000);
+  assert.ok(cutQuestion.startsWith("Q".repeat(8_000)));
+  assert.match(cutQuestion, /question truncated at 8000 characters — 1000 chars omitted/);
 
   // With a state directory, the full answer is spilled and the excerpt points at it.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contract-spill-"));

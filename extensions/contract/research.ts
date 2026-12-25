@@ -16,6 +16,16 @@ import { hiddenContractToolError } from "./toolscope.ts";
 /** Cap for a subagent answer injected back into the asking context; over-cap answers keep head, tail and a pointer to the saved full text. */
 export const SUBAGENT_ANSWER_CAP = 16_000;
 
+/** Cap for a subagent question; a longer question is cut with a visible marker so the subagent knows what it received. */
+export const SUBAGENT_QUESTION_CAP = 8_000;
+
+export function limitSubagentQuestion(question: string, cap: number = SUBAGENT_QUESTION_CAP): string {
+  const trimmed = question.trim();
+  if (trimmed.length <= cap) return trimmed;
+  const omitted = trimmed.length - cap;
+  return `${trimmed.slice(0, cap)}\n…[question truncated at ${cap} characters — ${omitted} chars omitted]…`;
+}
+
 export function limitSubagentAnswer(
   text: string,
   cap: number = SUBAGENT_ANSWER_CAP,
@@ -80,17 +90,17 @@ export function registerTry(pi: ExtensionAPI): void {
     name: "ct_explore",
     label: "Explore",
     description:
-      "Answer a question about the code from a separate, read-only context and return only the answer (where things live, how a feature is built, conventions, what calls what). It sees only the question, not this conversation: make the question self-contained; several calls run in parallel.",
+      "Answer a question about the code from a separate, read-only context and return only the answer (where things live, how a feature is built, conventions, what calls what). It has no shell or write tools — use ct_try to run code. It sees only the question, not this conversation: make the question self-contained; several calls run in parallel.",
     parameters: Type.Object({
       question: Type.String({
         description:
-          "what to find out, self-contained: what you already know (paths, names) and what the answer decides",
+          "what to find out, self-contained: what you already know (paths, names) and what the answer decides (at most 8,000 characters; longer is truncated with a marker)",
       }),
     }),
     executionMode: "parallel",
     directCallError: hiddenContractToolError,
     async execute(_id, params, signal, onUpdate, ctx) {
-      const question = params.question.trim();
+      const question = limitSubagentQuestion(params.question);
       if (question.length < 10) {
         return { content: [{ type: "text", text: "ct_explore needs a self-contained question: what to find out, and what the answer decides." }], details: {} };
       }
@@ -122,17 +132,17 @@ export function registerTry(pi: ExtensionAPI): void {
     name: "ct_try",
     label: "Try",
     description:
-      "Settle a question by running code in a scratch copy of the workspace and return only the answer (Commands / Result / Conclusion): library behaviour, a probe, a query, a draft check. It sees only the question, not this conversation; a remote write, your logins, an install, a credential file or sudo is refused there, not asked about. Several calls run in parallel.",
+      "Settle a question by running code in a scratch copy of the workspace and return only the answer (Commands / Result / Conclusion): library behaviour, a probe, a query, a draft check. It sees only the question, not this conversation; a remote write, the human's logins, an install, a credential file, sudo or inline code (put it in a script file) is refused there, not asked about. Up to two calls run at once; extra calls wait for a slot.",
     parameters: Type.Object({
       question: Type.String({
         description:
-          "what to settle, self-contained: what you already know (paths, names), what to run or find out, and the decision it informs",
+          "what to settle, self-contained: what you already know (paths, names), what to run or find out, and the decision it informs (at most 8,000 characters; longer is truncated with a marker)",
       }),
     }),
     executionMode: "parallel",
     directCallError: hiddenContractToolError,
     async execute(_id, params, signal, onUpdate, ctx) {
-      const question = params.question.trim();
+      const question = limitSubagentQuestion(params.question);
       if (question.length < 10) {
         return { content: [{ type: "text", text: "ct_try needs a self-contained question: what to run or find out, and what it decides." }], details: {} };
       }

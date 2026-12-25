@@ -443,8 +443,8 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
     description:
       "Call when every 'Done when' line in the contract has a passing test and the suite is green. Contract then runs its gate (format, build, tests, lint, hygiene, weakened tests, and fail-before proof for your new tests against the pre-change code) and returns the failures here if any. A red gate is an ordinary step: fix and call again.",
     parameters: Type.Object({
-      tests: Type.Array(Type.String({ description: "paths of the tests you wrote or changed this round, one per behaviour (files already reported are kept)" })),
-      assumptions: Type.Optional(Type.Array(Type.String({ description: "judgement calls where the contract was silent" }))),
+      tests: Type.Array(Type.String({ description: "paths of the tests you wrote or changed this round, one per behaviour (files already reported are kept; at most 40 in a build)" })),
+      assumptions: Type.Optional(Type.Array(Type.String({ description: "judgement calls where the contract was silent (at most 20 in a build)" }))),
       notes: Type.Optional(Type.String({ description: "anything the human should look at" })),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {

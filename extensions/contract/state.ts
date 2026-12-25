@@ -146,8 +146,11 @@ export function assertStateFileContained(cwd: string, file: string): void {
 }
 
 export function changeDir(cwd: string, name: string): string {
-  if (!KEBAB_NAME.test(name) || name.length > MAX_CHANGE_NAME) {
-    throw new Error(`"${name}" is not a valid change name (lowercase letters, digits, hyphens).`);
+  if (!KEBAB_NAME.test(name)) {
+    throw new Error(`"${name}" is not a valid change name (lowercase letters, digits and single hyphens, kebab-case).`);
+  }
+  if (name.length > MAX_CHANGE_NAME) {
+    throw new Error(`"${name}" is too long for a change name (${name.length} characters; at most ${MAX_CHANGE_NAME}).`);
   }
   const dir = path.join(cwd, STATE_DIR, "changes", name);
   assertStateContained(cwd, dir);

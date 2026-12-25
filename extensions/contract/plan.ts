@@ -522,7 +522,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
   });
   pi.registerCommand("c:plan", {
     description:
-      "Plan a change in this conversation: the planner's role joins every turn, file writes are refused, and experiments go to ct_try. /c:plan off leaves planning; /c:build freezes the spec and starts the build.",
+      "Plan a change in this conversation: the planner's role joins every turn, write/edit are refused (shell changes are named to me), and experiments go to ct_try. /c:plan off leaves planning; /c:build freezes the spec and starts the build.",
     handler: async (args, ctx) => {
       const key = sessionKey(ctx);
       const words = args.trim();
