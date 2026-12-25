@@ -746,7 +746,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       return {
         block: true,
         reason:
-          "Planning changes no file. ct_spec freezes the contract once the human types /c:build; experiments belong in ct_try.",
+          "Planning refuses write/edit, even for temp scratch files: write scratch files with shell redirection. A shell command's workspace changes are named to the human and left out of the change. ct_spec freezes the contract once the human types /c:build; experiments belong in ct_try.",
       };
     }
     if (ev.toolName !== "bash") return undefined;
@@ -911,9 +911,9 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
     description:
       "Freeze the plan as the contract (the spec the builder builds from, in a fresh session). Only call this when Contract asks you to (the human typed /c:build). The contract's sections are in your planning instructions; 'Done when' lines must each be checkable from outside.",
     parameters: Type.Object({
-      name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
+      name: Type.String({ description: "the change's name: lowercase letters and digits with single hyphens (kebab-case, at most 48 characters)" }),
       title: Type.String({ description: "one line" }),
-      contract: Type.String({ description: "the full contract markdown, sections as in the contract rules" }),
+      contract: Type.String({ description: "the full contract markdown, sections as in the contract rules; at most 60 Done-when lines of at most 500 characters each" }),
       repos: Type.Optional(
         Type.Array(
           Type.String({ description: "a sibling repository the change modifies, as ../name, relative to this project" }),
@@ -969,7 +969,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
       const contract = params.contract;
       if (!title) return { content: [{ type: "text", text: "ct_spec needs a one-line title." }], details: {} };
       if (contract.trim().length < 80) {
-        return { content: [{ type: "text", text: "That contract is too short to build from. Write the full sections (Goal, Decisions, Out of scope, Done when, Pointers, Facts)." }], details: {} };
+        return { content: [{ type: "text", text: "That contract is too short to build from. Write the full sections (Goal, Decisions, Out of scope, Done when, Not covered by tests, Pointers, Facts)." }], details: {} };
       }
       const overflow = doneWhenOverflow(contract);
       if (overflow) {

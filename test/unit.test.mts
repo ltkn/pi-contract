@@ -579,6 +579,18 @@ test("prompts carry the planner's role, ct_try, and no pb leftovers", () => {
   assert.match(section, /names the entry point a test calls/);
   assert.match(section, /existing test to imitate/);
   assert.match(section, /Cite only paths and lines you actually read/);
+  // Freeze caps and the pure-refactor preservation rule are stated where the
+  // planner writes the contract; the builder owns ct_done assumptions.
+  assert.match(section, /at most 48 characters/);
+  assert.match(section, /at most 60 lines, each at most 500 characters/);
+  assert.match(section, /weak preservation/);
+  assert.match(section, /missing-surface load death proves only weakly/);
+  assert.match(section, /write\/edit tools everywhere/);
+  assert.match(section, /shell redirection/);
+  assert.match(section, /the builder flags that in ct_done's assumptions/);
+  assert.match(PLANNER_SUMMARY_INSTRUCTIONS, /Always preserve the goal/);
+  assert.match(PLANNER_SUMMARY_INSTRUCTIONS, /recommendation as last stated/);
+  assert.match(PLANNER_SUMMARY_INSTRUCTIONS, /confirmed findings with their paths/);
   assert.match(PLANNER_SUMMARY_INSTRUCTIONS, /If no ledger exists yet/);
   assert.match(freezeNowPrompt(), /wait for my answer, then call ct_spec on your next turn/);
   assert.doesNotMatch(section, /pb_try|pb_lock|pb_done/);
