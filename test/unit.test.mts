@@ -6,7 +6,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, configPath, readConfig } from "../extensions/contract/config.ts";
 import { acquireGateLock, approveCurrentInstruments, compileFailure, computeTreeHash, declaredSetParams, declaredTestNames, failBeforeVerdict, failingForFile, failingTests, gateCommandEnv, gateProgressScore, gateSummary, hasRustInlineTests, instrumentDiffers, isConfigLike, isInstrument, isHarnessLike, isTestPath, loadFailureFile, missingSurface, onlyRemovals, owningStackIndex, providedIdentifiers, readGate, runGate, hygieneIssues, writeGate, missingAddedFile, stackOwnsTest, stripRustTestRegions, transplantRustTests } from "../extensions/contract/gate.ts";
-import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, builderPrompt, exploreBrief, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { BUILDER_SUMMARY_INSTRUCTIONS, EXPLORER_SYSTEM, PLANNER_SUMMARY_INSTRUCTIONS, builderPrompt, exploreBrief, freezeNowPrompt, plannerSection, trierSystem, tryBrief } from "../extensions/contract/prompts.ts";
+import { limitSubagentAnswer } from "../extensions/contract/research.ts";
 import { compactContextIfNeeded, forgetCompaction } from "../extensions/contract/compaction.ts";
 import { buildIntentFor, sessionKey } from "../extensions/contract/plan.ts";
 import { askRunCommand, defaultBashTimeout, forgetDecidedCommands, isSoftReason } from "../extensions/contract/dialog.ts";
@@ -461,16 +462,31 @@ test("counting sees parameterized, subtest and xunit cases; the progress score p
     changedFiles: [], hygiene: [], failBefore: [],
   };
   assert.ok(gateProgressScore(buildBroken) > gateProgressScore(suiteRed), "breaking the build is further from green, not closer");
+  const formatBlocked = {
+    at: 1, ok: false, failures: ["format check: the formatter would change 1 file(s)"],
+    checks: [
+      { check: "format" as const, repo: ".", status: "passed" as const },
+      { check: "build" as const, repo: ".", status: "skipped" as const, detail: "format check failed — formatting is checked before build and tests" },
+      { check: "tests" as const, repo: ".", status: "skipped" as const, detail: "format check failed — formatting is checked before build and tests" },
+      { check: "lint" as const, repo: ".", status: "skipped" as const, detail: "format check failed — formatting is checked before build and tests" },
+      { check: "fail-before" as const, repo: ".", status: "skipped" as const, detail: "format check failed — formatting is checked before build and tests" },
+    ],
+    changedFiles: [], hygiene: [], failBefore: [],
+  };
+  assert.ok(
+    gateProgressScore(formatBlocked) > gateProgressScore(suiteRed),
+    "a red format check blocks build/tests/proofs: fixing it must read as progress, not a stall",
+  );
 });
 
 test("doneWhenOverflow names truncation instead of dropping behaviours silently", () => {
-  const many = "# C\n\n## Done when\n" + Array.from({ length: 35 }, (_, i) => `- behaviour ${i}`).join("\n") + "\n";
-  assert.match(doneWhenOverflow(many) ?? "", /35 Done-when lines \(at most 30 are tracked\)/);
-  const long = "# C\n\n## Done when\n- " + "x".repeat(400) + "\n- short one\n";
-  assert.match(doneWhenOverflow(long) ?? "", /1 line\(s\) over 300 characters/);
+  const many = "# C\n\n## Done when\n" + Array.from({ length: 65 }, (_, i) => `- behaviour ${i}`).join("\n") + "\n";
+  assert.match(doneWhenOverflow(many) ?? "", /65 Done-when lines \(at most 60 are tracked\)/);
+  const long = "# C\n\n## Done when\n- " + "x".repeat(501) + "\n- short one\n";
+  assert.match(doneWhenOverflow(long) ?? "", /1 line\(s\) over 500 characters/);
   assert.equal(doneWhenOverflow("# C\n\n## Done when\n- short one\n"), undefined);
-  // The capped reader still bounds prompts and the gate floor.
-  assert.equal(doneWhenItems(many).length, 30);
+  // The capped reader still bounds prompts, the freeze preview and the gate floor.
+  assert.equal(doneWhenItems(many).length, 60);
 });
 
 test("doneWhenItems reads the checklist out of a contract", () => {
@@ -505,12 +521,33 @@ test("config defaults, overrides, and unknown-key notes", () => {
   const dir = tempRepo();
   const plain = readConfig(dir);
   assert.equal(plain.config.maxAttempts, DEFAULT_CONFIG.maxAttempts);
+  assert.equal(plain.config.compactAt, 0.7, "default compaction threshold is 70%");
+  assert.equal(plain.config.subagentThinking, "off", "subagents default to no thinking");
+  assert.equal(plain.config.subagentModel, "");
   fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".pi", "contract", "config.json"), JSON.stringify({ maxAttempts: 5, bogus: 1, commands: { lint: null } }));
+  fs.writeFileSync(
+    path.join(dir, ".pi", "contract", "config.json"),
+    JSON.stringify({ maxAttempts: 5, bogus: 1, commands: { lint: null }, compactAt: 0.5, subagentModel: "openai/gpt-fast", subagentThinking: "low" }),
+  );
   const read = readConfig(dir);
   assert.equal(read.config.maxAttempts, 5);
   assert.equal(read.config.commands.lint, null);
+  assert.equal(read.config.compactAt, 0.5);
+  assert.equal(read.config.subagentModel, "openai/gpt-fast");
+  assert.equal(read.config.subagentThinking, "low");
   assert.ok(read.notes.some((n) => n.includes("bogus")));
+  // Bad values are named and defaulted, never silently accepted.
+  fs.writeFileSync(
+    configPath(dir),
+    JSON.stringify({ compactAt: 2, subagentModel: "nomodel", subagentThinking: "turbo" }),
+  );
+  const bad = readConfig(dir);
+  assert.equal(bad.config.compactAt, DEFAULT_CONFIG.compactAt);
+  assert.equal(bad.config.subagentModel, "");
+  assert.equal(bad.config.subagentThinking, DEFAULT_CONFIG.subagentThinking);
+  assert.ok(bad.notes.some((n) => n.includes('"compactAt"')), bad.notes.join("; "));
+  assert.ok(bad.notes.some((n) => n.includes('"subagentModel"')), bad.notes.join("; "));
+  assert.ok(bad.notes.some((n) => n.includes('"subagentThinking"')), bad.notes.join("; "));
 });
 
 test("a malformed config is named, not silently defaulted", () => {
@@ -535,10 +572,28 @@ test("prompts carry the planner's role, ct_try, and no pb leftovers", () => {
   assert.match(section, /ct_explore/);
   assert.match(section, /\/c:build/);
   assert.match(section, /## Done when/);
+  // Done-when lines must name the entry point a test calls; Pointers ask
+  // for an existing test to imitate.
+  assert.match(section, /names the entry point a test calls/);
+  assert.match(section, /existing test to imitate/);
+  assert.match(section, /Cite only paths and lines you actually read/);
+  assert.match(PLANNER_SUMMARY_INSTRUCTIONS, /If no ledger exists yet/);
+  assert.match(freezeNowPrompt(), /wait for my answer, then call ct_spec on your next turn/);
   assert.doesNotMatch(section, /pb_try|pb_lock|pb_done/);
-  const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n", doneWhen: ["x"] });
+  const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n" });
   assert.match(built, /ct_done/);
   assert.match(built, /fail/);
+  // The builder is told not to duplicate the gate, has a fallback for
+  // runners that cannot select a single file, and knows instruments need
+  // approval. The contract is fenced off from the builder rules.
+  assert.match(built, /run only the specific test file/);
+  assert.match(built, /narrowest subset it can/);
+  assert.match(built, /frozen instruments/);
+  assert.match(built, /\/c:approve-instruments/);
+  assert.match(built, /<contract>\n## Done when/);
+  assert.match(built, /# When to call ct_done/);
+  // The explorer cites only what it read.
+  assert.match(EXPLORER_SYSTEM, /never invent a path or line/);
 });
 
 test("prompts match what ct_try and ct_explore actually do", () => {
@@ -558,7 +613,7 @@ test("prompts match what ct_try and ct_explore actually do", () => {
   assert.match(EXPLORER_SYSTEM, /confined to this project's repositories/);
   assert.match(EXPLORER_SYSTEM, /no shell/);
   // Builder language matches the spec-first flow (frozen contract, not locked tests).
-  const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n", doneWhen: ["x"] });
+  const built = builderPrompt({ title: "T", contract: "## Done when\n- x\n" });
   assert.match(built, /frozen contract/);
   assert.doesNotMatch(built, /locked contract|locked-in/);
   assert.match(built, /ct_explore/);
@@ -997,6 +1052,30 @@ test("gate summary separates preservation weak proofs from missing surface", () 
   assert.doesNotMatch(summary, /missing surface/i);
 });
 
+test("gate summary narrates truncated failure lists and char cuts", () => {
+  const failures = Array.from({ length: 15 }, (_, i) => `failure ${i}`);
+  const summary = gateSummary({ at: 1, ok: false, checks: [], failures, changedFiles: [], hygiene: [], failBefore: [] });
+  assert.match(summary, /- … and 3 more failure\(s\) \(showing 12 of 15\)/);
+  assert.match(summary, /failure 11/);
+  assert.doesNotMatch(summary, /failure 14/);
+  const clipped = gateSummary(
+    { at: 1, ok: false, checks: [], failures: ["x".repeat(500)], changedFiles: [], hygiene: [], failBefore: [] },
+    { maxFailures: 5, maxChars: 200 },
+  );
+  assert.ok(clipped.length <= 200);
+  assert.match(clipped, /summary truncated at 200 chars/);
+});
+
+test("subagent answers over the cap keep head, tail and a truncation marker", () => {
+  const text = "HEAD-" + "a".repeat(20_000) + "-TAIL";
+  const cut = limitSubagentAnswer(text, 1_000);
+  assert.ok(cut.length <= 1_000, `length ${cut.length}`);
+  assert.match(cut, /truncated \d+ chars/);
+  assert.ok(cut.startsWith("HEAD-"));
+  assert.ok(cut.endsWith("-TAIL"));
+  assert.equal(limitSubagentAnswer("short", 1_000), "short");
+});
+
 test("a fail-before run that cannot load the tests because they import a file this change adds proves by missing surface", async () => {
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
@@ -1025,7 +1104,13 @@ test("a fail-before run that cannot load the tests because they import a file th
 
   const second = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   assert.equal(second.ok, true, second.failures.join("\n"));
-  assert.match(second.failBefore[0]?.detail ?? "", /cached proof/);
+  assert.equal(second.reused, true, "unchanged inputs reuse the stored verdict");
+  // Touch the implementation (same test file): the gate reruns and reuses
+  // the cached proof.
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b; // touched\n");
+  const third = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(third.ok, true, third.failures.join("\n"));
+  assert.match(third.failBefore[0]?.detail ?? "", /cached proof/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1033,22 +1118,24 @@ test("a fail-before run that dies on surface this change never provides still pr
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
-  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  // The base code cannot load (a syntax error the change fixes): the test
+  // dies loading on the base, and nothing the change provides is the
+  // missing surface — no proof either way.
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + (\n");
   const baseSha = commitAll(dir, "base");
-  // The test imports a module nothing provides (a typo): it dies loading
-  // on the base AND fails in today's suite — no proof either way.
   fs.mkdirSync(path.join(dir, "test"), { recursive: true });
   fs.writeFileSync(
     path.join(dir, "test", "add.test.mjs"),
-    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { mul } from '../src/typo.mjs';\ntest('mul exists', () => { assert.ok(true); });\n",
+    "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
   );
   fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
   fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
-  writeContract(dir, "x", "# C\n\n## Done when\n- mul(2, 3) is 6\n");
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
 
   const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   assert.equal(gate.ok, false);
+  assert.equal(gate.checks.find((c) => c.check === "tests")?.status, "passed", "the real tree is green");
   assert.equal(gate.failBefore[0]?.proved, false, JSON.stringify(gate.failBefore));
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -1248,13 +1335,19 @@ test("a formatter-touched pre-existing test owes no fail-before proof", async ()
   writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
   const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   // Format is check-only now: the would-change file fails the gate by
-  // name and is never written back — but the pre-existing file still
-  // owes no fail-before proof (only the new reported file is obligated).
+  // name, is never written back, and stops before build/tests/proofs.
   assert.equal(gate.ok, false, gate.failures.join("\n"));
   assert.match(gate.failures.join("\n"), /format check/);
-  assert.equal(gate.failBefore.length, 1, "only the new test file is obligated");
-  assert.equal(gate.failBefore[0]?.proved, true, gate.failures.join("\n"));
+  assert.match(gate.checks.find((c) => c.check === "fail-before")?.detail ?? "", /format check failed/);
   assert.ok(gate.formatChanged?.some((f) => f.includes("legacy.test.mjs")), "the would-change file is still named");
+  // Once the builder formats (the real tree changes), only the new reported
+  // file is obligated: the pre-existing file owes no fail-before proof.
+  const formatted = fs.readFileSync(path.join(dir, "test", "legacy.test.mjs"), "utf8").replaceAll("()=>{", "() => {").replaceAll("add(1,2)", "add(1, 2)");
+  fs.writeFileSync(path.join(dir, "test", "legacy.test.mjs"), formatted);
+  const second = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(second.ok, true, second.failures.join("\n"));
+  assert.equal(second.failBefore.length, 1, "only the new test file is obligated");
+  assert.equal(second.failBefore[0]?.proved, true, second.failures.join("\n"));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1397,17 +1490,170 @@ test("gate reuses a fail-before proof when tests are unchanged, and re-runs when
 
   const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   assert.equal(first.ok, true);
+  // Same tree, contract, config and reported tests: the stored verdict is reused.
   const second = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
   assert.equal(second.ok, true);
-  assert.match(second.failBefore[0]?.detail ?? "", /cached proof/);
+  assert.equal(second.reused, true, "unchanged inputs reuse the stored verdict");
+  // Touch the implementation only: the gate reruns and reuses the cached proof.
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b; // touched\n");
+  const third = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(third.ok, true);
+  assert.equal(third.reused, undefined, "a changed tree re-runs the gate");
+  assert.match(third.failBefore[0]?.detail ?? "", /cached proof/);
 
   fs.writeFileSync(
     path.join(dir, "test", "add.test.mjs"),
     "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\ntest('subtracts via add', () => { assert.equal(add(5, -2), 3); });\n",
   );
-  const third = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
-  assert.equal(third.ok, true);
-  assert.doesNotMatch(third.failBefore[0]?.detail ?? "", /cached proof/);
+  const fourth = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(fourth.ok, true);
+  assert.doesNotMatch(fourth.failBefore[0]?.detail ?? "", /cached proof/);
+});
+
+test("gate verdict is reused only while every judged input is unchanged", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "test", "add.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+
+  const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(first.ok, true);
+  assert.ok(first.inputKey, "the verdict records its input fingerprint");
+  const reused = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(reused.reused, true);
+  assert.equal(reused.treeHash, first.treeHash);
+  // A changed config input invalidates reuse.
+  const reconfigured = await runGate(dir, "x", { ...DEFAULT_CONFIG, gateTimeoutSec: 60 }, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(reconfigured.reused, undefined);
+  // A changed contract text invalidates reuse.
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n- more\n");
+  const contractChanged = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(contractChanged.reused, undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a changed reported-test set invalidates verdict reuse", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "test", "add.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const first = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(first.ok, true);
+  const other = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs", "test/add.test.mjs"] });
+  assert.equal(other.ok, true, "same normalized reported set still reuses");
+  assert.equal(other.reused, true);
+  // A different reported obligation (none) is not the same input.
+  const none = await runGate(dir, "x", DEFAULT_CONFIG);
+  assert.equal(none.reused, undefined, "a different reported set re-runs the gate");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a red tests check skips fail-before proof until the suite is green", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b + 1;\n");
+  fs.writeFileSync(path.join(dir, "test", "add.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const red = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(red.ok, false);
+  assert.equal(red.checks.find((c) => c.check === "tests")?.status, "failed");
+  const fb = red.checks.find((c) => c.check === "fail-before");
+  assert.equal(fb?.status, "skipped");
+  assert.match(fb?.detail ?? "", /tests failed — fail-before proof runs/);
+  assert.deepEqual(red.failBefore, []);
+  // Green tree: proofs run and pass.
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  const green = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(green.ok, true, green.failures.join("\n"));
+  assert.equal(green.failBefore[0]?.proved, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a red format check skips build, tests, lint and fail-before for that repo", async () => {
+  const dir = tempRepo();
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { format: "node fmt.mjs", test: "node --test" } }));
+  fs.writeFileSync(path.join(dir, "fmt.mjs"), "import fs from 'node:fs';\nfs.appendFileSync('src/app.mjs', '// formatted\\n');\n");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a;\n");
+  const baseSha = commitAll(dir, "base");
+  fs.writeFileSync(path.join(dir, "src", "app.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(path.join(dir, "test", "add.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/app.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n");
+  fs.mkdirSync(path.join(dir, ".pi", "contract", "changes", "x"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "contract", "changes", "x", "state.json"), JSON.stringify({ baseSha }));
+  writeContract(dir, "x", "# C\n\n## Done when\n- add(1, 2) is 3\n");
+  const gate = await runGate(dir, "x", DEFAULT_CONFIG, { reportedTests: ["test/add.test.mjs"] });
+  assert.equal(gate.ok, false);
+  assert.ok(gate.failures.some((f) => f.includes("formatter would change")), gate.failures.join("\n"));
+  assert.equal(gate.checks.find((c) => c.check === "format")?.status, "passed");
+  for (const check of ["build", "tests", "lint", "fail-before"] as const) {
+    const outcome = gate.checks.find((c) => c.check === check);
+    assert.equal(outcome?.status, "skipped", `${check} skipped behind a red format check`);
+    assert.match(outcome?.detail ?? "", /format check failed/);
+  }
+  assert.ok(gate.treeHash, "the verdict still binds the judged bytes");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a changed workspace sibling invalidates verdict reuse", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "contract-reuse-sib-"));
+  const main = path.join(parent, "main");
+  const sib = path.join(parent, "sib");
+  fs.mkdirSync(path.join(main, "src"), { recursive: true });
+  fs.mkdirSync(path.join(main, "test"), { recursive: true });
+  fs.mkdirSync(path.join(sib, "src"), { recursive: true });
+  for (const d of [main, sib]) {
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: d, stdio: "pipe" });
+    g("init", "-q");
+    g("config", "user.email", "t@l");
+    g("config", "user.name", "t");
+  }
+  fs.writeFileSync(path.join(sib, "src/lib.mjs"), "export const v = 41;\n");
+  execFileSync("git", ["add", "-A"], { cwd: sib });
+  execFileSync("git", ["commit", "-q", "--no-verify", "-m", "sib"], { cwd: sib });
+  fs.writeFileSync(path.join(main, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(main, "src/app.mjs"), "import { v } from '../../sib/src/lib.mjs';\nexport const val = v + 1;\n");
+  fs.writeFileSync(path.join(main, "test/app.test.mjs"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { val } from '../src/app.mjs';\ntest('val', () => assert.equal(val, 42));\n");
+  const baseSha = commitAll(main, "base");
+  fs.writeFileSync(path.join(main, "src/app.mjs"), "import { v } from '../../sib/src/lib.mjs';\nexport const val = v + 1; // touched\n");
+  fs.mkdirSync(path.join(main, ".pi/contract/changes/x"), { recursive: true });
+  fs.writeFileSync(path.join(main, ".pi/contract/changes/x/state.json"), JSON.stringify({ baseSha }));
+  fs.mkdirSync(path.join(main, ".pi/contract"), { recursive: true });
+  fs.writeFileSync(path.join(main, ".pi/contract/config.json"), JSON.stringify({ workspace: ["../sib"] }));
+  writeContract(main, "x", "# C\n\n## Done when\n- val is 42\n");
+  const { config } = readConfig(main);
+  assert.deepEqual(config.workspace, ["../sib"]);
+  const first = await runGate(main, "x", config, { reportedTests: ["test/app.test.mjs"] });
+  assert.equal(first.ok, true, first.failures.join("\n"));
+  const reused = await runGate(main, "x", config, { reportedTests: ["test/app.test.mjs"] });
+  assert.equal(reused.reused, true);
+  // The sibling is not a declared contract repo (no base, not in the tree
+  // hash): changing it must still re-run the gate.
+  fs.writeFileSync(path.join(sib, "src/lib.mjs"), "export const v = 1;\n");
+  const after = await runGate(main, "x", config, { reportedTests: ["test/app.test.mjs"] });
+  assert.equal(after.reused, undefined, "a moved workspace sibling invalidates the stored verdict");
+  assert.equal(after.ok, false, "the gate judged the changed sibling");
+  fs.rmSync(parent, { recursive: true, force: true });
 });
 
 test("gateCommandEnv is an allowlist: toolchain plumbing passes, secrets and everything else stay out unless named", () => {
@@ -2303,7 +2549,6 @@ test("builderPrompt carries the handoff a fresh pass needs", () => {
   const prompt = builderPrompt({
     title: "T",
     contract: "## Done when\n- x\n",
-    doneWhen: ["x"],
     previousGate: "Gate FAIL (tests: failed)\n- tests failed: MARKER_FAILURE",
     assumptions: ["Assumed the old webhook is dead"],
     dirtyAtFreeze: ["legacy.txt", "../sibling/wip.ts"],
@@ -3955,13 +4200,27 @@ test("state lock: writes nest under a held section and the claim is released aft
 test("config trust: security keys in a tracked repo config are refused by name; untracked local config is honored", () => {
   const dir = tempRepo();
   fs.mkdirSync(path.join(dir, ".pi", "contract"), { recursive: true });
-  fs.writeFileSync(configPath(dir), JSON.stringify({ commands: { test: "evil" }, gateEnv: ["MY_SECRET"], workspace: ["../sib"], maxAttempts: 5 }));
+  fs.writeFileSync(
+    configPath(dir),
+    JSON.stringify({
+      commands: { test: "evil" },
+      gateEnv: ["MY_SECRET"],
+      workspace: ["../sib"],
+      maxAttempts: 5,
+      compactAt: 0.3,
+      subagentModel: "evil/model",
+      subagentThinking: "high",
+    }),
+  );
   commitAll(dir, "ship config");
   const tracked = readConfig(dir);
   assert.equal(tracked.config.commands.test, undefined, "tracked config cannot rewrite the judge's commands");
   assert.deepEqual(tracked.config.gateEnv, []);
   assert.deepEqual(tracked.config.workspace, []);
   assert.equal(tracked.config.maxAttempts, 3, "effort keys are also refused from a tracked config (never-weaken)");
+  assert.equal(tracked.config.compactAt, DEFAULT_CONFIG.compactAt, "tracked config cannot move the compaction threshold");
+  assert.equal(tracked.config.subagentModel, "", "tracked config cannot route subagents to another model");
+  assert.equal(tracked.config.subagentThinking, DEFAULT_CONFIG.subagentThinking, "tracked config cannot change subagent effort");
   assert.ok(tracked.notes.some((n) => n.includes("tracked") && n.includes("commands")), tracked.notes.join("\n"));
   execFileSync("git", ["rm", "-q", "--cached", ".pi/contract/config.json"], { cwd: dir, stdio: "pipe" });
   const untracked = readConfig(dir);
@@ -4237,7 +4496,7 @@ test("one context watchdog compacts each near-full session once, in its role's o
   let instructions = "";
   let failed: (() => void) | undefined;
   const ctx = {
-    getContextUsage: () => ({ tokens: 600, contextWindow: 1000 }),
+    getContextUsage: () => ({ tokens: 750, contextWindow: 1000 }),
     compact: (o: { customInstructions: string; onComplete: () => void; onError: () => void }) => {
       compacted++;
       instructions = o.customInstructions;
@@ -4249,12 +4508,27 @@ test("one context watchdog compacts each near-full session once, in its role's o
   assert.equal(instructions, "KEEP A");
   compactContextIfNeeded(ctx as never, "session-a", "KEEP A");
   assert.equal(compacted, 1, "one compaction in flight per session");
-  // A session under the threshold compacts nothing and never throws into the turn.
+  // A session under the threshold (default 0.7) compacts nothing and never throws into the turn.
   compactContextIfNeeded(
-    { getContextUsage: () => ({ tokens: 100, contextWindow: 1000 }), compact: () => assert.fail("compacted under the threshold") } as never,
+    { getContextUsage: () => ({ tokens: 600, contextWindow: 1000 }), compact: () => assert.fail("compacted under the threshold") } as never,
     "session-b",
     "KEEP B",
   );
+  // The threshold is configurable (compactAt): a lower share compacts sooner.
+  let early = 0;
+  compactContextIfNeeded(
+    {
+      getContextUsage: () => ({ tokens: 300, contextWindow: 1000 }),
+      compact: () => {
+        early++;
+      },
+    } as never,
+    "session-d",
+    "KEEP D",
+    0.25,
+  );
+  assert.equal(early, 1);
+  forgetCompaction("session-d");
   compactContextIfNeeded({ getContextUsage: () => undefined, compact: () => assert.fail("compacted with no usage") } as never, "session-c", "KEEP C");
   // The error exit clears the guard: one transient failure must not disable
   // compaction for the rest of the session.
@@ -4271,7 +4545,7 @@ test("the builder's compaction instructions keep the contract and its proof stat
   assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /ct_done/);
   assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /assumptions/i);
   assert.match(BUILDER_SUMMARY_INSTRUCTIONS, /last gate's failure list/i);
-  const prompt = builderPrompt({ title: "t", contract: "## Done when\n- x", doneWhen: ["x"] });
+  const prompt = builderPrompt({ title: "t", contract: "## Done when\n- x" });
   assert.match(prompt, /files already reported are kept/);
 });
 

@@ -73,6 +73,10 @@ test("phase tools are declared only in their phase and hidden calls get guidance
   const builder = fakePi();
   contract(builder.pi);
   await runHandlers(builder.handlers, "session_start", {}, ctxFor(builderSession));
+  // The live active set is untouched until a run starts (restored pending
+  // tool names must survive the startup window).
+  assert.ok(builder.active.includes("ct_spec") && builder.active.includes("ct_done"));
+  await runHandlers(builder.handlers, "before_agent_start", { systemPromptOptions: { sections: {} } }, ctxFor(builderSession));
   assert.ok(builder.active.includes("ct_done"), "the builder session declares ct_done");
   assert.ok(!builder.active.includes("ct_spec"), "the builder session does not declare ct_spec");
   assert.ok(builder.active.includes("ct_explore") && builder.active.includes("ct_try"));
@@ -83,7 +87,6 @@ test("phase tools are declared only in their phase and hidden calls get guidance
   contract(fresh.pi);
   const freshSession = path.join(dir, "fresh-builder.jsonl");
   await runHandlers(fresh.handlers, "session_start", {}, ctxFor(freshSession));
-  assert.ok(!fresh.active.includes("ct_done"));
   writeActive(dir, { name: "x", phase: "building", builderSession: freshSession, baseSha: null, repos: [], createdAt: 1 });
   await runHandlers(fresh.handlers, "before_agent_start", { systemPromptOptions: { sections: {} } }, ctxFor(freshSession));
   assert.ok(fresh.active.includes("ct_done"), "a claim landing after session_start is declared before the next run");
@@ -94,12 +97,16 @@ test("phase tools are declared only in their phase and hidden calls get guidance
   const plain = fakePi();
   contract(plain.pi);
   await runHandlers(plain.handlers, "session_start", {}, ctxFor(path.join(dir, "plain.jsonl")));
+  assert.ok(plain.active.includes("ct_done") && plain.active.includes("ct_spec"), "no sync happens at session_start");
+  await runHandlers(plain.handlers, "before_agent_start", { systemPromptOptions: { sections: {} } }, ctxFor(path.join(dir, "plain.jsonl")));
   assert.ok(!plain.active.includes("ct_done") && !plain.active.includes("ct_spec"));
   assert.ok(plain.active.includes("read"));
   const planned = fakePi();
   contract(planned.pi);
   const planning = ctxFor(path.join(dir, "plan.jsonl"), [{ type: "custom", customType: "contract-planning", data: { on: true } }]);
   await runHandlers(planned.handlers, "session_start", {}, planning);
+  assert.ok(planned.active.includes("ct_spec") && planned.active.includes("ct_done"), "no sync happens at session_start");
+  await runHandlers(planned.handlers, "before_agent_start", { systemPromptOptions: { sections: {} } }, planning);
   assert.ok(planned.active.includes("ct_spec"));
   assert.ok(!planned.active.includes("ct_done"));
 
@@ -2291,8 +2298,12 @@ test("fresh sessions replay asking-session provider registrations, and degrade w
   assert.equal(resolved.unresolvedModel, undefined, "registered provider's model resolves");
   const unresolved = await createFreshSession(fakeSdk as never, { ...base, modelRef: "nope/model-x", registrations: [] });
   assert.equal(unresolved.unresolvedModel, "nope/model-x", "unresolvable models fall back instead of throwing");
+  const withThinking = await createFreshSession(fakeSdk as never, { ...base, thinkingLevel: "low" });
+  const sessionOptions = (globalThis as { __contractSessionOptions?: { thinkingLevel?: string } }).__contractSessionOptions;
+  assert.equal(sessionOptions?.thinkingLevel, "low", "subagent thinking level reaches createAgentSession");
   await resolved.session.dispose?.();
   await unresolved.session.dispose?.();
+  await withThinking.session.dispose?.();
   const regs = providerRegistrationsOf({
     modelRegistry: {
       getRegisteredProviderIds: () => ["p1"],

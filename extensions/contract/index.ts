@@ -144,9 +144,6 @@ export default function contract(pi: ExtensionAPI): void {
   const refresh = (ctx: ExtensionContext): void => {
     refreshStatus(ctx);
     notifyConfigNotes(ctx);
-    // A command can change who is planning or building (a toggle, a claim,
-    // a commit): the phase-scoped tool declarations follow immediately.
-    syncContractTools(pi, ctx);
   };
   registerPlan(pi, refresh);
   registerBuild(pi, refresh);
@@ -182,9 +179,12 @@ export default function contract(pi: ExtensionAPI): void {
   pi.on("session_start", (_e, ctx) => {
     refresh(ctx);
   });
-  // Phase-scoped declarations are settled before every run: a restored
-  // plan, a builder claim that landed after session_start (withSession),
-  // or a phase a command changed is right for the request that follows.
+  // Phase-scoped declarations are settled before every run — and only
+  // there: a restored plan, a builder claim that landed after session_start
+  // (withSession), or a phase a command changed is right for the request
+  // that follows, and the live active set is left alone until a run starts
+  // (Pi drops restored pending tool names at run start too, so syncing at
+  // session_start would only drop them early).
   pi.on("before_agent_start", (_e, ctx) => syncContractTools(pi, ctx));
   pi.on("turn_end", (_e, ctx) => refreshStatus(ctx));
   pi.on("agent_settled", (_e, ctx) => refreshStatus(ctx));

@@ -7,22 +7,24 @@ programmatic gate decide "done" (`ct_done`).
 - `extensions/contract/index.ts` — composition root: registers plan/build/try/
   commit/status and the footer status line. Its one refresh callback (footer
   + config notes) is passed to plan/build/commit and fired after every
-  command phase write, since commands run at idle with no turn_end redraw,
-  and syncs phase-scoped tool declarations (`toolscope.ts`); a
-  `before_agent_start` handler re-syncs before every run so a restored plan
-  or a builder claim landing in `withSession` is declared to the right turn.
+  command phase write, since commands run at idle with no turn_end redraw.
+  A `before_agent_start` handler syncs phase-scoped tool declarations
+  (`toolscope.ts`) before every run — and only there, so restored pending
+  tools survive the startup window — covering a restored plan and a builder
+  claim landing in `withSession` alike.
 - `toolscope.ts` — phase-scoped tool declarations: ct_spec is active only in
   a planning conversation, ct_done only in the active contract's builder
-  session (`pi.setActiveTools`, other tools untouched); hidden tools answer a
-  model's direct call through `directCallError` on the always-active
-  ct_explore/ct_try with where-and-how guidance instead of `Tool ... not
-  found`.
+  session (`pi.setActiveTools` once per run, other active tools untouched);
+  hidden tools answer a model's direct call through `directCallError` on
+  the always-active ct_explore/ct_try with where-and-how guidance instead
+  of `Tool ... not found`.
 - `plan.ts` — planning mode (per-session toggle, one recorded owner session
   at a time: takeover asks, only the owner's `ct_spec` freezes): planner
   prompt section, write-block + asked, env-scrubbed shell (every dialog outcome
   remembered per session), changed-file naming over all measured roots by
   status + content fingerprint, taken before the dialog so approved
-  commands are measured too, shared context watchdog (`compaction.ts`),
+  commands are measured too, shared context watchdog (`compaction.ts`,
+  threshold `compactAt` config, default 0.7),
   `ct_spec` freeze (refused
   over building/paused/done; refuses when the tree cannot be snapshotted;
   re-proves owner + active record after the snapshot loop; mints fresh
@@ -97,7 +99,8 @@ programmatic gate decide "done" (`ct_done`).
   starter heuristics): format check in a throwaway copy
   (scrubbed env, private caches; check-only — the gate never writes the
   real tree; would-change files fail by name; skipped on ephemeral
-  checks and refused copies),
+  checks and refused copies; a repo whose format check is red skips
+  build/tests/lint/proofs, which are named skipped),
   then build/test/lint in a private copy with cloned installs (every judged
   command runs env-scrubbed with per-run private tool caches redirected by
   env under the run's temp root, Cargo targets likewise — judged code that
@@ -144,15 +147,21 @@ programmatic gate decide "done" (`ct_done`).
   compile/load-dead lends nothing), and bare `error:` never a
   death signal: cargo's failure trailer is one; suite-load report rows
   are never executed identities);
-  a red build check skips fail-before for that repo (no base extract or
-  per-file runs on a tree that does not build — proofs run on the next
-  green gate; a red tests check still proves); a failed tests check names the failing identities and their
+  a red build check or a red tests check skips fail-before for that repo
+  (no base extract or per-file runs until build and tests are green —
+  proofs run on the next green gate); a failed tests check names the failing identities and their
   runner messages from the structured report (`ReportTest.message`) beside
   the stdout tail; a base build that dies on surface this change provides
   proves weak missing-surface, not a broken base;
   proofs cached per file
   by hash of base + adapter + build/test commands + test and harness contents in
-  `gate.json`; judged-bytes hashes are taken immediately before each repo's
+  `gate.json`; an unchanged input fingerprint (`inputKey`: tree hash,
+  contract text, freeze generation/bases, reported tests, gate config,
+  adapters, resolved roots, workspace-sibling contents, approved
+  instruments) reuses the last verdict without
+  re-copying or rebuilding, so a no-op ct_done or /c:check answers
+  instantly; `gateSummary` narrates truncated failure lists
+  (`showing X of Y`) and char cuts; judged-bytes hashes are taken immediately before each repo's
   copy; the verdict write re-proves under the state lock that the active
   contract name and freeze generation are still the ones the gate judged,
   so a contract committed, abandoned or re-frozen mid-gate never inherits
@@ -179,7 +188,10 @@ programmatic gate decide "done" (`ct_done`).
   configure shells or installs. Each fresh session's own `ModelRuntime` is
   retired with `dispose()` when the run ends (or when creation fails):
   catalog refreshes and auth resolution stop, and in-flight credential
-  writes finish before the tool returns. Runs are step-budgeted, not time-capped
+  writes finish before the tool returns. Subagents run with config
+  `subagentThinking` (default off) and optionally `subagentModel`
+  (`provider/model`), so bounded searches and probes do not spend the
+  planner's reasoning budget. Runs are step-budgeted, not time-capped
   (Esc still stops them, races the prompt, and salvages partial answers);
   at most two scratch copies run at once; the guard defaults every bash
   call's timeout (600s) so one hung step cannot hold the asking turn. Known
@@ -189,7 +201,9 @@ programmatic gate decide "done" (`ct_done`).
   (tools `read/grep/find/ls` only, reads guarded to the contract's repos —
   shared temp excluded). Both fresh tools run through the one
   `runFreshSession` runner in `try.ts` (deadline, step budget, salvage, usage
-  recorded with `pi.appendUsage` for both).
+  recorded with `pi.appendUsage` for both). Answers over the cap keep head
+  and tail with a truncation marker; the stopped/changed suffix is appended
+  after truncation.
 - Multi-repo: `ct_spec`'s `repos` declares siblings; state keeps `baseShas`
   per repo; the builder may edit exactly the contract's repos.
 - `risk.ts` — the one command-risk rule, a short hard-class table over a

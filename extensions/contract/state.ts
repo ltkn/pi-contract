@@ -479,9 +479,9 @@ export function writeContract(cwd: string, name: string, markdown: string): void
   fs.renameSync(tmp, target);
 }
 
-/** The most Done-when behaviours a contract may carry; past the caps the builder prompt and gate would silently drop lines, so freeze refuses instead. */
-export const DONE_WHEN_MAX_ITEMS = 30;
-export const DONE_WHEN_MAX_CHARS = 300;
+/** The most Done-when behaviours a contract may carry (tracked for prompts, the freeze preview and the gate's behaviour count). */
+export const DONE_WHEN_MAX_ITEMS = 60;
+export const DONE_WHEN_MAX_CHARS = 500;
 
 function parseDoneWhen(contract: string): string[] {
   const lines = contract.split("\n");
@@ -511,5 +511,5 @@ export function doneWhenOverflow(contract: string): string | undefined {
   const parts: string[] = [];
   if (items.length > DONE_WHEN_MAX_ITEMS) parts.push(`${items.length} Done-when lines (at most ${DONE_WHEN_MAX_ITEMS} are tracked)`);
   if (overLong > 0) parts.push(`${overLong} line(s) over ${DONE_WHEN_MAX_CHARS} characters`);
-  return `That contract has ${parts.join(" and ")}, and anything past the caps would silently never reach the builder or the gate. Merge behaviours into at most ${DONE_WHEN_MAX_ITEMS} lines of at most ${DONE_WHEN_MAX_CHARS} characters each, then freeze again.`;
+  return `That contract has ${parts.join(" and ")}. Contract tracks at most ${DONE_WHEN_MAX_ITEMS} Done-when lines of at most ${DONE_WHEN_MAX_CHARS} characters each (the builder reads the full contract; the freeze confirmation previews the first 12 lines). Merge or shorten the lines, then freeze again.`;
 }

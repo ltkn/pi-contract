@@ -67,6 +67,7 @@ export async function runExplore(options: {
   timeoutSec?: number;
   signal?: AbortSignal;
   modelRef?: string;
+  thinkingLevel?: string;
   registrations?: readonly ProviderRegistration[];
   onActivity?: (text: string) => void;
   /** Injectable SDK for tests; production always loads Pi's own. */
@@ -80,6 +81,7 @@ export async function runExplore(options: {
     guardFactory: exploreGuardFactory(options.roots, options.maxSteps),
     tools: ["read", "grep", "find", "ls"],
     modelRef: options.modelRef,
+    thinkingLevel: options.thinkingLevel,
     registrations: options.registrations,
     promptText: exploreBrief(options.question, options.maxSteps),
     label: "ct_explore",

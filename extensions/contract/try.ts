@@ -213,6 +213,7 @@ export async function createFreshSession(
     guardFactory: FreshLoaderOptions["guardFactory"];
     tools: string[];
     modelRef?: string;
+    thinkingLevel?: string;
     registrations?: readonly ProviderRegistration[];
   },
 ): Promise<{ session: TrySdkSession; unresolvedModel?: string; disposeRuntime?: () => Promise<void> }> {
@@ -257,6 +258,7 @@ export async function createFreshSession(
       agentDir,
       modelRuntime: runtime,
       ...(model ? { model } : {}),
+      ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
       settingsManager,
       tools: options.tools,
       resourceLoader: loader,
@@ -297,6 +299,7 @@ export async function runFreshSession(options: {
   guardFactory: FreshLoaderOptions["guardFactory"];
   tools: string[];
   modelRef?: string;
+  thinkingLevel?: string;
   registrations?: readonly ProviderRegistration[];
   promptText: string;
   label: string;
@@ -344,6 +347,7 @@ export async function runFreshSession(options: {
       guardFactory: options.guardFactory,
       tools: options.tools,
       modelRef: options.modelRef,
+      thinkingLevel: options.thinkingLevel,
       registrations: options.registrations,
     });
     session = created.session;
@@ -507,6 +511,7 @@ export interface RunTryOptions {
   timeoutSec?: number;
   signal?: AbortSignal;
   modelRef?: string;
+  thinkingLevel?: string;
   registrations?: readonly ProviderRegistration[];
   siblings?: { rel: string; root: string }[];
   maxCopyBytes?: number;
@@ -698,6 +703,7 @@ async function runTryInner(options: RunTryOptions): Promise<TryResult> {
       guardFactory: tryGuardFactory(scratchRoots, { tmpRoot, cacheEnv, maxSteps: options.maxSteps }),
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
       modelRef: options.modelRef,
+      thinkingLevel: options.thinkingLevel,
       registrations: options.registrations,
       promptText: tryBrief(options.question, options.maxSteps),
       label: "ct_try",

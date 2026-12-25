@@ -60,7 +60,7 @@ export function runShell(
     // Detached into its own process group so timeout/abort can kill the
     // whole tree (shell + children), not just the bash that spawned them —
     // a surviving grandchild would keep writing after we stopped watching
-    // (format runs in the real tree).
+    // (a formatter runs in a gate copy).
     const child = spawn("bash", ["-c", command], {
       cwd,
       env,

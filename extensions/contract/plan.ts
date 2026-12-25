@@ -391,7 +391,6 @@ export async function startBuild(
   const prompt = builderPrompt({
     title: change.title,
     contract,
-    doneWhen: doneWhenItems(contract),
     repos: resolveRepos(cwd, change.repos ?? []).map((r) => r.rel),
     testsFromPreviousAttempt: change.tests.length > 0 ? change.tests : undefined,
     direction: [options.direction, options.extraContext].filter(Boolean).join("\n") || undefined,
@@ -723,7 +722,7 @@ export function registerPlan(pi: ExtensionAPI, onPlanningChange?: (ctx: Extensio
   // limit with a generic summary that drops the ledger first.
   pi.on("turn_end", (_e, ctx) => {
     if (!planningSessions.has(sessionKey(ctx))) return;
-    compactContextIfNeeded(ctx, sessionKey(ctx), PLANNER_SUMMARY_INSTRUCTIONS);
+    compactContextIfNeeded(ctx, sessionKey(ctx), PLANNER_SUMMARY_INSTRUCTIONS, readConfig(ctx.cwd).config.compactAt);
   });
 
   pi.on("tool_call", async (e, ctx) => {

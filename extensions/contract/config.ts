@@ -4,7 +4,9 @@
  *
  * Trust split: execution/security keys (`gateEnv`, `commands`, `extra`,
  * `workspace`) decide what code runs, with which secrets, and what text
- * enters the prompts — so a
+ * enters the prompts, and effort keys (`gateTimeoutSec`, `gateDeadlineSec`,
+ * `subagentTimeoutSec`, `compactAt`, `subagentModel`, `subagentThinking`,
+ * step budgets, `maxAttempts`) govern judge/subagent cost — so a
  * config file the *repository ships* (tracked in git, delivered by clone)
  * cannot grant them. Those keys are honored from the user-level
  * `~/.pi/contract/config.json` and from an untracked local config (the
@@ -28,6 +30,12 @@ export interface Config {
   gateDeadlineSec: number;
   /** Wall-clock budget for one ct_try/ct_explore run (0 = none, step budget only). A hung model call or shell otherwise holds the asking turn until Esc. */
   subagentTimeoutSec: number;
+  /** Compact a long Contract session at this share of its context window (0.1–0.95). */
+  compactAt: number;
+  /** Model for ct_try/ct_explore, "provider/modelId"; empty uses the asking session's model. */
+  subagentModel: string;
+  /** Thinking level for ct_try/ct_explore. */
+  subagentThinking: SubagentThinkingLevel;
   /** Extra environment variable names passed through to gate commands beyond the allowlist (e.g. a test database URL). */
   gateEnv: string[];
   /** Sibling repositories Contract may include (ct_try copies, planning measures). */
@@ -36,6 +44,9 @@ export interface Config {
   extra: { plan?: string; build?: string };
 }
 
+export const SUBAGENT_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type SubagentThinkingLevel = (typeof SUBAGENT_THINKING_LEVELS)[number];
+
 export const DEFAULT_CONFIG: Config = {
   maxAttempts: 3,
   trySteps: 25,
@@ -43,6 +54,9 @@ export const DEFAULT_CONFIG: Config = {
   gateTimeoutSec: 1_800,
   gateDeadlineSec: 3_600,
   subagentTimeoutSec: 600,
+  compactAt: 0.7,
+  subagentModel: "",
+  subagentThinking: "off",
   gateEnv: [],
   workspace: [],
   commands: {},
@@ -70,6 +84,9 @@ const SECURITY_KEYS = [
   "gateTimeoutSec",
   "gateDeadlineSec",
   "subagentTimeoutSec",
+  "compactAt",
+  "subagentModel",
+  "subagentThinking",
   "trySteps",
   "exploreSteps",
   "maxAttempts",
@@ -206,7 +223,21 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       raw[key] = value;
     }
   }
-  const known = new Set(["maxAttempts", "trySteps", "exploreSteps", "gateTimeoutSec", "gateDeadlineSec", "subagentTimeoutSec", "gateEnv", "workspace", "commands", "extra"]);
+  const known = new Set([
+    "maxAttempts",
+    "trySteps",
+    "exploreSteps",
+    "gateTimeoutSec",
+    "gateDeadlineSec",
+    "subagentTimeoutSec",
+    "compactAt",
+    "subagentModel",
+    "subagentThinking",
+    "gateEnv",
+    "workspace",
+    "commands",
+    "extra",
+  ]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) notes.push(`config key "${key}" is not known to Contract and is ignored`);
   }
@@ -276,6 +307,31 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   } else if (raw.gateEnv !== undefined) {
     notes.push(`config "gateEnv" must be a list of environment variable names`);
   }
+  let compactAt = DEFAULT_CONFIG.compactAt;
+  if (raw.compactAt !== undefined) {
+    if (typeof raw.compactAt !== "number" || !Number.isFinite(raw.compactAt) || raw.compactAt < 0.1 || raw.compactAt > 0.95) {
+      notes.push(`config "compactAt" must be a number between 0.1 and 0.95 (share of the context window); using ${DEFAULT_CONFIG.compactAt}`);
+    } else compactAt = raw.compactAt;
+  }
+  let subagentModel = DEFAULT_CONFIG.subagentModel;
+  if (raw.subagentModel !== undefined) {
+    if (typeof raw.subagentModel === "string") {
+      const trimmed = raw.subagentModel.trim();
+      if (trimmed && !/^[^/\s]+\/.+$/.test(trimmed)) {
+        notes.push(`config "subagentModel" must be "provider/model" (e.g. "anthropic/claude-haiku-4-5"); using the asking session's model`);
+      } else subagentModel = trimmed;
+    } else {
+      notes.push(`config "subagentModel" must be a "provider/model" string; using the asking session's model`);
+    }
+  }
+  let subagentThinking: SubagentThinkingLevel = DEFAULT_CONFIG.subagentThinking;
+  if (raw.subagentThinking !== undefined) {
+    if (typeof raw.subagentThinking === "string" && (SUBAGENT_THINKING_LEVELS as readonly string[]).includes(raw.subagentThinking)) {
+      subagentThinking = raw.subagentThinking as SubagentThinkingLevel;
+    } else {
+      notes.push(`config "subagentThinking" must be one of ${SUBAGENT_THINKING_LEVELS.join(", ")}; using ${DEFAULT_CONFIG.subagentThinking}`);
+    }
+  }
   return {
     config: {
       maxAttempts: count("maxAttempts", 1, 10, DEFAULT_CONFIG.maxAttempts),
@@ -285,6 +341,9 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       gateTimeoutSec: count("gateTimeoutSec", 0, 86_400, DEFAULT_CONFIG.gateTimeoutSec),
       gateDeadlineSec: count("gateDeadlineSec", 0, 86_400, DEFAULT_CONFIG.gateDeadlineSec),
       subagentTimeoutSec: count("subagentTimeoutSec", 0, 86_400, DEFAULT_CONFIG.subagentTimeoutSec),
+      compactAt,
+      subagentModel,
+      subagentThinking,
       workspace,
       commands,
       extra,

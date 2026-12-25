@@ -19,6 +19,12 @@ import { isPlanningSession } from "./plan.ts";
  * planning here, ct_done active iff this is the active contract's builder
  * session. Every other tool keeps its place untouched (a user's --tools
  * allowlist stays authoritative: an unregistered name is ignored by Pi).
+ *
+ * Called only before an agent run: Pi's setActiveTools drops restored
+ * pending tool names when an active tool is deactivated, and Pi clears the
+ * same pending set at run start anyway — so syncing before the first run is
+ * free, while syncing at session_start could drop late-registering restored
+ * tools (an MCP server connecting after resume) during the startup window.
  */
 export function syncContractTools(pi: ExtensionAPI, ctx: ExtensionContext): void {
   if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;

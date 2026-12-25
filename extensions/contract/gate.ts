@@ -70,8 +70,12 @@ export interface GateResult {
   failBeforeProofKeys?: Record<string, string>;
   /** Hash of the changed files' contents this verdict judged; commit re-checks it so a PASS cannot silently go stale. */
   treeHash?: string;
-  /** Files the format step changed in the real tree (named so scope creep by formatter is visible, not silent). */
+  /** Files the format check would change (named so a formatting miss fails by name, never silently). */
   formatChanged?: string[];
+  /** Fingerprint of the gate's inputs when the verdict was earned; equal means the verdict can be reused. */
+  inputKey?: string;
+  /** Set when the last stored verdict was returned because nothing it judges changed. */
+  reused?: boolean;
 }
 
 export function gatePath(cwd: string, name: string): string {
@@ -89,6 +93,8 @@ export function readGate(cwd: string, name: string): GateResult | undefined {
     if (!parsed || typeof parsed !== "object" || typeof parsed.ok !== "boolean" || typeof parsed.at !== "number") return undefined;
     if (!Array.isArray(parsed.checks) || !Array.isArray(parsed.failures) || !Array.isArray(parsed.changedFiles)) return undefined;
     if (parsed.treeHash !== undefined && typeof parsed.treeHash !== "string") return undefined;
+    if (parsed.inputKey !== undefined && typeof parsed.inputKey !== "string") return undefined;
+    if (parsed.reused !== undefined && typeof parsed.reused !== "boolean") return undefined;
     if (parsed.failBeforeProofKeys !== undefined) {
       if (!parsed.failBeforeProofKeys || typeof parsed.failBeforeProofKeys !== "object" || Array.isArray(parsed.failBeforeProofKeys)) return undefined;
       if (!Object.values(parsed.failBeforeProofKeys).every((v) => typeof v === "string")) return undefined;
@@ -114,7 +120,7 @@ export function gateProgressScore(gate: GateResult): number {
   let score = gate.failures.length;
   for (const c of gate.checks) {
     if (c.status === "failed") score += 10;
-    else if (c.status === "skipped" && /build failed|copy refused/.test(c.detail ?? "")) score += 10;
+    else if (c.status === "skipped" && /build failed|format check failed|copy refused/.test(c.detail ?? "")) score += 10;
   }
   return score;
 }
@@ -124,6 +130,7 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   const multiStack = new Set(gate.checks.map((c) => c.stack).filter(Boolean)).size > 1;
   const checks = gate.checks.map((c) => `${c.check}${multiStack && c.stack ? ` (${c.stack})` : ""}: ${c.status}`).join(" · ");
   const lines = [`Gate ${gate.ok ? "PASS" : "FAIL"} (${checks})`, `Changed: ${gate.changedFiles.length} file(s)`];
+  if (gate.reused) lines.push("Reused the last verdict: the tree, contract and config are unchanged since it was judged.");
   if (gate.formatChanged?.length) {
     lines.push(`Format would change: ${gate.formatChanged.slice(0, 20).join(", ")}${gate.formatChanged.length > 20 ? ` and ${gate.formatChanged.length - 20} more` : ""}`);
   }
@@ -138,10 +145,20 @@ export function gateSummary(gate: GateResult, opts: { maxFailures?: number; maxC
   if (weakPreservation > 0) {
     lines.push(`Preservation only (these files existed at the base and stay green there): ${weakPreservation} test file(s) — weak evidence, named at commit`);
   }
+  const maxFailures = opts.maxFailures ?? 12;
   if (gate.failures.length > 0) {
-    lines.push("", ...gate.failures.slice(0, opts.maxFailures ?? 12).map((f) => `- ${f}`));
+    const shown = gate.failures.slice(0, maxFailures);
+    lines.push("", ...shown.map((f) => `- ${f}`));
+    if (gate.failures.length > shown.length) {
+      lines.push(`- … and ${gate.failures.length - shown.length} more failure(s) (showing ${shown.length} of ${gate.failures.length})`);
+    }
   }
-  return lines.join("\n").slice(0, opts.maxChars ?? 12_000);
+  const maxChars = opts.maxChars ?? 12_000;
+  const text = lines.join("\n");
+  if (text.length <= maxChars) return text;
+  const marker = `\n… summary truncated at ${maxChars} chars; fix the shown failures first`;
+  if (maxChars <= marker.length) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - marker.length)}${marker}`;
 }
 
 export function writeGate(cwd: string, name: string, gate: GateResult, still?: () => boolean): void {
@@ -1849,6 +1866,7 @@ async function runGateInner(
   const failBefore: GateResult["failBefore"] = [];
   const changedShown: string[] = [];
   const formatChanged: string[] = [];
+  const formatBad = new Set<string>();
   const instrumentChanged: string[] = [];
   const treeParts: string[] = [];
   const label = (rel: string) => (rel === "." ? "" : `${rel}: `);
@@ -1947,6 +1965,69 @@ async function runGateInner(
     const adapter = adaptersByRepo.get(repoRel);
     return adapter ? adapterHarness(adapter, rel) : isHarnessLike(rel);
   };
+
+  // Verdict reuse: an unchanged tree, contract, config, adapter and proof
+  // approvals produce the identical verdict — re-running the gate (copies,
+  // build, full suite, fail-before proofs) on a no-op ct_done or /c:check
+  // just burns the slowest step for the same answer. The key covers every
+  // input the verdict depends on; ephemeral checks and ad-hoc base runs
+  // never reuse.
+  let gateInputKey: string | undefined;
+  if (!options.ephemeral && options.baseSha === undefined && options.repos === undefined && badRepos.size === 0 && !signal?.aborted) {
+    try {
+      const changeRecord = readChange(cwd, name);
+      const treeHash = changeRecord ? await computeTreeHash(cwd, name) : undefined;
+      if (treeHash) {
+        const reportedKey = [...new Set((options.reportedTests ?? []).map((t) => t.trim()).filter(Boolean))].sort().join("\0");
+        const keyParts = [
+          "gate-input-v2",
+          name,
+          activeAtStart ? "active" : "inactive",
+          `generation:${generationAtStart ?? ""}`,
+          `state:${JSON.stringify({ baseSha: state.baseSha ?? null, baseShas: state.baseShas ?? {}, repos: state.repos ?? [] })}`,
+          `tree:${treeHash}`,
+          `reported:${reportedKey}`,
+          `copy:${options.maxCopyBytes ?? MAX_COPY_BYTES}`,
+          `config:${JSON.stringify({
+            gateEnv: [...config.gateEnv].sort(),
+            commands: config.commands,
+            gateTimeoutSec: config.gateTimeoutSec,
+            gateDeadlineSec: config.gateDeadlineSec,
+            workspace: config.workspace ?? [],
+          })}`,
+        ];
+        for (const repo of repos) {
+          keyParts.push(`repo:${repo.rel}:${realPathOrSelf(repo.root)}:${await hashFileContent(path.join(repo.root, ADAPTER_FILE))}`);
+        }
+        // Workspace siblings are copied at their current contents (no
+        // recorded base) and are not part of the changed-file tree hash:
+        // their contents must be in the key or a sibling move would reuse
+        // a verdict earned against different code.
+        for (const rel of config.workspace ?? []) {
+          if (repos.some((r) => r.rel === rel)) continue;
+          keyParts.push(`sibling:${rel}:${realPathOrSelf(path.resolve(cwd, rel))}:${await hashFileContent(path.resolve(cwd, rel))}`);
+        }
+        const fileHashOrNone = async (file: string): Promise<string> => {
+          try {
+            return await hashFileContent(file);
+          } catch {
+            return "none";
+          }
+        };
+        keyParts.push(`contract:${await fileHashOrNone(path.join(changeDir(cwd, name), "contract.md"))}`);
+        keyParts.push(`instruments:${await fileHashOrNone(path.join(changeDir(cwd, name), "instruments.json"))}`);
+        gateInputKey = crypto.createHash("sha256").update(keyParts.join("\n")).digest("hex").slice(0, 24);
+      }
+    } catch {
+      /* a repo that cannot be hashed (missing sibling, unreadable state):
+         no reuse — the gate itself names the problem below */
+      gateInputKey = undefined;
+    }
+  }
+  if (!signal?.aborted && gateInputKey && previous?.inputKey === gateInputKey) {
+    progress?.("gate: tree, contract and config unchanged — reusing the last verdict…");
+    return { ...previous, reused: true };
+  }
 
   // Tripwire baseline, taken before any judged script runs (format
   // first): the real .git config/hooks are re-proved untouched at the
@@ -2139,6 +2220,7 @@ async function runGateInner(
       let formatAborted = false;
       if (!formatCopyOk) {
         if (!signal?.aborted) {
+          formatBad.add(repo.rel);
           failures.push(`${label(repo.rel)}format copy unavailable: Contract could not copy the tree to format it in — formatter scripts never run against the real tree`);
           for (const stack of uniqueFormats) {
             checks.push({
@@ -2189,7 +2271,10 @@ async function runGateInner(
             ...(ok || r.aborted ? {} : { detail }),
             ...(r.aborted ? { detail: "aborted" } : {}),
           });
-          if (!ok && !r.aborted) failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
+          if (!ok && !r.aborted) {
+            formatBad.add(repo.rel);
+            failures.push(`${label(repo.rel)}format${stacks.length > 1 ? ` [${stack.label}]` : ""} (${cmd}) failed:\n${detail}`);
+          }
         }
         // Check-only verdict: everything the formatter changed in the
         // throwaway copy, named; nothing written back, ever.
@@ -2198,6 +2283,7 @@ async function runGateInner(
           const touchedByFormatter = mirrorHead ? await changedFiles(mirrorRoot, mirrorHead).catch(() => [] as string[]) : [];
           for (const rel of touchedByFormatter) formatChanged.push(shownRepoPath(repo.rel, rel));
           if (touchedByFormatter.length > 0) {
+            formatBad.add(repo.rel);
             failures.push(
               `${label(repo.rel)}format check: the formatter would change ${touchedByFormatter.length} file(s) (${touchedByFormatter
                 .slice(0, 20)
@@ -2370,6 +2456,20 @@ async function runGateInner(
         /* deleted: the ledger below judges it */
       }
     }
+    // A format failure already makes the verdict red, and the builder will
+    // run the formatter before gating again — building and testing an
+    // unformatted tree only burns a copy, a build and the suite for a
+    // failure that is already known and trivially fixed.
+    if (formatBad.has(repo.rel)) {
+      countingComplete = false;
+      const detail = "format check failed — formatting is checked before build and tests";
+      checks.push({ check: "build", repo: repo.rel, status: "skipped", detail });
+      checks.push({ check: "tests", repo: repo.rel, status: "skipped", detail });
+      checks.push({ check: "lint", repo: repo.rel, status: "skipped", detail });
+      checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
+      continue;
+    }
+
     // Weakening by counting is deleted (see header): per-language case
     // counters + assertion corpus + net ledger were reproduced bypassed in
     // ordinary TS/Python styles and cost ~900 lines of parity machinery.
@@ -2555,15 +2655,15 @@ async function runGateInner(
       // *remaining* file dies on real provided surface — crediting the
       // harness file itself let a stubbing helper prove by load death.
       const addedFilesAll = changed.filter((rel) => !baseSet.has(rel) && !toProve.includes(rel) && !harnessSet.has(rel));
-      // A red build check (the current tree does not build): a proof on
-      // the base cannot change the verdict, and it costs a base extract, a
-      // build and a suite run per uncached reported file — whose overlay
-      // builds fail with the tree. The proofs run on the next gate once
-      // the build passes (their cache is keyed by
+      // A red build check (the current tree does not build) or a red tests
+      // check (the suite fails): a proof on the base cannot change the red
+      // verdict, and the builder will edit tests/code before gating again —
+      // proving now costs a base extract, a build and a suite run per
+      // uncached reported file whose proof is thrown away. Proofs run on
+      // the next green gate (their cache is keyed by
       // test/harness/adapter/base/commands, so nothing is wasted).
-      // A red tests check still proves: its proofs are valid on their own
-      // and fixable in the same round as the failing suite.
       const buildRed = checks.some((c) => c.repo === repo.rel && c.check === "build" && c.status === "failed");
+      const testsRed = checks.some((c) => c.repo === repo.rel && c.check === "tests" && c.status === "failed");
       // Proof-key inputs beyond this repo: workspace-sibling mirrors are
       // copied at their *current* contents (no recorded base), and
       // gateEnv changes what the base suite sees — all belong
@@ -2591,12 +2691,14 @@ async function runGateInner(
       if (toProve.length === 0) {
         const detail = !stacks.some((s) => s.commands.test) ? "no test command configured" : "no new tests to prove";
         checks.push({ check: "fail-before", repo: repo.rel, status: "skipped", detail });
-      } else if (buildRed) {
+      } else if (buildRed || testsRed) {
         checks.push({
           check: "fail-before",
           repo: repo.rel,
           status: "skipped",
-          detail: "the build failed — fail-before proof runs on the next gate once it passes",
+          detail: buildRed
+            ? "the build failed — fail-before proof runs on the next gate once it passes"
+            : "the tests failed — fail-before proof runs on the next gate once they pass",
         });
       } else {
       const groups = new Map<number, { stack?: DetectedStack; files: string[] }>();
@@ -3158,6 +3260,7 @@ async function runGateInner(
     failBefore,
     failBeforeProofKeys: proofKeys,
     treeHash: hashTreeParts(treeParts),
+    ...(gateInputKey ? { inputKey: gateInputKey } : {}),
     ...(formatChanged.length > 0 ? { formatChanged } : {}),
     ...(instrumentChanged.length > 0 ? { instrumentChanged } : {}),
   };

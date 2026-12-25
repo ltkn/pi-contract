@@ -29,7 +29,10 @@ parts that actually buy quality and drops the ceremony:
    formatter in the builder session and re-gate), then build, the suite,
    lint, hygiene (secrets, conflict markers) and the **fail-before proof**
    in a private copy with per-run private tool caches redirected by env
-   (there is no OS sandbox — see Known gaps). Measurement files the
+   (there is no OS sandbox — see Known gaps). A red format check stops
+   before build/tests, fail-before proofs run only once build and tests
+   are green, and a call with nothing changed since the last verdict reuses
+   it instantly. Measurement files the
    build changed vs the contract base (scripts, runner config, lockfiles)
    fail the gate until you approve their exact bytes with
    `/c:approve-instruments` — a PASS is never earned under rewritten
@@ -106,6 +109,9 @@ deliberately no OS sandbox (see Known gaps).
 | `gateTimeoutSec` | 1800 | per-command gate timeout (0 = none) |
 | `gateDeadlineSec` | 3600 | aggregate wall-clock budget for one whole gate run (0 = none); per-command timeouts apply within it |
 | `subagentTimeoutSec` | 600 | wall-clock budget for one `ct_try`/`ct_explore` run (0 = none, step budget only) |
+| `compactAt` | 0.7 | compact a long Contract session at this share of its context window (0.1–0.95) |
+| `subagentModel` | asking session's model | `provider/model` for `ct_try`/`ct_explore` (e.g. a faster/cheaper model for exploration) |
+| `subagentThinking` | `off` | thinking level for `ct_try`/`ct_explore`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `gateEnv` | [] | extra environment variable names passed to gate commands beyond the toolchain allowlist (e.g. a test `DATABASE_URL`) |
 | `extra.plan` / `extra.build` | — | your own instructions appended to those roles (capped at 4000 characters each) |
 
@@ -149,7 +155,7 @@ planning), and the adapter file itself is an instrument, so editing it needs
 `/c:approve-instruments`.
 Without an adapter the legacy starter detection and stdout-proof fallback remain.
 
-**Config trust:** execution/security keys (`gateEnv`, `commands`, `extra`, `workspace`) — and the effort knobs that bound the judge (`gateTimeoutSec`, `gateDeadlineSec`, `subagentTimeoutSec`, step budgets, `maxAttempts`) — are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a repo-delivered config (tracked, or under a gitlink/symlink ancestor such as a `.pi` submodule — provenance is judged on the resolved path, fail-closed on any git error) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets, inject prompt text, or disable its own timeouts. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config. **Keep `.pi/` in `.gitignore`** — Contract state is machine-local (session ids, verdicts); the git objects the gate relies on (base snapshots) live in `.git/`, unaffected by gitignore.
+**Config trust:** execution/security keys (`gateEnv`, `commands`, `extra`, `workspace`) — and the effort knobs that bound the judge or subagents (`gateTimeoutSec`, `gateDeadlineSec`, `subagentTimeoutSec`, `compactAt`, `subagentModel`, `subagentThinking`, step budgets, `maxAttempts`) — are honored from `~/.pi/contract/config.json` (user-level, layered underneath) or from an *untracked* local `.pi/contract/config.json` — the normal gitignored file. In a repo-delivered config (tracked, or under a gitlink/symlink ancestor such as a `.pi` submodule — provenance is judged on the resolved path, fail-closed on any git error) those keys are refused by name: a repo cannot disarm its own judge, grant itself secrets, inject prompt text, or disable its own timeouts. Untrack the file (`git rm --cached .pi/contract/config.json`) or move the keys to the user-level config. **Keep `.pi/` in `.gitignore`** — Contract state is machine-local (session ids, verdicts); the git objects the gate relies on (base snapshots) live in `.git/`, unaffected by gitignore.
 
 Detection reads the project's own manifests, per stack — a hybrid repo
 (Node + Python, Go + Node) gates every stack it declares and proves each

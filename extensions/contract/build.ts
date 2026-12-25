@@ -173,7 +173,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   // Done-when lines or the proof state a long build runs on.
   pi.on("turn_end", (_e, ctx) => {
     if (!isBuilderSession(ctx)) return;
-    compactContextIfNeeded(ctx, sessionKey(ctx), BUILDER_SUMMARY_INSTRUCTIONS);
+    compactContextIfNeeded(ctx, sessionKey(ctx), BUILDER_SUMMARY_INSTRUCTIONS, readConfig(ctx.cwd).config.compactAt);
   });
 
   pi.on("tool_call", async (e, ctx) => {
@@ -331,7 +331,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: "ct_done belongs to the contract's build session. Nothing was gated. To adopt this session as the builder (e.g. after a fork or resume under a new session file), type /c:build --here — Contract asks before displacing the recorded builder.",
+              text: "ct_done belongs to the contract's build session. Nothing was gated. To adopt this session as the builder (e.g. after a fork or resume under a new session file), tell the human to type /c:build --here — Contract asks before displacing the recorded builder.",
             },
           ],
           details: {},
@@ -430,6 +430,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         };
       }
       const freshChange = readChange(ctx.cwd, active.name) ?? change;
+      const reusedNote = gate.reused ? "\n\nNo files changed since this verdict — edit something before calling ct_done again." : "";
       // Stall accounting on the weighted score (bestFailures stores the
       // best score seen): breaking the build scores worse, never better.
       const score = gateProgressScore(gate);
@@ -481,7 +482,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           content: [
             {
               type: "text",
-              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${dropNote}`,
+              text: `${gateSummary(gate)}\n\nThe gate is no further than the last one (${attempts} stalled attempt(s)); Contract has paused the build for the human. Stop here and say plainly where you're stuck. The human resumes it in this session with /c:build --here <direction> (or /c:build <direction> from any other session for a fresh pass).${reusedNote}${dropNote}`,
             },
           ],
           details: { ok: false },
@@ -505,7 +506,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         content: [
           {
             type: "text",
-            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${dropNote}`,
+            text: `${gateSummary(gate)}\n\nFix these and call ct_done again. (Stalls: ${attempts}/${config.maxAttempts} — a gate that gets closer is progress and spends none.)${progressed && attempts === 0 && (freshChange?.bestFailures ?? null) === null ? "\n(This was the first red gate: it set the baseline and spends no stall.)" : ""}${reusedNote}${dropNote}`,
           },
         ],
         details: { ok: false },
@@ -514,7 +515,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
   });
 
   pi.registerCommand("c:check", {
-    description: "Run Contract's gate now on the active change (build, tests, lint and fail-before run in a private copy; format runs in the real tree except from a planning session, where the check is ephemeral and writes nothing).",
+    description: "Run Contract's gate now on the active change (format check, build, tests, lint and fail-before run in private copies; nothing in the real tree is written).",
     handler: async (_args, ctx) => {
       let active = readActive(ctx.cwd);
       const { config } = readConfig(ctx.cwd);
@@ -545,8 +546,9 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
         return;
       }
       // Gating a live build from a session that does not own it races the
-      // builder: format rewrites the tree it is editing. The owner checks
-      // freely; anyone else is asked first (or refused without a UI).
+      // builder's own gate and edits: the check writes nothing, but two gates
+      // still cannot run at once. The owner checks freely; anyone else is
+      // asked first (or refused without a UI).
       const beforeChange = readChange(ctx.cwd, active.name);
       if (active.phase === "building" && active.builderSession && active.builderSession !== sessionKey(ctx)) {
         if (!ctx.hasUI) {
@@ -555,7 +557,7 @@ export function registerBuild(pi: ExtensionAPI, onPhaseChange?: (ctx: ExtensionC
           return;
         }
         const choice = await ctx.ui.select(
-          `Contract "${active.name}" is building in another session. Run the gate here anyway? It formats the real tree the builder is editing; the builder's own ct_done gate still runs afterwards.`,
+          `Contract "${active.name}" is building in another session. Run the gate here anyway? The gate only reads the tree (format runs in a copy); the builder's own ct_done gate still runs afterwards.`,
           ["Gate it anyway", "Leave it running"],
         );
         if (choice !== "Gate it anyway") {

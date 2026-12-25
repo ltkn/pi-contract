@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+- Prompts pass:
+  - Contract rules: Done-when lines name the entry point a test calls (with a UI/deploy-user-action fallback) and Pointers now ask for an existing test to imitate; Done-when caps raised to 60 lines / 500 characters (tracked prompts, freeze preview and gate count) and the overflow message no longer claims lines are silently dropped. Planner, explorer and builder are told to cite only paths and lines they actually read; freeze now tells the planner to wait for an answer after a blocking question before calling ct_spec.
+  - Builder prompt restructured into How to build / Constraints / This pass / When to call ct_done with the contract fenced in `<contract>` tags; one testing rule (touched test file, or the narrowest package/module the runner can select); removed the unused `doneWhen` parameter; config `extra` runs through the same control-character sanitisation as contract text. `ct_done`'s not-builder reply says to tell the human to type `/c:build --here`.
+  - Subagent briefs state an answer budget (~1,200 words / 15,000 chars; try caps Commands/Result lines). `research.ts` truncates an over-cap answer by keeping the head and tail with a marker and appends the stopped/changed suffix after truncation instead of cutting it.
+  - `gateSummary` narrates truncated failure lists ("showing 12 of 15") and char cuts instead of silently slicing; trier prompt split into Workspace / Refused commands / Budget and answer.
+  - Compaction summaries: planner preserves the in-progress plan when no ledger exists yet; builder preserves per-Done-when status and files changed so far.
+
+- UX + speed pass:
+  - Unchanged-tree verdict reuse: each stored verdict carries `inputKey` (tree hash, contract text, freeze generation/bases, reported tests, gate config, adapters, resolved roots, workspace-sibling contents, approved instruments); a red or green gate with the same inputs returns instantly (narrated as reused) instead of re-copying, rebuilding and re-running the suite. A no-op ct_done tells the builder nothing changed.
+  - Fail-before proofs run only after build and tests are green (the gate already skipped a red build; a red tests check now skips them too, as the builder edits tests/code anyway and per-file proof keys carry forward). A red format check skips build/tests/lint/proofs for that repo.
+  - Builder prompt: iterate with only the touched test file(s), leaving full suite/typecheck/lint to ct_done; manifests, lockfiles, runner configs, tsconfig and contract.adapter.json are frozen instruments needing /c:approve-instruments when changed.
+  - Config `compactAt` (default 0.7, was fixed 0.55): fewer summarisation calls and cold prompt caches on long sessions. Config `subagentModel` and `subagentThinking` (default off) for ct_try/ct_explore; subagents no longer inherit the main session's reasoning effort by default. New keys join the effort/security keys refused from tracked config.
+  - Contract rules: each Done-when line names the entry point a test calls, and the list stays to distinct new/fixed behaviours. Planner system section and always-on ct_explore/ct_try tool descriptions trimmed where they duplicated each other.
+  - /c:check description and dialog corrected: the gate is check-only and never formats the real tree.
+
 - Pi 1.11 adoption (peer/dev dependency raised to 1.11.0):
-  - Phase-scoped tool declarations (`toolscope.ts`): ct_spec is active only in a planning conversation and ct_done only in the active contract's builder session; the always-active ct_explore/ct_try answer the model's direct call of a hidden phase tool through Pi 1.11's `directCallError` with where-and-how guidance instead of `Tool ... not found`. Declarations are synced at session start, after every command phase write and before every agent run (a builder claim landing in `withSession` included).
+  - Phase-scoped tool declarations (`toolscope.ts`): ct_spec is active only in a planning conversation and ct_done only in the active contract's builder session; the always-active ct_explore/ct_try answer the model's direct call of a hidden phase tool through Pi 1.11's `directCallError` with where-and-how guidance instead of `Tool ... not found`. Declarations are synced before every agent run only (a restored planning session or a builder claim landing in `withSession` included), leaving restored pending tool names untouched during the startup window.
   - Fresh ct_try/ct_explore sessions retire their own `ModelRuntime` with Pi 1.11's `dispose()` when the run ends (and when creation fails): catalog refreshes and auth resolution stop, and credential writes in progress finish before the tool returns.
 
 - Review fixes (P0/P1), by family:
